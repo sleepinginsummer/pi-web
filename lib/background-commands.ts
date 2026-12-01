@@ -48,7 +48,8 @@ interface CommandRecord {
   lines: string[];
   logChars: number;
   partial: string;
-  abort: AbortController;
+  /** 仅运行中持有；命令结束后置空，避免 AbortError 未展开的 V8 栈帧强引用会话闭包。 */
+  abort: AbortController | null;
   checkInTimer: ReturnType<typeof setInterval> | null;
   /** Wakes for this command run one at a time, in order. */
   wakeChain: Promise<void>;
@@ -94,13 +95,13 @@ function persist(): void {
   }
 }
 
-function emptyRecord(snapshot: BackgroundCommandSnapshot): CommandRecord {
+function emptyRecord(snapshot: BackgroundCommandSnapshot, abort: AbortController | null = null): CommandRecord {
   return {
     snapshot,
     lines: [],
     logChars: 0,
     partial: "",
-    abort: new AbortController(),
+    abort,
     checkInTimer: null,
     wakeChain: Promise.resolve(),
   };
@@ -113,7 +114,7 @@ function registry(): Map<string, CommandRecord> {
     // Stopping a command kills its process group synchronously (pi's killProcessTree), so
     // this runs to the end even inside `exit`.
     process.once("exit", () => {
-      for (const record of commands.values()) record.abort.abort();
+      for (const record of commands.values()) record.abort?.abort("exit");
     });
     const interrupted: CommandRecord[] = [];
     for (const snapshot of readStoredSnapshots(getBackgroundCommandStorePath())) {
@@ -292,7 +293,7 @@ function finish(record: CommandRecord, result: { exitCode: number | null } | { e
   if (record.checkInTimer) clearInterval(record.checkInTimer);
   record.checkInTimer = null;
   snapshot.endedAt = Date.now();
-  if (snapshot.status === "stopping" || record.abort.signal.aborted) {
+  if (snapshot.status === "stopping" || record.abort?.signal.aborted) {
     snapshot.status = "stopped";
   } else if ("error" in result) {
     snapshot.status = "failed";
@@ -301,6 +302,7 @@ function finish(record: CommandRecord, result: { exitCode: number | null } | { e
     snapshot.exitCode = result.exitCode;
     snapshot.status = result.exitCode === 0 ? "exited" : "failed";
   }
+  record.abort = null;
   pruneFinished();
   persist();
   // The agent stopped it itself and already knows.
@@ -358,7 +360,8 @@ export function startBackgroundCommand(input: StartBackgroundCommandInput): Back
     ...(checkInSeconds ? { checkInSeconds } : {}),
     checkIns: 0,
   };
-  const record = emptyRecord(snapshot);
+  const abort = new AbortController();
+  const record = emptyRecord(snapshot, abort);
   registry().set(snapshot.id, record);
   persist();
 
@@ -367,7 +370,7 @@ export function startBackgroundCommand(input: StartBackgroundCommandInput): Back
   const decoder = new TextDecoder();
   operations.exec(prefix ? `${prefix}\n${command}` : command, input.cwd, {
     onData: (data) => appendOutput(record, decoder.decode(data, { stream: true })),
-    signal: record.abort.signal,
+    signal: abort.signal,
   }).then(
     (result) => finish(record, { exitCode: result.exitCode }),
     (error: unknown) => finish(record, { error: error instanceof Error ? error.message : String(error) }),
@@ -399,7 +402,8 @@ export function stopBackgroundCommand(id: string, by: "agent" | "user"): Backgro
   if (isBackgroundCommandActive(record.snapshot.status)) {
     record.snapshot.status = "stopping";
     record.snapshot.stoppedBy = by;
-    record.abort.abort();
+    // 传入纯字符串原因，避免 Node 默认构造 DOMException 时捕获当前工具调用栈的闭包。
+    record.abort?.abort("stopped");
     persist();
   }
   return { ...record.snapshot };

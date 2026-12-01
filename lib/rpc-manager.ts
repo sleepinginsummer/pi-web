@@ -3520,6 +3520,7 @@ export class AgentSessionWrapper {
       try {
         this.inner.dispose();
       } finally {
+        releaseDisposedSessionMemory(this.inner);
         try {
           this.onDestroyCallback?.();
         } finally {
@@ -4393,6 +4394,23 @@ function recordSessionStart(sessionId: string): void {
 }
 
 // Called from finishDispose(): it must never throw past resolveDisposed().
+/**
+ * 会话彻底 dispose 后原地释放 SessionManager 内存条目缓存。
+ * 即使第三方扩展闭包意外持有旧 ctx/SessionManager，也只会留住空壳对象，
+ * 不会把数百 MB 的 fileEntries 长期钉死在 V8 堆里。
+ */
+function releaseDisposedSessionMemory(inner: unknown): void {
+  const sm = (inner as { sessionManager?: unknown } | null | undefined)?.sessionManager as {
+    fileEntries?: unknown[];
+    byId?: Map<unknown, unknown>;
+    labelsById?: Map<unknown, unknown>;
+  } | undefined;
+  if (!sm || typeof sm !== "object") return;
+  if (Array.isArray(sm.fileEntries)) sm.fileEntries.length = 0;
+  if (sm.byId instanceof Map) sm.byId.clear();
+  if (sm.labelsById instanceof Map) sm.labelsById.clear();
+}
+
 function recordSessionClosed(wrapper: { readonly sessionId: string }): void {
   try {
     const lifecycle = readSessionLifecycles()?.get(wrapper.sessionId);
