@@ -17,6 +17,7 @@ test("pauses polling while the document is hidden", () => {
 
 test("reads the sessions parked on an extension dialog from the same poll", () => {
   assert.match(source, /setAwaitingInputSessionIds\(\(current\) => stabilizeStringSet\(current, awaitingIds\)\)/);
-  assert.match(source, /commitSnapshot\(data\.runningSessionIds \?\? \[\], data\.awaitingInputSessionIds \?\? \[\], data\.subagentsActiveSessionIds \?\? \[\]\)/);
-  assert.match(source, /return \{ runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime \}/);
+  assert.ok(/commitSnapshot\(\s*data\.runningSessionIds \?\? \[\],\s*data\.awaitingInputSessionIds \?\? \[\],\s*data\.subagentsActiveSessionIds \?\? \[\],\s*data\.completionNotificationSuppressedSessionIds \?\? \[\],?\s*\)/.test(source), "同一次轮询应同步运行、等待输入、子代理和通知抑制集合");
+  assert.ok(source.includes("setSuppressedCompletionSessionIds((current) => stabilizeStringSet(current, suppressedIds))"));
+  assert.ok(source.includes("return { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime }"));
 });

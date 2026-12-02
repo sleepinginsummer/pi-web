@@ -1,8 +1,14 @@
 import { existsSync, statSync, unlinkSync } from "node:fs";
-import { uuidv7 } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, uuidv7 } from "@earendil-works/pi-ai";
 import { createAgentSessionServices, getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
-import { findDeferredStartupModel } from "./deferred-provider-models";
-import { resolveVisibleModels, selectInitialModelScope } from "./model-scope";
+import { findDeferredStartupModel, rememberProviderModels, withDeferredProviderModels } from "./deferred-provider-models";
+import {
+  orderSelectorModels,
+  resolveVisibleModels,
+  restrictVisibleModelsToConfiguredCatalog,
+  selectInitialModelScope,
+} from "./model-scope";
+import { readModelsConfigSnapshot } from "./models-config-commit";
 import { llamaCppExtension } from "./pi-sdk-internals";
 import { projectTrustReloadOptions } from "./project-trust";
 import { writePrivateFileCreateAtomicSync } from "./atomic-file";
@@ -14,7 +20,8 @@ import {
   invalidateSessionListCache,
   resolveSessionPath,
 } from "./session-reader";
-import { wakeSession, type WakeDelivery } from "./session-wake";
+import { deleteOrArchiveSession, type SessionDeleteMode } from "./session-delete";
+import { openSessionForDelivery, wakeSession, type WakeDelivery } from "./session-wake";
 import {
   cleanupTeamRoleSystemPromptAddon,
   removeSessionSystemPromptAddon,
@@ -39,7 +46,9 @@ import {
   rebuildTeam,
   TeamEditConflictError,
   removeTeamMember,
+  replaceTeamMemberSession,
   resolveMember,
+  setTeamMemberPaused,
   updateTeamMember,
   validateMemberDraft,
   validateTeamDraft,
@@ -465,12 +474,18 @@ export async function updateTeamMemberWithPrompt(
 }
 
 /** 移出成员前先持会话快照锁清理其团队托管角色，团队落盘失败时回滚快照清理，避免删人后留下生效旧职责。 */
-export async function removeTeamMemberWithCleanup(teamId: string, memberId: string): Promise<TeamMember> {
+export async function removeTeamMemberWithCleanup(
+  teamId: string,
+  memberId: string,
+  options?: { expectedSessionId?: string; beforeCommit?: () => void },
+): Promise<TeamMember> {
   return removeTeamMember(teamId, memberId, undefined, undefined, {
+    expectedSessionId: options?.expectedSessionId,
     aroundSave: async (removed, commitTeams) => {
       await withSessionSystemPromptAddonLock(removed.sessionId, () => {
         const rollback = cleanupTeamRoleSystemPromptAddon(removed.sessionId);
         try {
+          options?.beforeCommit?.();
           commitTeams();
         } catch (error) {
           rollback();
@@ -481,16 +496,36 @@ export async function removeTeamMemberWithCleanup(teamId: string, memberId: stri
   });
 }
 
-/** 解散团队前按字典序持全部成员快照锁清理团队托管角色；任一失败时回滚已清理快照且不提交删除。 */
-export async function disbandTeamWithCleanup(teamId: string): Promise<Team | undefined> {
-  return deleteTeam(teamId, undefined, {
-    aroundDelete: async (deleted, commitTeams) => {
+export type DisbandSessionAction = "keep" | SessionDeleteMode;
+
+export interface DisbandSessionFailure {
+  sessionId: string;
+  memberId: string;
+  memberName: string;
+  error: string;
+}
+
+export interface DisbandTeamResult {
+  team: Team;
+  sessionAction: DisbandSessionAction;
+  /** 仅包含实际确认归档或删除成功的会话 ID；keep 模式下为空数组。 */
+  succeededSessionIds: string[];
+  failedSessions: DisbandSessionFailure[];
+}
+
+/** 解散团队前按字典序持全部成员快照锁清理团队托管角色；解散后逐项归档或永久删除成员会话，并精确回报成功与失败项。 */
+export async function disbandTeamWithCleanup(
+  teamId: string,
+  options?: { sessionAction?: DisbandSessionAction },
+): Promise<DisbandTeamResult | undefined> {
+  const deleted = await deleteTeam(teamId, undefined, {
+    aroundDelete: async (target, commitTeams) => {
       await withSessionSystemPromptAddonLocks(
-        deleted.members.map((member) => member.sessionId),
+        target.members.map((member) => member.sessionId),
         () => {
           const rollbacks: Array<() => void> = [];
           try {
-            for (const member of deleted.members) {
+            for (const member of target.members) {
               rollbacks.push(cleanupTeamRoleSystemPromptAddon(member.sessionId));
             }
             commitTeams();
@@ -504,6 +539,124 @@ export async function disbandTeamWithCleanup(teamId: string): Promise<Team | und
       );
     },
   });
+  if (!deleted) return undefined;
+  const action = options?.sessionAction ?? "keep";
+  const succeededSessionIds: string[] = [];
+  const failedSessions: DisbandSessionFailure[] = [];
+  if (action === "archive" || action === "permanent") {
+    for (const member of deleted.members) {
+      try {
+        await deleteOrArchiveSession(member.sessionId, action);
+        succeededSessionIds.push(member.sessionId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[pi-web] 解散团队后${action === "permanent" ? "删除" : "归档"}成员会话失败 (${member.name}):`, error);
+        failedSessions.push({
+          sessionId: member.sessionId,
+          memberId: member.id,
+          memberName: member.name,
+          error: message,
+        });
+      }
+    }
+  }
+  return {
+    team: deleted,
+    sessionAction: action,
+    succeededSessionIds,
+    failedSessions,
+  };
+}
+
+export interface ArchiveTeamMemberResult {
+  archivedMember: TeamMember;
+  archivedSessionId: string;
+  archived: boolean;
+  /** 单点归档 Leader 时，团队原地切换到新的 Leader 会话。 */
+  replacementMember?: TeamMember;
+}
+
+/**
+ * 归档团队成员会话（先 stop/abort 再移入回收站）：
+ * - 普通成员：先关闭运行时，再在团队事务中归档文件并移出团队；提交失败时恢复文件与职责快照。
+ * - Leader（需 allowLeader: true）：归档当前 Leader 对话并原地开启新的干净 Leader 会话，保留团队与看板。
+ */
+export async function archiveTeamMemberSession(
+  teamId: string,
+  memberId: string,
+  options?: { allowLeader?: boolean },
+): Promise<ArchiveTeamMemberResult> {
+  const team = getTeam(teamId);
+  if (!team) throw new Error(`团队 ${teamId} 不存在`);
+  const target = team.members.find((member) => member.id === memberId);
+  if (!target) throw new Error(`成员 ${memberId} 不存在`);
+
+  if (target.role === "leader") {
+    if (!options?.allowLeader) {
+      throw new Error("leader 不能归档自己");
+    }
+    const inherited = await readSessionModelConfig(target.sessionId, target.cwd);
+    const { sessionId: newSessionId, sessionFile: newSessionFile } = createTeamMemberSessionFile({
+      cwd: target.cwd,
+      displayName: `${team.name} · ${target.name}`,
+      teamId: team.id,
+      memberName: target.name,
+      model: inherited.model,
+      thinkingLevel: inherited.thinkingLevel,
+    });
+    let committed = false;
+    try {
+      initMemberRolePromptAddon(newSessionId, target.prompt);
+      let replacement!: { updated: TeamMember; previous: TeamMember };
+      const result = await deleteOrArchiveSession(target.sessionId, "archive", {
+        aroundArchive: async (publishArchive) => {
+          replacement = await replaceTeamMemberSession(team.id, target.id, newSessionId, undefined, undefined, {
+            expectedSessionId: target.sessionId,
+            aroundSave: async (_next, prev, commitTeams) => {
+              await withSessionSystemPromptAddonLock(prev.sessionId, () => {
+                const rollback = cleanupTeamRoleSystemPromptAddon(prev.sessionId);
+                try {
+                  publishArchive();
+                  commitTeams();
+                  committed = true;
+                } catch (error) {
+                  rollback();
+                  throw error;
+                }
+              });
+            },
+          });
+        },
+      });
+      return {
+        archivedMember: replacement.previous,
+        archivedSessionId: replacement.previous.sessionId,
+        archived: result.found,
+        replacementMember: replacement.updated,
+      };
+    } catch (error) {
+      if (!committed) {
+        removeSessionSystemPromptAddon(newSessionId);
+        cleanupOrphanSessionFile(newSessionFile);
+      }
+      throw error;
+    }
+  }
+
+  let removed!: TeamMember;
+  const result = await deleteOrArchiveSession(target.sessionId, "archive", {
+    aroundArchive: async (publishArchive) => {
+      removed = await removeTeamMemberWithCleanup(team.id, target.id, {
+        expectedSessionId: target.sessionId,
+        beforeCommit: publishArchive,
+      });
+    },
+  });
+  return {
+    archivedMember: removed,
+    archivedSessionId: removed.sessionId,
+    archived: result.found,
+  };
 }
 
 export interface SendTeamMessageInput {
@@ -528,13 +681,309 @@ function checkPairRateLimit(teamId: string, fromId: string, toId: string, now = 
   state.pairTimestamps.set(key, recent);
 }
 
-/** 发送团队消息：走 session-wake 唤醒目标成员会话。 */
+export interface AvailableTeamModel {
+  provider: string;
+  modelId: string;
+  name: string;
+  thinkingLevels: ThinkingLevel[];
+}
+
+/** 列出指定工作目录下可用的模型及支持的思考强度，供 Leader 在过程中为成员选型。 */
+export async function listAvailableModelsForCwd(cwd: string): Promise<AvailableTeamModel[]> {
+  assertTeamWorkingDirectory(cwd);
+  const agentDir = getAgentDir();
+  const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
+  const services = await createAgentSessionServices({
+    cwd,
+    agentDir,
+    resourceLoaderOptions: { extensionFactories: [llamaCppExtension] },
+    ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
+  });
+  await rememberProviderModels(services.modelRuntime);
+  const snapshot = await readModelsConfigSnapshot();
+  const scope = restrictVisibleModelsToConfiguredCatalog(
+    await resolveVisibleModels(
+      withDeferredProviderModels(services.modelRuntime),
+      services.settingsManager.getEnabledModels(),
+    ),
+    snapshot.modelsConfig,
+  );
+  return orderSelectorModels(scope).map((model) => ({
+    provider: model.provider,
+    modelId: model.id,
+    name: model.name,
+    thinkingLevels: getSupportedThinkingLevels(model),
+  }));
+}
+
+export interface MemberSessionConfigPatch {
+  model?: MemberModelSpec;
+  thinkingLevel?: ThinkingLevel;
+}
+
+export interface MemberSessionConfigUpdateResult {
+  model?: MemberModelSpec;
+  thinkingLevel?: ThinkingLevel;
+  wasRunning: boolean;
+}
+
+/**
+ * 过程中修改成员会话的模型或思考强度：
+ * 统一走 rpc-manager 的 set_model / set_thinking_level，复用模型校验、档位限幅与持久化。
+ * 若同时传 model 和 thinkingLevel，必须先切模型再切思考强度，避免切模时的默认档位覆盖显式指定值。
+ */
+export async function updateTeamMemberSessionConfig(
+  sessionId: string,
+  patch: MemberSessionConfigPatch,
+): Promise<MemberSessionConfigUpdateResult> {
+  if (!patch.model && !patch.thinkingLevel) {
+    throw new Error("至少需要提供 model 或 thinkingLevel 之一");
+  }
+  if (patch.thinkingLevel !== undefined && !isThinkingLevel(patch.thinkingLevel)) {
+    throw new Error(`无效的 thinkingLevel: ${patch.thinkingLevel}`);
+  }
+  const session = await openSessionForDelivery(sessionId);
+  await session.waitUntilReady();
+  if (!session.isAlive()) {
+    throw new Error("成员会话已关闭，无法更新模型配置");
+  }
+  const wasRunning = session.isRunning();
+  if (patch.model) {
+    await session.send({
+      type: "set_model",
+      provider: patch.model.provider,
+      modelId: patch.model.modelId,
+    });
+  }
+  if (patch.thinkingLevel) {
+    await session.send({
+      type: "set_thinking_level",
+      level: patch.thinkingLevel,
+    });
+  }
+  const appliedModel = session.inner.model
+    ? { provider: session.inner.model.provider, modelId: session.inner.model.id }
+    : undefined;
+  const rawThinking = session.inner.agent.state?.thinkingLevel;
+  const appliedThinking = isThinkingLevel(rawThinking) ? rawThinking : undefined;
+  return {
+    ...(appliedModel ? { model: appliedModel } : {}),
+    ...(appliedThinking ? { thinkingLevel: appliedThinking } : {}),
+    wasRunning,
+  };
+}
+
+export interface PauseTeamMemberResult {
+  member: TeamMember;
+  aborted: boolean;
+  alreadyPaused: boolean;
+}
+
+class TeamMemberPausedDuringWakeError extends Error {
+  readonly member: TeamMember;
+
+  constructor(member: TeamMember) {
+    super(`成员 ${member.name} 在投递前已被暂停`);
+    this.name = "TeamMemberPausedDuringWakeError";
+    this.member = member;
+  }
+}
+
+/** 在 wakeSession 真正投递前的临界区重新核对成员归属与暂停状态，拦住在等待初始化期间被暂停的在途消息。 */
+function assertTeamMemberActiveBeforeDeliver(teamId: string, memberId: string): void {
+  const latestTeam = getTeam(teamId);
+  if (!latestTeam) throw new Error(`团队 ${teamId} 已解散，取消投递`);
+  const latestMember = latestTeam.members.find((member) => member.id === memberId);
+  if (!latestMember) throw new Error(`成员 ${memberId} 已不在团队中，取消投递`);
+  if (latestMember.paused) throw new TeamMemberPausedDuringWakeError(latestMember);
+}
+
+/** 暂停成员：先落盘 paused 标记拦截后续唤醒，若当前正在运行则以 keepQueue 模式 abort，避免丢弃尚未发送的用户排队消息。 */
+export async function pauseTeamMember(
+  teamId: string,
+  memberId: string,
+  options?: { reason?: string },
+): Promise<PauseTeamMemberResult> {
+  const team = getTeam(teamId);
+  if (!team) throw new Error(`团队 ${teamId} 不存在`);
+  const target = team.members.find((member) => member.id === memberId);
+  if (!target) throw new Error(`成员 ${memberId} 不存在`);
+  if (target.role === "leader") throw new Error("leader 不能被暂停");
+
+  const alreadyPaused = Boolean(target.paused);
+  const updated = await setTeamMemberPaused(teamId, memberId, true, { reason: options?.reason });
+  let aborted = false;
+  const live = getRpcSession(updated.sessionId);
+  if (live?.isAlive() && live.isRunning()) {
+    // 暂停不是前端点 Stop：没有调用方会把 abort 返回值放回输入框，必须保留排队消息。
+    await live.send({ type: "abort", keepQueue: true });
+    aborted = true;
+  }
+  return { member: updated, aborted, alreadyPaused };
+}
+
+export interface ResumeTeamMemberResult {
+  member: TeamMember;
+  wasPaused: boolean;
+  woke: boolean;
+}
+
+/** 恢复成员：清除 paused 标记；禁止恢复 Leader 或自身，带 message 唤醒时复用防循环校验。 */
+export async function resumeTeamMember(
+  teamId: string,
+  memberId: string,
+  options?: { message?: string; fromLeader?: TeamMember; currentHop?: number },
+): Promise<ResumeTeamMemberResult> {
+  const team = getTeam(teamId);
+  if (!team) throw new Error(`团队 ${teamId} 不存在`);
+  const target = team.members.find((member) => member.id === memberId);
+  if (!target) throw new Error(`成员 ${memberId} 不存在`);
+  if (target.role === "leader") throw new Error("leader 不能被暂停或恢复");
+  if (options?.fromLeader && target.id === options.fromLeader.id) {
+    throw new Error("不能恢复或唤醒自己");
+  }
+
+  const wasPaused = Boolean(target.paused);
+  const instruction = options?.message?.trim();
+  if (instruction && !wasPaused) {
+    throw new Error(`成员 ${target.name} 当前未处于暂停状态，请直接使用 team_send 发送消息。`);
+  }
+
+  const nextHop = (options?.currentHop ?? 0) + 1;
+  if (instruction) {
+    if (nextHop > MAX_TEAM_MESSAGE_HOPS) {
+      throw new Error(`本条消息链已连续转发 ${MAX_TEAM_MESSAGE_HOPS} 次，已停止继续转发以防死循环。请更新看板或等待用户进一步指示。`);
+    }
+    const actorId = options?.fromLeader?.id ?? team.members.find((member) => member.role === "leader")?.id ?? "leader";
+    checkPairRateLimit(team.id, actorId, target.id);
+  }
+
+  const updated = await setTeamMemberPaused(teamId, memberId, false);
+  let woke = false;
+  if (instruction) {
+    const leaderLabel = options?.fromLeader
+      ? (options.fromLeader.title ? `${options.fromLeader.name}（${options.fromLeader.title}）` : options.fromLeader.name)
+      : "Leader";
+    await wakeSession({
+      sessionId: updated.sessionId,
+      cwd: updated.cwd,
+      customType: TEAM_MESSAGE_TYPE,
+      content: `[团队消息 · ${leaderLabel} 已恢复你的工作]\n${instruction}`,
+      details: {
+        teamId: team.id,
+        ...(options?.fromLeader ? { fromMemberId: options.fromLeader.id, fromName: options.fromLeader.name } : {}),
+        toMemberId: updated.id,
+        toName: updated.name,
+        kind: "member-resume",
+        hop: nextHop,
+      },
+      delivery: "followUp",
+      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(team.id, updated.id),
+      onLateError: (error) => {
+        console.warn(`[pi-web] 恢复成员后唤醒执行失败 (${updated.name}):`, error);
+      },
+    });
+    woke = true;
+  }
+  return { member: updated, wasPaused, woke };
+}
+
+/** 当成员或看板试图唤醒已暂停成员时，告知 Leader 由其决定是否恢复或改派。 */
+async function notifyLeaderAboutPausedTarget(options: {
+  team: Team;
+  target: TeamMember;
+  actorId: string;
+  actorLabel: string;
+  summary: string;
+  currentHop?: number;
+  kind: "paused-message-blocked" | "paused-reviewer-blocked";
+  cardId?: string;
+}): Promise<{ notified: boolean; error?: string }> {
+  const leader = options.team.members.find((member) => member.role === "leader");
+  if (!leader || leader.id === options.actorId) {
+    return { notified: false };
+  }
+  const nextHop = (options.currentHop ?? 0) + 1;
+  if (nextHop > MAX_TEAM_MESSAGE_HOPS) {
+    return { notified: false, error: "已达转发跳数上限，未能自动通知 Leader" };
+  }
+  try {
+    checkPairRateLimit(options.team.id, options.actorId, leader.id);
+  } catch (error) {
+    return { notified: false, error: error instanceof Error ? error.message : String(error) };
+  }
+
+  const reasonLine = options.target.pausedReason ? `暂停原因：${options.target.pausedReason}` : undefined;
+  const lines = [
+    `[团队暂停拦截通知] ${options.actorLabel} 尝试联系已暂停成员 ${options.target.name}（${options.target.title || "成员"}），消息未送达。`,
+    ...(reasonLine ? [reasonLine] : []),
+    options.summary,
+    `请决定是否调用 team_member_resume 恢复 ${options.target.name}，或改派其他成员处理。`,
+  ];
+  try {
+    await wakeSession({
+      sessionId: leader.sessionId,
+      cwd: leader.cwd,
+      customType: TEAM_MESSAGE_TYPE,
+      content: lines.join("\n"),
+      details: {
+        teamId: options.team.id,
+        fromMemberId: options.actorId,
+        toMemberId: leader.id,
+        toName: leader.name,
+        targetMemberId: options.target.id,
+        targetName: options.target.name,
+        ...(options.cardId ? { cardId: options.cardId } : {}),
+        kind: options.kind,
+        hop: nextHop,
+      },
+      delivery: "followUp",
+      onLateError: (error) => {
+        console.warn(`[pi-web] 通知 Leader 处理暂停拦截失败 (${options.target.name}):`, error);
+      },
+    });
+    return { notified: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[pi-web] 无法通知 Leader 处理暂停拦截 (${options.target.name}):`, message);
+    return { notified: false, error: message };
+  }
+}
+
+async function rejectPausedTeamMessage(input: SendTeamMessageInput, target: TeamMember, body: string): Promise<never> {
+  const reasonSuffix = target.pausedReason ? `（原因：${target.pausedReason}）` : "";
+  if (input.from.role === "leader") {
+    throw new Error(`成员 ${target.name} 当前处于已暂停状态${reasonSuffix}，消息未发送。如需继续请先调用 team_member_resume 恢复该成员。`);
+  }
+  const fromLabel = input.from.title ? `${input.from.name}（${input.from.title}）` : input.from.name;
+  const preview = body.length > 240 ? `${body.slice(0, 240)}…` : body;
+  const latestTeam = getTeam(input.team.id) ?? input.team;
+  const notified = await notifyLeaderAboutPausedTarget({
+    team: latestTeam,
+    target,
+    actorId: input.from.id,
+    actorLabel: fromLabel,
+    summary: `原消息摘要：${preview}`,
+    currentHop: input.currentHop,
+    kind: "paused-message-blocked",
+  });
+  const leaderSuffix = notified.notified
+    ? "系统已通知 Leader 由其决定是否恢复或改派。"
+    : (notified.error ? `（未能自动通知 Leader：${notified.error}）` : "请联系 Leader 决定是否恢复或改派。");
+  throw new Error(`成员 ${target.name} 当前已被 Leader 暂停${reasonSuffix}，消息未送达。${leaderSuffix}`);
+}
+
+/** 发送团队消息：走 session-wake 唤醒目标成员会话；目标已暂停或在等待初始化期间被暂停时拒绝投递并告知 Leader。 */
 export async function sendTeamMessage(input: SendTeamMessageInput): Promise<{ to: TeamMember; hop: number }> {
   const body = input.message.trim();
   if (!body) throw new Error("消息内容不能为空");
   const target = resolveMember(input.team, input.toNameOrId);
   if (!target) throw new Error(`团队里找不到成员 "${input.toNameOrId}"`);
   if (target.id === input.from.id) throw new Error("不能给自己发团队消息");
+
+  if (target.paused) {
+    await rejectPausedTeamMessage(input, target, body);
+  }
 
   const nextHop = (input.currentHop ?? 0) + 1;
   if (nextHop > MAX_TEAM_MESSAGE_HOPS) {
@@ -544,28 +993,72 @@ export async function sendTeamMessage(input: SendTeamMessageInput): Promise<{ to
 
   const fromLabel = input.from.title ? `${input.from.name}（${input.from.title}）` : input.from.name;
   const content = `[团队消息 · 来自 ${fromLabel}]\n${body}`;
-  await wakeSession({
-    sessionId: target.sessionId,
-    cwd: target.cwd,
-    customType: TEAM_MESSAGE_TYPE,
-    content,
-    details: {
-      teamId: input.team.id,
-      fromMemberId: input.from.id,
-      fromName: input.from.name,
-      toMemberId: target.id,
-      toName: target.name,
-      hop: nextHop,
-    },
-    delivery: input.delivery ?? "followUp",
-    onLateError: (error) => {
-      console.warn(`[pi-web] 团队消息后续执行失败 (${input.from.name} -> ${target.name}):`, error);
-    },
-  });
+  try {
+    await wakeSession({
+      sessionId: target.sessionId,
+      cwd: target.cwd,
+      customType: TEAM_MESSAGE_TYPE,
+      content,
+      details: {
+        teamId: input.team.id,
+        fromMemberId: input.from.id,
+        fromName: input.from.name,
+        toMemberId: target.id,
+        toName: target.name,
+        hop: nextHop,
+      },
+      delivery: input.delivery ?? "followUp",
+      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(input.team.id, target.id),
+      onLateError: (error) => {
+        console.warn(`[pi-web] 团队消息后续执行失败 (${input.from.name} -> ${target.name}):`, error);
+      },
+    });
+  } catch (error) {
+    if (error instanceof TeamMemberPausedDuringWakeError) {
+      await rejectPausedTeamMessage(input, error.member, body);
+    }
+    throw error;
+  }
   return { to: target, hop: nextHop };
 }
 
-/** 当卡片流转到 review 且指定了审核人时，自动发一条团队消息通知审核人。 */
+async function handlePausedReviewerNotification(options: {
+  team: Team;
+  card: TeamCard;
+  actorName: string;
+  actorId?: string;
+  note?: string;
+  currentHop?: number;
+}, reviewer: TeamMember): Promise<{ notified: false; reviewerName: string; error: string }> {
+  const latestTeam = getTeam(options.team.id) ?? options.team;
+  const actor = options.actorId ? latestTeam.members.find((member) => member.id === options.actorId) : undefined;
+  if (actor?.role === "leader") {
+    return {
+      notified: false,
+      reviewerName: reviewer.name,
+      error: "审核人已暂停，未自动通知，请先恢复或改派审核人",
+    };
+  }
+  const leaderNotified = await notifyLeaderAboutPausedTarget({
+    team: latestTeam,
+    target: reviewer,
+    actorId: options.actorId ?? "user",
+    actorLabel: options.actorName,
+    summary: `卡片 [${options.card.id}]「${options.card.title}」已移至待审核${options.note ? `（说明：${options.note}）` : ""}，但审核人 ${reviewer.name} 当前已暂停。`,
+    currentHop: options.currentHop,
+    kind: "paused-reviewer-blocked",
+    cardId: options.card.id,
+  });
+  return {
+    notified: false,
+    reviewerName: reviewer.name,
+    error: leaderNotified.notified
+      ? "审核人已暂停，未自动通知（已告知 Leader 决定）"
+      : `审核人已暂停，未自动通知${leaderNotified.error ? `（${leaderNotified.error}）` : ""}`,
+  };
+}
+
+/** 当卡片流转到 review 且指定了审核人时，自动发一条团队消息通知审核人；审核人已暂停或在投递前被暂停时改通知 Leader。 */
 export async function notifyCardReviewer(options: {
   team: Team;
   card: TeamCard;
@@ -582,6 +1075,10 @@ export async function notifyCardReviewer(options: {
   }
   const reviewer = options.team.members.find((member) => member.id === options.card.reviewerId);
   if (!reviewer) return { notified: false };
+
+  if (reviewer.paused) {
+    return handlePausedReviewerNotification(options, reviewer);
+  }
 
   const nextHop = (options.currentHop ?? 0) + 1;
   if (nextHop > MAX_TEAM_MESSAGE_HOPS) {
@@ -613,19 +1110,26 @@ export async function notifyCardReviewer(options: {
         hop: nextHop,
       },
       delivery: "followUp",
+      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(options.team.id, reviewer.id),
       onLateError: (error) => {
         console.warn(`[pi-web] 审核通知执行失败 (${options.card.id} -> ${reviewer.name}):`, error);
       },
     });
     return { notified: true, reviewerName: reviewer.name };
   } catch (error) {
+    if (error instanceof TeamMemberPausedDuringWakeError) {
+      return handlePausedReviewerNotification(options, error.member);
+    }
     const message = error instanceof Error ? error.message : String(error);
     console.warn(`[pi-web] 无法通知审核人 ${reviewer.name}:`, message);
     return { notified: false, reviewerName: reviewer.name, error: message };
   }
 }
 
-/** 结合运行中会话集合，格式化成员当前状态，供 team_list 与看板使用。 */
-export function getMemberRuntimeStatus(sessionId: string): "running" | "idle" {
+export type TeamMemberRuntimeStatus = "running" | "idle" | "paused";
+
+/** 结合运行中会话集合与暂停标记，格式化成员当前状态，供 team_list 与看板使用。 */
+export function getMemberRuntimeStatus(sessionId: string, paused?: boolean): TeamMemberRuntimeStatus {
+  if (paused) return "paused";
   return getRunningRpcSessionIds().includes(sessionId) ? "running" : "idle";
 }

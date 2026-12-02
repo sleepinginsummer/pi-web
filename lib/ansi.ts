@@ -37,6 +37,8 @@ export interface AnsiSegment {
 }
 
 export function stripAnsi(text: string): string {
+  // Called on whole streamed replies: text with no ESC skips both scans.
+  if (!text.includes("\x1B")) return text;
   return text.replace(TUI_CURSOR_MARKER_RE, "").replace(ANSI_ESCAPE_RE, "");
 }
 

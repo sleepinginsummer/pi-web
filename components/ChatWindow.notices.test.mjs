@@ -35,6 +35,7 @@ const jiti = createJiti(import.meta.url, {
 });
 const { NoticeShelf } = await jiti.import("./NoticeShelf.tsx");
 const chatWindowSource = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf8");
+const noticeShelfSource = await readFile(new URL("./NoticeShelf.tsx", import.meta.url), "utf8");
 
 const notice = {
   id: "notice-1",
@@ -136,4 +137,19 @@ test("terminal QR codes in a notice keep every space and one monospace grid (#75
   assert.ok(art, "the block-character lines render as terminal art");
   assert.equal(art.textContent, qr);
   assert.match(container.querySelector(".notice-shelf-message").textContent, /^Scan to sign in:\n[\s\S]*\nthen return here$/);
+});
+
+test("keeps the floating notices above the composer, scrolling when they do not fit (#1780)", () => {
+  // The shelf floats inside the transcript's box, which ends where the composer
+  // starts. Anchored to the whole chat column, a stack of tall notices ran over
+  // the composer on a phone and took its taps.
+  const transcriptBox = chatWindowSource.indexOf('<div className="chat-scroll-pane relative flex min-h-0 min-w-0 flex-1 overflow-hidden">');
+  const shelf = chatWindowSource.indexOf("<NoticeShelf", transcriptBox);
+  const composer = chatWindowSource.lastIndexOf("{chatInputElement}");
+  assert.ok(transcriptBox !== -1 && shelf > transcriptBox && shelf < composer);
+
+  // The floating shelf is capped to that box and scrolls; its cards keep their
+  // own height instead of being squeezed to the minimum.
+  assert.match(noticeShelfSource, /\.\.\.\(floating \? \{\s*maxHeight: "100%",\s*overflowY: "auto",/);
+  assert.match(noticeShelfSource, /className="notice-shelf-item"[\s\S]*?flexShrink: 0,/);
 });

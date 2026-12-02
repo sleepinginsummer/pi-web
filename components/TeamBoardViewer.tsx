@@ -203,8 +203,15 @@ export function TeamBoardViewer({ teamId, fallbackLabel, onOpenMemberSession }: 
           {sortedMembers.map((member) => {
             const awaiting = awaitingIds.has(member.sessionId);
             const running = runningIds.has(member.sessionId);
-            const statusText = awaiting ? t("teams.boardAwaiting") : running ? t("teams.boardRunning") : t("teams.boardIdle");
-            const dotColor = awaiting ? "#f59e0b" : running ? "#22c55e" : "var(--text-dim)";
+            const paused = Boolean(member.paused);
+            const statusText = paused
+              ? t("teams.boardPaused")
+              : awaiting
+                ? t("teams.boardAwaiting")
+                : running
+                  ? t("teams.boardRunning")
+                  : t("teams.boardIdle");
+            const dotColor = paused ? "#9ca3af" : awaiting ? "#f59e0b" : running ? "#22c55e" : "var(--text-dim)";
             return (
               <button
                 key={member.id}

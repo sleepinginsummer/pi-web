@@ -89,7 +89,7 @@ test("session reads use the live SessionManager before requiring a JSONL path", 
   const pathLookup = browseSnapshot.indexOf("resolveSessionPath(sessionId)");
   assert.ok(liveLookup >= 0);
   assert.ok(pathLookup > liveLookup);
-  assert.match(detailRoute, /getRpcSession\(id\)/);
+  assert.ok(detailRoute.includes("getLiveRpcSession(id)"), "详情读取应先找存活 wrapper");
   assert.match(contextRoute, /readSessionBrowseSnapshot\(id\)/);
 });
 

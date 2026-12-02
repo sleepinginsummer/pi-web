@@ -56,6 +56,14 @@ export type AttentionEvent =
       kind: "custom";
       sessionId: string;
       requestId: string;
+    }
+  | {
+      type: "attention";
+      kind: "notify";
+      sessionId: string;
+      requestId: string;
+      title?: string;
+      body: string;
     };
 
 type AttentionEventListener = (event: AttentionEvent) => void;
@@ -85,6 +93,33 @@ export function subscribeAttentionEvents(listener: AttentionEventListener): () =
   const listeners = getListeners();
   listeners.add(listener);
   return () => { listeners.delete(listener); };
+}
+
+/** 主动向浏览器推送一条需要用户关注的 pi-web 通知（例如团队 Leader 汇报完成或请求决策）。 */
+export function publishUserNotificationEvent(
+  sessionId: string,
+  options: { title?: string; body: string; requestId?: string },
+): AttentionEvent {
+  const attentionEvent: AttentionEvent = {
+    type: "attention",
+    kind: "notify",
+    sessionId,
+    requestId: options.requestId ?? `notify-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    ...(options.title?.trim() ? { title: options.title.trim() } : {}),
+    body: options.body.trim(),
+  };
+  for (const listener of getListeners()) {
+    try {
+      listener(attentionEvent);
+    } catch (error) {
+      console.error("主动通知监听器执行失败", {
+        sessionId,
+        requestId: attentionEvent.requestId,
+        error,
+      });
+    }
+  }
+  return attentionEvent;
 }
 
 /** 从会话事件中提取需要用户关注的交互，普通运行事件不会进入全局总线。 */

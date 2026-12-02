@@ -61,6 +61,7 @@ export function agentStatusUrl(sessionId: string): string {
 export async function sendAgentCommand<T = unknown>(
   sessionId: string,
   command: Record<string, unknown>,
+  options?: { signal?: AbortSignal },
 ): Promise<T> {
   const isSubmitCommand = command.type === "prompt"
     || command.type === "steer"
@@ -88,7 +89,11 @@ export async function sendAgentCommand<T = unknown>(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     // 只有提交类命令等得起：静默排队或扩展绑定变慢时不能永久占住输入框。
-    ...(isSubmitCommand ? { signal: AbortSignal.timeout(SUBMIT_COMMAND_TIMEOUT_MS) } : {}),
+    signal: isSubmitCommand
+      ? (options?.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(SUBMIT_COMMAND_TIMEOUT_MS)])
+        : AbortSignal.timeout(SUBMIT_COMMAND_TIMEOUT_MS))
+      : options?.signal,
     body: requestBody,
   });
   const body = (await res.json().catch(() => ({}))) as {

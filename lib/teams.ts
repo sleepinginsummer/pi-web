@@ -102,11 +102,31 @@ function normalizeTeam(team: Team): Team {
   return {
     ...team,
     prompt: typeof team.prompt === "string" ? team.prompt : "",
-    members: team.members.filter(isMember).map((member) => ({
-      ...member,
-      title: typeof member.title === "string" ? member.title : "",
-      prompt: typeof member.prompt === "string" ? member.prompt : "",
-    })),
+    members: team.members.filter(isMember).map((member) => {
+      const normalized: TeamMember = {
+        ...member,
+        title: typeof member.title === "string" ? member.title : "",
+        prompt: typeof member.prompt === "string" ? member.prompt : "",
+      };
+      if (member.paused === true) {
+        normalized.paused = true;
+        if (typeof member.pausedAt === "number" && Number.isFinite(member.pausedAt)) {
+          normalized.pausedAt = member.pausedAt;
+        } else {
+          delete normalized.pausedAt;
+        }
+        if (typeof member.pausedReason === "string" && member.pausedReason.trim()) {
+          normalized.pausedReason = member.pausedReason.trim();
+        } else {
+          delete normalized.pausedReason;
+        }
+      } else {
+        delete normalized.paused;
+        delete normalized.pausedAt;
+        delete normalized.pausedReason;
+      }
+      return normalized;
+    }),
     cards: team.cards.filter((card) => card && typeof card.id === "string" && typeof card.title === "string")
       .map((card) => ({
         ...card,
@@ -472,17 +492,89 @@ export async function updateTeamMember(
   }, path, now);
 }
 
+/** 切换成员暂停状态；leader 不能被暂停。恢复时清空暂停时间戳与原因。 */
+export async function setTeamMemberPaused(
+  teamId: string,
+  memberId: string,
+  paused: boolean,
+  options?: { reason?: string },
+  now?: number,
+  path = getTeamsPath(),
+): Promise<TeamMember> {
+  return mutateTeam(teamId, (team, ts) => {
+    const current = team.members.find((member) => member.id === memberId);
+    if (!current) throw new Error(`成员 ${memberId} 不存在`);
+    if (paused && current.role === "leader") throw new Error("leader 不能被暂停");
+    const nextMember: TeamMember = { ...current };
+    if (paused) {
+      const reason = checkText("暂停原因", options?.reason, MAX_TITLE_LENGTH);
+      nextMember.paused = true;
+      nextMember.pausedAt = current.paused && current.pausedAt ? current.pausedAt : ts;
+      if (reason) {
+        nextMember.pausedReason = reason;
+      } else if (!current.paused) {
+        delete nextMember.pausedReason;
+      }
+    } else {
+      delete nextMember.paused;
+      delete nextMember.pausedAt;
+      delete nextMember.pausedReason;
+    }
+    return {
+      team: { ...team, members: team.members.map((item) => item.id === memberId ? nextMember : item) },
+      result: nextMember,
+    };
+  }, path, now);
+}
+
+/** 原地替换成员绑定的会话 ID（用于单点归档 Leader 对话后原地开启新对话，保留团队其他成员与看板）。 */
+export async function replaceTeamMemberSession(
+  teamId: string,
+  memberId: string,
+  newSessionId: string,
+  now?: number,
+  path = getTeamsPath(),
+  options?: { expectedSessionId?: string; aroundSave?: (updated: TeamMember, previous: TeamMember, commitTeams: () => void) => void | Promise<void> },
+): Promise<{ updated: TeamMember; previous: TeamMember }> {
+  if (!newSessionId) throw new Error("sessionId 不能为空");
+  return mutateTeam(teamId, (team) => {
+    const current = team.members.find((member) => member.id === memberId);
+    if (!current) throw new Error(`成员 ${memberId} 不存在`);
+    if (options?.expectedSessionId !== undefined && current.sessionId !== options.expectedSessionId) {
+      throw new Error("成员会话已变化，请刷新后重试");
+    }
+    const nextMember: TeamMember = {
+      ...current,
+      sessionId: newSessionId,
+    };
+    delete nextMember.lastActivity;
+    delete nextMember.paused;
+    delete nextMember.pausedAt;
+    delete nextMember.pausedReason;
+    return {
+      team: { ...team, members: team.members.map((item) => item.id === memberId ? nextMember : item) },
+      result: { updated: nextMember, previous: current },
+      ...(options?.aroundSave
+        ? { aroundWrite: (commitTeams: () => void) => options.aroundSave!(nextMember, current, commitTeams) }
+        : {}),
+    };
+  }, path, now);
+}
+
 /** 把成员移出团队（会话保留）；leader 不能移除，他负责的卡片改为未分配。 */
 export async function removeTeamMember(
   teamId: string,
   memberId: string,
   now?: number,
   path = getTeamsPath(),
-  options?: { aroundSave?: (removed: TeamMember, commitTeams: () => void) => void | Promise<void> },
+  options?: { expectedSessionId?: string; aroundSave?: (removed: TeamMember, commitTeams: () => void) => void | Promise<void> },
 ): Promise<TeamMember> {
   return mutateTeam(teamId, (team, ts) => {
     const member = team.members.find((item) => item.id === memberId);
     if (!member) throw new Error(`成员 ${memberId} 不存在`);
+    if (options?.expectedSessionId !== undefined && member.sessionId !== options.expectedSessionId) {
+      throw new Error("成员会话已变化，请刷新后重试");
+    }
     if (member.role === "leader") throw new Error("leader 不能被移出团队");
     const cards = team.cards.map((card) => {
       const clearsAssignee = card.assigneeId === memberId;

@@ -1,18 +1,23 @@
 import type { AgentMessage, AssistantMessage, AssistantContentBlock, TextContent, ThinkingContent, ToolCallContent } from "./types";
-
-function isObject(val: unknown): val is Record<string, unknown> {
-  return typeof val === "object" && val !== null && !Array.isArray(val);
-}
+import { isRecord } from "./is-record";
 
 function streamingRawInput(block: Record<string, unknown>): string | undefined {
   if (typeof block.rawInput === "string") return block.rawInput;
   if (typeof block.partialJson === "string") return block.partialJson;
   if (typeof block.partialArgs === "string") return block.partialArgs;
-  return undefined;
+
+  const customInput = isRecord(block.customInput) ? block.customInput : null;
+  const property = customInput && typeof customInput.property === "string"
+    ? customInput.property
+    : null;
+  const args = isRecord(block.arguments) ? block.arguments : null;
+  return property && args && typeof args[property] === "string"
+    ? args[property]
+    : undefined;
 }
 
 function normalizeToolCallBlock(block: unknown, includeStreamingRawInput = false): ToolCallContent | null {
-  if (!isObject(block) || block.type !== "toolCall") return null;
+  if (!isRecord(block) || block.type !== "toolCall") return null;
   const normalized: ToolCallContent = {
     type: "toolCall",
     toolCallId: typeof block.toolCallId === "string" ? block.toolCallId : (typeof block.id === "string" ? block.id : ""),
@@ -33,7 +38,7 @@ function normalizeToolCallBlock(block: unknown, includeStreamingRawInput = false
  * 只处理文本块开头的完整标签，避免改写普通 Markdown、代码示例或用户内容。
  */
 function normalizeThinkingTextBlock(block: unknown): AssistantContentBlock[] | null {
-  if (!isObject(block) || block.type !== "text" || typeof block.text !== "string") return null;
+  if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") return null;
   const match = block.text.match(/^\s*<thinking>([\s\S]*?)<\/thinking>([\s\S]*)$/i);
   if (!match || match[1].trim() === "") return null;
 

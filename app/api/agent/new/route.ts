@@ -9,7 +9,7 @@ import { invalidateSessionListCache, readSessionHeader, resolveSessionPath } fro
 import { getRpcSession, startRpcSession } from "@/lib/rpc-manager";
 import { getNewSessionOperationRegistry } from "@/lib/new-session-operation-registry";
 import { cwdMissingBody } from "@/lib/missing-cwd";
-
+import { errorMessage } from "@/lib/errors";
 
 function parseThinkingLevel(value: unknown): ThinkingLevel | undefined {
   if (value === undefined) return undefined;
@@ -300,7 +300,7 @@ export async function POST(req: Request) {
     }
   } catch (error) {
     return NextResponse.json({
-      error: error instanceof Error ? error.message : String(error),
+      error: errorMessage(error),
       ...((commandType === "prompt" || commandType === "submit_first_prompt") && !promptAccepted
         ? { code: "prompt_rejected", accepted: false }
         : {}),

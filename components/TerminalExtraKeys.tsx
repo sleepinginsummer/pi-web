@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useSyncExternalStore, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import {
+  NO_TERMINAL_MODIFIERS,
   TERMINAL_EXTRA_KEY_ROWS,
   TERMINAL_REPEATING_KEYS,
   type TerminalExtraKey,
@@ -50,25 +51,50 @@ export function useTerminalExtraKeysVisible(): boolean {
   return useSyncExternalStore(subscribeTouchPortrait, getTouchPortrait, () => false);
 }
 
+/**
+ * CTRL and ALT are one-shot: the next extra key or typed character takes them
+ * (`consumeModifiers()`) and clears them. The ref lets input handlers registered
+ * once read the current state.
+ */
+export function useTerminalModifiers() {
+  const [modifiers, setModifiers] = useState<TerminalModifiers>(NO_TERMINAL_MODIFIERS);
+  const modifiersRef = useRef(modifiers);
+  const consumeModifiers = useCallback(() => {
+    const current = modifiersRef.current;
+    if (current.ctrl || current.alt) {
+      modifiersRef.current = NO_TERMINAL_MODIFIERS;
+      setModifiers(NO_TERMINAL_MODIFIERS);
+    }
+    return current;
+  }, []);
+  const toggleModifier = useCallback((modifier: TerminalModifier) => {
+    const next = { ...modifiersRef.current, [modifier]: !modifiersRef.current[modifier] };
+    modifiersRef.current = next;
+    setModifiers(next);
+  }, []);
+  return { modifiers, consumeModifiers, toggleModifier };
+}
+
 interface Props {
   modifiers: TerminalModifiers;
+  disabled?: boolean;
   onKey: (key: TerminalExtraKey) => void;
   onToggleModifier: (modifier: TerminalModifier) => void;
 }
 
-export function TerminalExtraKeys({ modifiers, onKey, onToggleModifier }: Props) {
+export function TerminalExtraKeys({ modifiers, onKey, onToggleModifier, disabled = false }: Props) {
   const { t } = useI18n();
   const repeatTimer = useRef<number | null>(null);
 
-  const stopRepeat = () => {
+  const stopRepeat = useCallback(() => {
     if (repeatTimer.current !== null) window.clearTimeout(repeatTimer.current);
     repeatTimer.current = null;
-  };
-  useEffect(() => stopRepeat, []);
+  }, []);
+  useEffect(() => stopRepeat, [disabled, stopRepeat]);
 
   const press = (event: PointerEvent<HTMLButtonElement>, key: TerminalExtraKey | TerminalModifier) => {
     event.preventDefault();
-    if (event.button !== 0) return;
+    if (disabled || event.button !== 0) return;
     stopRepeat();
     if (key === "ctrl" || key === "alt") {
       onToggleModifier(key);
@@ -91,6 +117,7 @@ export function TerminalExtraKeys({ modifiers, onKey, onToggleModifier }: Props)
           <button
             key={key}
             type="button"
+            disabled={disabled}
             tabIndex={-1}
             className={modifier && modifiers[key] ? "is-active" : undefined}
             aria-pressed={modifier ? modifiers[key] : undefined}

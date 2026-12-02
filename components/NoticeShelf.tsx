@@ -49,7 +49,18 @@ export function NoticeShelf({
 
   if (notices.length === 0) return null;
   return (
-    <div className="notice-shelf" style={{ marginBottom: floating ? 0 : 10 }}>
+    <div
+      className="notice-shelf"
+      style={{
+        marginBottom: floating ? 0 : 10,
+        ...(floating ? {
+          maxHeight: "100%",
+          overflowY: "auto",
+          display: "flex",
+          flexDirection: "column",
+        } : {}),
+      }}
+    >
       {notices.map((notice, index) => {
         const color = notice.type === "error"
           ? "#ef4444"
@@ -65,6 +76,7 @@ export function NoticeShelf({
             className="notice-shelf-item"
             data-expanded={expanded ? "true" : undefined}
             style={{
+              flexShrink: 0,
               marginBottom: index === notices.length - 1 ? 0 : 6,
               animation: notice.exiting
                 ? "notice-shelf-out 0.18s ease-in forwards"

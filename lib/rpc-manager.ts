@@ -52,7 +52,10 @@ import {
   preferUserPowerShellExtension,
 } from "./project-command-env";
 import { llamaCppExtension } from "./pi-sdk-internals";
+import { invalidateSessionManagerCache, openSessionManager, readLatestSessionEntryId } from "./session-reader";
+import { expandSessionReferences, resolveSessionReferenceForSend } from "./session-reference";
 import { computeLiveSessionTotalActiveMs } from "./session-timing";
+import { realPathOrResolved } from "./paths";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { persistExplicitStartupPreferences } from "./startup-preferences";
 import { resolveStartupThinkingRecommendation } from "./startup-thinking-recommendation";
@@ -88,6 +91,7 @@ import {
   readSubagentRun,
   readSubagentSessionResources,
   settleOrphanedSubagentStatus,
+  configuredPackageRoots,
   subagentExtensionLoaderOptions,
   subagentToolOptions,
   SUBAGENT_CONTROL_TOOL_NAMES,
@@ -106,7 +110,7 @@ import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./c
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
 import { SubmitGuard, createSubmitGuardExtension } from "./submit-guard";
 import { isSystemPromptAddonExtension, projectEffectiveSystemPromptAddon } from "./system-prompt-addon";
-import { findMembershipBySession } from "./teams";
+import { findMembershipBySession, listTeams } from "./teams";
 import { createPiWebBuiltinExtensions, createSubagentCodemodeExtension, createSubagentMcpExtensions } from "./builtin-extensions";
 import type { McpHost, McpMenuServerStatus } from "./mcp-host";
 import { readMcpAdapterCounts, type SessionMcpCounts } from "./session-mcp";
@@ -114,9 +118,9 @@ import type { DebugMcpHost, DebugSessionLifecycle, DebugWrapperSnapshot } from "
 import { mcpPromptPreparation, promptCommandName, type McpCommandCandidate } from "./mcp-command";
 import { createReadOnlyMcpPolicyExtension, createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
 import { createSubagentSkillsBinding } from "./subagent-skills";
-import { isNestedToolExecutionEvent } from "./agent-event-wire";
+import { isNestedToolExecutionEvent, liveToolExecutionEvent, parallelToolCallIds } from "./agent-event-wire";
 import { collectStartupIssues, extensionErrorMessage, limitStartupNotices, type StartupIssue } from "./startup-issues";
-import { collectLiveAssistantNotices, readShowCacheMissNotices, withSessionPrices } from "./transcript-notices-server";
+import { collectLiveAssistantNotices, readNoticeSettings, shownNotices, withSessionPrices } from "./transcript-notices-server";
 import {
   appendClearedSessionToolSelection,
   appendSessionToolSelection,
@@ -225,6 +229,8 @@ type ActiveCustomUi = {
   resolve: (value: unknown) => void;
   settled: boolean;
 };
+
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 type ExtensionUiRequestBody = Record<string, unknown> & {
   method: ExtensionUiRequest["method"];
@@ -391,6 +397,21 @@ const SESSION_SHUTDOWN_DEADLINE_MS = resolveSessionShutdownDeadlineMs();
 /** Bounds `set_model`'s offline provider refresh, as pi's model selector bounds its own. */
 const MODEL_REFRESH_TIMEOUT_MS = 15_000;
 
+const SESSION_REPLACEMENT_COMMAND_TYPES = new Set(["fork", "clone"]);
+// pi writes a session file at the first user message, so a session with no
+// conversation on disk has nothing to copy from yet.
+const UNSAVED_SESSION_FORK_ERROR =
+  "This session has not been saved yet. Send a message before forking it.";
+const COMMANDS_ALLOWED_DURING_SESSION_REPLACEMENT = new Set([
+  "get_state",
+  "get_session_stats",
+  "get_last_assistant_text",
+  "get_tools",
+  "get_commands",
+  "get_argument_completions",
+  "extension_ui_response",
+  "extension_ui_input",
+]);
 export interface RpcSessionStartOptions {
   toolNames?: string[];
   initialModel?: { provider: string; modelId: string };
@@ -418,7 +439,6 @@ function elapsedMs(startedAt: number): number {
 }
 
 const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
-const THINKING_LEVEL_NAMES = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 // The SDK's DEFAULT_THINKING_LEVEL (dist/core/defaults.js), which it does not export.
 const SDK_DEFAULT_THINKING_LEVEL: ThinkingLevel = "medium";
 
@@ -549,6 +569,8 @@ export class AgentSessionWrapper {
   // next stream miss that same event.
   private listeners = new Set<EventListener>();
   private activeToolEvents = new Map<string, ActiveToolEvents>();
+  private completedToolEvents = new Map<string, AgentEvent>();
+  private pendingParallelToolCalls = new Set<string>();
   private pendingUiResponses = new Map<string, PendingUiResponse>();
   private pendingUiRequests = new Map<string, AgentEvent>();
   // SSE 重连时必须先恢复 ask 的完整问题定义，否则逐题 select 会被前端误判为普通单题弹窗。
@@ -577,6 +599,8 @@ export class AgentSessionWrapper {
   private sessionReplacement: "fork" | "clone" | null = null;
   // Whether the last run ended because it was stopped (pi 1.1's `agent_settled.aborted`), not finished.
   private lastRunAborted = false;
+  private readonly manualCompactionWork = new Set<Promise<void>>();
+  private readonly compactWithoutContinuation: AgentSessionLike["compact"] | undefined;
   private promptAdmissionTail: Promise<void> = Promise.resolve();
   private extensionsBound = false;
   private extensionBindingPromise: Promise<void> | null = null;
@@ -758,6 +782,56 @@ export class AgentSessionWrapper {
       },
     });
     installSessionCompactionWriteGuard(this.inner.sessionManager, () => this.assertModelPreferenceWritable());
+
+    // An extension's ctx.compact() calls the public SDK method, and its onComplete may
+    // start the next turn. Observe the call itself: agent_settled and the interrupted
+    // prompt can finish before compaction_start, so neither can tell us whether the
+    // abort is terminal. The wrapper's own `compact` command has no completion callback
+    // and keeps the untracked method: prompts parked meanwhile report their own prompt_done.
+    const compact = inner.compact?.bind(inner);
+    this.compactWithoutContinuation = compact;
+    if (compact) inner.compact = (...args) => this.trackManualCompactionWork(compact(...args));
+    const prompt = inner.prompt?.bind(inner);
+    if (prompt) inner.prompt = (...args) => {
+      // A completion callback can submit a prompt whose async input/auth preflight
+      // has not set isStreaming yet. Follow that promise as well as active runs.
+      const duringCompaction = this.manualCompactionWork.size > 0 && !inner.isCompacting;
+      const operation = prompt(...args);
+      return duringCompaction ? this.trackManualCompactionWork(operation) : operation;
+    };
+  }
+
+  private trackManualCompactionWork<T>(operation: Promise<T>): Promise<T> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.manualCompactionWork.add(promise);
+    const finish = () => {
+      this.manualCompactionWork.delete(promise);
+      resolve();
+      this.notifyAgentRunCompleteIfIdle();
+      this.checkExtensionShutdown();
+    };
+    // Attach after the caller: the SDK's await in ctx.compact() must get to run
+    // onComplete (or onError) before we decide whether its session will continue.
+    queueMicrotask(() => { void operation.then(finish, finish); });
+    return operation;
+  }
+
+  waitForCompactionContinuation(): Promise<void> | undefined {
+    if (this.manualCompactionWork.size === 0) return;
+    return this.drainManualCompactionWork();
+  }
+
+  private async drainManualCompactionWork(): Promise<void> {
+    for (;;) {
+      if (this.manualCompactionWork.size > 0) {
+        await Promise.all(this.manualCompactionWork);
+      } else if (this.inner.isStreaming) {
+        // sendCustomMessage({ triggerTurn: true }) starts a run without prompt().
+        await this.inner.waitForIdle();
+      } else {
+        return;
+      }
+    }
   }
 
   get sessionObserver(): SessionObserver {
@@ -1002,7 +1076,8 @@ export class AgentSessionWrapper {
   }
 
   isRunning(): boolean {
-    return this._alive && (this.pendingPrompts.active || this.inner.isStreaming || this.inner.isCompacting || this.shellRunning);
+    return this._alive && (this.pendingPrompts.active || this.inner.isStreaming || this.inner.isCompacting
+      || this.manualCompactionWork.size > 0 || this.shellRunning);
   }
 
   /**
@@ -1257,6 +1332,8 @@ export class AgentSessionWrapper {
         invalidateSessionListCache();
         // Every tool call of the run has finished; nothing is left to replay.
         this.activeToolEvents.clear();
+        this.completedToolEvents.clear();
+        this.pendingParallelToolCalls.clear();
         // SDK 的 agent_end 携带完整消息数组；缓存到 agent_settled 时做未闭合工具调用检测
         this.lastAgentEndMessages = Array.isArray(event.messages) ? (event.messages as unknown[]) : null;
         this.lastAgentEndWillRetry = event.willRetry === true;
@@ -1285,12 +1362,17 @@ export class AgentSessionWrapper {
         // Prompts parked while compaction ran go out now, FIFO, whatever its outcome (as the TUI).
         this.flushParkedPrompts();
       }
+      const liveEvent = event.type === "tool_execution_end"
+        ? liveToolExecutionEvent(event, this.activeToolEvents.size > 0
+          || (!this.inner.agent.signal?.aborted && this.pendingParallelToolCalls.size > 0))
+        : event;
       this.emit(
-        event.type === "message_end" ? this.withTranscriptNotices(event)
-          : event.type === "agent_settled" ? this.withSubagentsActive(event)
-            : event,
+        liveEvent.type === "message_end" ? this.withTranscriptNotices(liveEvent)
+          : liveEvent.type === "agent_settled" ? this.withSubagentsActive(liveEvent)
+            : liveEvent,
       );
       if (event.type === "agent_start") this.agentRunNeedsCompletion = true;
+      if (event.type === "message_end") this.announceUserMessageEntry(event.message);
       if (event.type === "agent_settled") this.notifyAgentRunCompleteIfIdle();
       this.checkExtensionShutdown();
       if (RUNNING_STATE_EVENT_TYPES.has(event.type)) notifyRunningChange();
@@ -1310,8 +1392,32 @@ export class AgentSessionWrapper {
     }
   }
   /**
-   * An assistant `message_end` with the notices pi's TUI shows under
-   * `showCacheMissNotices` (#1265), as `transcriptNotices` beside the message.
+   * `user_message_entry` with the entry id of a user message just delivered (the run's prompt,
+   * a steer, a follow-up). pi appends the message only after emitting its `message_end`, in the
+   * same synchronous step, and announces the id to no one; the chat's "New session" on that
+   * message needs it before the run's end reads the file (#1746). The entry holds the very
+   * message object the event carried. `timestamp` is the message's, for the page to match it.
+   */
+  private announceUserMessageEntry(message: unknown): void {
+    if (this.listeners.size === 0 || (message as { role?: unknown } | undefined)?.role !== "user") return;
+    queueMicrotask(() => {
+      const branch = this.inner.sessionManager.getBranch() as unknown as SessionEntry[];
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const entry = branch[i];
+        if (entry.type !== "message" || (entry as SessionMessageEntry).message !== message) continue;
+        this.emit({
+          type: "user_message_entry",
+          entryId: entry.id,
+          timestamp: (message as { timestamp?: unknown }).timestamp,
+        });
+        return;
+      }
+    });
+  }
+
+  /**
+   * An assistant `message_end` with the notices pi's TUI shows under its
+   * `notices.*` settings (#1265), as `transcriptNotices` beside the message.
    * The message itself is left alone: pi writes that object to the file.
    */
   private withTranscriptNotices(event: AgentEvent): AgentEvent {
@@ -1319,14 +1425,16 @@ export class AgentSessionWrapper {
     if (this.listeners.size === 0 || message?.role !== "assistant") return event;
     try {
       const manager = this.inner.sessionManager;
-      if (!readShowCacheMissNotices(manager.getCwd())) return event;
+      const settings = readNoticeSettings(manager.getCwd());
+      // The only two kinds a reply carries.
+      if (!settings.cacheMisses && !settings.reasoningDrops) return event;
       const entries = manager.getEntries() as unknown as SessionEntry[];
-      const notices = collectLiveAssistantNotices(
+      const notices = shownNotices(collectLiveAssistantNotices(
         entries,
         manager.getBranch() as unknown as SessionEntry[],
         message,
         withSessionPrices(entries, this.inner.modelRuntime),
-      );
+      ), settings);
       return notices.length > 0 ? { ...event, transcriptNotices: notices } : event;
     } catch (error) {
       console.warn("[pi-web] transcript notices failed:", error instanceof Error ? error.message : error);
@@ -1417,6 +1525,16 @@ export class AgentSessionWrapper {
   }
 
   private trackActiveToolEvent(event: AgentEvent): void {
+    if (event.type === "message_end") {
+      const message = event.message as { role?: string; toolCallId?: string; content?: unknown; stopReason?: unknown } | undefined;
+      if (message?.role === "assistant") {
+        this.pendingParallelToolCalls = parallelToolCallIds(message.content, this.inner.agent, message.stopReason);
+      } else if (message?.role === "toolResult" && message.toolCallId) {
+        this.completedToolEvents.delete(message.toolCallId);
+        this.pendingParallelToolCalls.delete(message.toolCallId);
+      }
+      return;
+    }
     const toolCallId = event.toolCallId;
     if (typeof toolCallId !== "string" || isNestedToolExecutionEvent(event)) return;
     if (event.type === "tool_execution_start") {
@@ -1437,6 +1555,8 @@ export class AgentSessionWrapper {
           void recordSessionArtifactTargets(this.sessionId, writtenPaths).catch(() => {});
         }
       }
+      if (event.result) this.completedToolEvents.set(toolCallId, event);
+      this.pendingParallelToolCalls.delete(toolCallId);
       this.activeToolEvents.delete(toolCallId);
       const nestedPrefix = `${toolCallId}/`;
       for (const id of this.activeToolEvents.keys()) {
@@ -1793,19 +1913,10 @@ export class AgentSessionWrapper {
         commandText = !multiSkill.expanded && this.isExtensionCommandPrompt(multiSkill.text)
           ? multiSkill.text.trim()
           : "";
-        // 等待条件按这一项再判一次：
-        // 1. 回合已停但 `agent_settled` 还没到时，SDK 正在等异步结算钩子，此时调 `prompt()` 只会登记
-        //    延迟执行并立刻返回，提前清掉队列和运行状态；必须留到 `agent_settled` 到达后再派发。
-        // 2. 压缩结束的 flush 不经过 flushParkedWhenIdle，普通消息不能借它绕过还在跑的扩展命令；
-        //    「后续」扩展命令要等当前回合与在跑命令都结束后再串行派发；排在未派发项后面的「后续」
-        //    也不能越过前面的项提前进入 SDK 队列。「引导」/直接提交的命令（如 `/review cancel`）
-        //    与「引导」消息仍不受阻挡。
         if (this.isSettlingAgentRun()) return;
         if (!commandText && this.runningCommands.length > 0) return;
         if (commandText && entry.streamingBehavior === "followUp" && (this.inner.isStreaming || this.runningCommands.length > 0)) return;
         if (entry.streamingBehavior === "followUp" && this.hasEarlierActiveParkedEntry(index)) return;
-        // 消息可能在命令后等了几分钟：别的进程此时若追加过记录，沿内存里的旧分支末端写会把这条
-        // 消息接到过期的会话上。派发前查一次文件版本，冲突就留在队列里交给用户（移回），不硬写。
         if (this.diskFreshness() !== "current") {
           this.emit({
             type: "prompt_error",
@@ -1814,7 +1925,6 @@ export class AgentSessionWrapper {
           return;
         }
       } catch (error) {
-        // 读不到会话文件（权限、I/O）时判断不了新旧，同样不能硬写：消息留在队列里，报给用户。
         console.error("[pi-web] parked prompt delivery check failed:", error instanceof Error ? error.message : error);
         this.emit({
           type: "prompt_error",
@@ -1843,20 +1953,19 @@ export class AgentSessionWrapper {
           streamingBehavior: entry.streamingBehavior ?? "steer",
           preflightResult: (result) => {
             disposition = result;
+            if (result === "started") this.recordModelOnBranch();
             if (guardTicket) this.submitGuard?.end(guardTicket);
             stopped = this.handleStoppedSubmission(result, stopEpochAtDispatch, guardTicket?.swallowed === true);
             release();
           },
         });
-        // pi 对扩展命令要等 handler 返回才回调 preflightResult；等到那时才释放，整段命令
-        // 都会占着提交锁，后面的消息连命令自己的 `cancel` 都进不了 SDK。派发即视为接受，
-        // 与直接提交路径（见 prompt case 的 acceptPreflight）一致；命令结束再结算队列状态。
         if (deliveredCommand) release();
         await promptPromise;
+        const continuation = this.waitForCompactionContinuation();
+        if (continuation) await continuation;
       } catch (error) {
         failure = error;
       }
-      // pi 没走预检就拒绝（校验失败、压缩中）时这条提交已经不在它手里了。
       if (guardTicket) this.submitGuard?.end(guardTicket);
       this.forgetRunningCommand(deliveredCommand);
       release();
@@ -1866,9 +1975,6 @@ export class AgentSessionWrapper {
         return;
       }
       if (stopped === "swallowed") {
-        // Stop 在 pi 接收之前落地，守闸把它拦在入队/开跑之外：没有回合，也没有记录。
-        // 留作队列行（只等「移回」）：先结算它的令牌——这种行不会自己派发，留着令牌会让会话
-        // 一直显示运行中，还会挡住 bash、克隆等操作。
         entry.recallOnly = true;
         this.settleParked(entry);
         this.parkDuringCompaction(entry);
@@ -2288,7 +2394,13 @@ export class AgentSessionWrapper {
    * extensionsInitializing/extensionsError 字段和 extensions_bound 事件表达。
    */
   private shouldWaitForExtensions(type: string): boolean {
-    return type === "prompt" || type === "get_commands" || type === "set_shadow_mind_enabled" || type === "bash";
+    return type === "prompt"
+      || type === "steer"
+      || type === "follow_up"
+      || type === "get_commands"
+      || type === "get_argument_completions"
+      || type === "set_shadow_mind_enabled"
+      || type === "bash";
   }
 
   private async withFinalRunningNotification<T>(operation: () => Promise<T>): Promise<T> {
@@ -2381,6 +2493,24 @@ export class AgentSessionWrapper {
       }
     }
     return { cancelled: false };
+  }
+
+  /**
+   * When a prompt starts a run, make the branch record the model the session runs on. A
+   * `model_change` made on a branch that an edit-and-resend or a tree move then left stays
+   * on that dead branch, and a side chat or a reopened session reads the model from the
+   * branch's latest `model_change` (#1715). Called from pi's `preflightResult("started")`,
+   * right before pi's own `_recordSelection()`, which records only virtual selections
+   * because its resume also reads the latest response's model, which pi-web does not.
+   */
+  private recordModelOnBranch(): void {
+    const model = this.inner.model;
+    if (!model) return;
+    const manager = this.inner.sessionManager;
+    if (typeof manager.getBranch !== "function") return;
+    const recorded = getLatestModelChange(manager.getBranch() as unknown as SessionEntry[]);
+    if (!recorded || (recorded.provider === model.provider && recorded.modelId === model.id)) return;
+    manager.appendModelChange(model.provider, model.id);
   }
 
   /** The first prompt names a side chat that still has the name it started with. */
@@ -2540,6 +2670,7 @@ export class AgentSessionWrapper {
       }
       if (update) listener(sessionToolTimings(this.inner.sessionManager)?.observe(update) ?? update);
     }
+    for (const event of this.completedToolEvents.values()) listener(event);
     for (const event of this.startupNotices ?? []) listener(event);
     return () => {
       this.listeners.delete(listener);
@@ -2650,7 +2781,7 @@ export class AgentSessionWrapper {
       throw new SessionFileConflictError();
     }
 
-    if (type === "prompt") {
+    if (type === "prompt" || type === "steer" || type === "follow_up") {
       const imageError = validateAgentImages(command.images);
       if (imageError) throw new Error(imageError);
     }
@@ -2677,7 +2808,34 @@ export class AgentSessionWrapper {
           if (shadowToggle !== null) {
             return { kind: "shadow-setting", enabled: await this.shadowSessionSetting.setEnabled(shadowToggle) };
           }
-          if (this.shellRunning && !this.inner.isStreaming) {
+          // The composer's # session references (`[title](#session:uuid)`) expand
+          // here, once: the model, a parked prompt and the transcript all see the
+          // same expanded content (lib/session-reference.ts). Protected tokens
+          // (inside code or escaped) stay as text. After admission, so a prompt
+          // whose referenced file is still being read is never overtaken by one
+          // sent after it; inside the try, so a failed read releases admission.
+          const promptMessage = await expandSessionReferences(
+            command.message as string,
+            (id, maxChars) => resolveSessionReferenceForSend(
+              id,
+              {
+                openSessionManager,
+                // A cached path can outlive its file: opening it would quote an
+                // empty new session instead of saying the file is gone.
+                resolveSessionPath: async (id) => {
+                  const filePath = await resolveSessionPath(id);
+                  return filePath && existsSync(filePath) ? filePath : null;
+                },
+                // The block's tooltip reads this, so it matches the sidebar's own
+                // "last changed" for the same session.
+                modifiedAt: async (filePath) => statSync(filePath).mtime.toISOString(),
+              },
+              maxChars,
+            ),
+          );
+          // A steer or follow-up joins the run beside a `!` command, as pi's TUI
+          // queues it; only a prompt that would start a run waits for the command.
+          if (this.shellRunning && !(command.streamingBehavior && this.inner.isStreaming)) {
             throw new Error("Cannot send a prompt while a shell command is running");
           }
           if (this.sideChat) this.nameSideChat(command.message);
@@ -2762,7 +2920,7 @@ export class AgentSessionWrapper {
           let commandText: string;
           let dispatchesCommand: boolean;
           try {
-            multiSkill = expandMultiSkillCommand(command.message as string, loadedSkills);
+            multiSkill = expandMultiSkillCommand(promptMessage, loadedSkills);
             // pi runs an extension command before anything else and starts no run, then calls back
             // only once its handler returns. Waiting for that acknowledgement would hold the POST,
             // and this admission, for the command's whole lifetime (`/review` runs for minutes), so
@@ -2770,32 +2928,22 @@ export class AgentSessionWrapper {
             // for it. A dispatch to a registered command is the acceptance itself.
             dispatchesCommand = !multiSkill.expanded && this.isExtensionCommandPrompt(multiSkill.text);
             commandText = dispatchesCommand ? multiSkill.text.trim() : "";
-            // pi 不会对扩展命令排队，收到就会立刻执行。界面上的「后续」表示等当前工作结束再跑：
-            // 无论当前是在模型回合中，还是已有扩展命令（如 `/review`）在运行，都先停放成队列行，
-            // 等回合与前序命令都结束后再串行派发，Stop / 移回照常可用；而「引导」或直接回车
-            // （如 `/review cancel`）仍立刻直达处理器。
-            // Stop 也可能落在拿到提交锁之后、这条提交真正派发之前（例如它在等 MCP 连接）：
-            // 它同样是 Stop 之前发的，排队等于替用户把消息留到命令结束再发出去。
             if (this.stopEpoch !== stopEpochAtArrival) throw new StoppedBeforeDispatchError();
             if (commandText && streamingBehavior === "followUp" && (this.inner.isStreaming || this.awaitingAgentSettled || this.runningCommands.length > 0 || this.hasActiveParkedEntry())) {
               this.parkDuringCompaction({
-                message: command.message as string,
+                message: promptMessage,
                 images: promptImages,
                 streamingBehavior: "followUp",
                 command: true,
                 token: promptToken,
                 settle: finishPrompt,
               });
-              // 若等提交锁期间会话已变为空闲，主动补一次派发，让排在前面的项先走、本项紧随其后。
               if (this.runningCommands.length === 0) this.flushParkedWhenIdle();
               return { queued: true };
             }
             if (commandText && this.isSettlingAgentRun()) {
-              // SDK 正在等异步 `agent_settled` 钩子：此时调 `inner.prompt()` 会只登记延迟执行并立刻返回，
-              // 导致 wrapper 提前清除 `runningCommands`。由 wrapper 暂存并保留「引导」优先级，
-              // 等 `agent_settled` 到达后再真正派发并跟踪到处理器返回。
               this.parkDuringCompaction({
-                message: command.message as string,
+                message: promptMessage,
                 images: promptImages,
                 streamingBehavior,
                 command: true,
@@ -2804,20 +2952,13 @@ export class AgentSessionWrapper {
               }, { beforeFollowUp: true });
               return { queued: true };
             }
-            // 扩展命令没有回合（`/review` 能跑几分钟），这期间发来的消息哪里都不该去：没有回合可
-            // 插，pi 会另起一轮与命令并行；有回合在跑时它的下一批次同样会在命令结束前把消息消费掉。
-            // 两种情形都排进「等命令结束」的队列，命令返回时由 forgetRunningCommand 派发，
-            // Stop / 移回照常可用。命令本身从不排队——`/review cancel` 必须立刻到达处理器。
-            // 回合还在跑、队列里又有没派发的普通消息时，新提交也排到它们后面：直接进 pi 的队列
-            // 会被这一轮先消费，后发的 B 会先于仍在等待的 A（派发是 FIFO 的）。「后续」提交只要
-            // 前面还有任意未派发项也一律追加到队尾，防止等提交锁时抢在已排队项前面执行。
             if (!commandText
               && (this.runningCommands.length > 0
                 || this.isSettlingAgentRun()
                 || (streamingBehavior === "followUp" && this.hasActiveParkedEntry())
                 || ((this.inner.isStreaming || this.awaitingAgentSettled) && this.hasParkedUserMessage()))) {
               this.parkDuringCompaction({
-                message: command.message as string,
+                message: promptMessage,
                 images: promptImages,
                 streamingBehavior,
                 command: false,
@@ -2856,6 +2997,7 @@ export class AgentSessionWrapper {
               // exception is a submission Stop voided before pi took it: the guard
               // swallows it (handled) and the POST is rejected as unsent.
               preflightResult: (result) => {
+                if (result === "started") this.recordModelOnBranch();
                 if (guardTicket) this.submitGuard?.end(guardTicket);
                 // Stop 落在这条提交「已派发、pi 还没接收」之间：pi 的预检在回合停下后才继续，
                 // 它看到会话已空闲，会为这条消息另起一轮。守闸把它拦在入队/开跑之前，那它就
@@ -2882,11 +3024,13 @@ export class AgentSessionWrapper {
           }
           if (dispatchesCommand) acceptPreflight();
 
-          void prompt.then(() => {
+          void prompt.then(async () => {
             // Compatibility fallback if a future SDK resolves without invoking
             // the internal callback. This waits for the run, but never acks early.
             acceptPreflight();
             forgetCommand();
+            const continuation = this.waitForCompactionContinuation();
+            if (continuation) await continuation;
             finishPrompt();
             if (!streamingBehavior && !stopSwallowed) this.emit(this.promptDoneEvent());
             this.checkExtensionShutdown();
@@ -2901,7 +3045,7 @@ export class AgentSessionWrapper {
             // so the wrapper cannot idle out from under it.
             if (!preflightAccepted && isCompactionInProgressError(error)) {
               this.parkDuringCompaction({
-                message: command.message as string,
+                message: promptMessage,
                 images: promptImages,
                 streamingBehavior,
                 command: Boolean(commandText),
@@ -3240,7 +3384,7 @@ export class AgentSessionWrapper {
         this.renewExtensionUiStop();
         try {
           return await this.withFinalRunningNotification(() =>
-            this.inner.compact(command.customInstructions as string | undefined)
+            (this.compactWithoutContinuation ?? this.inner.compact.bind(this.inner))(command.customInstructions as string | undefined)
           );
         } finally {
           invalidateSessionListCache();
@@ -3311,6 +3455,17 @@ export class AgentSessionWrapper {
         // 后来那条名单显示。`readSessionToolSelection` 取最新一条有效记录，`cleared` 等于没钉死。
         const entries = this.inner.sessionManager.getBranch() as unknown as SessionEntry[];
         return { pinned: readSessionToolSelection(entries) ?? null };
+      }
+
+      case "get_argument_completions": {
+        const name = command.name;
+        const prefix = command.prefix;
+        if (typeof name !== "string" || typeof prefix !== "string") {
+          throw new Error("name and prefix must be strings");
+        }
+        const registered = this.inner.extensionRunner.getCommand(name);
+        const getCompletions = registered?.getArgumentCompletions;
+        return getCompletions ? await getCompletions(prefix) : null;
       }
 
       case "get_commands": {
@@ -3514,6 +3669,8 @@ export class AgentSessionWrapper {
     this.pendingUiRequests.clear();
     this.activeAskToolStarts.clear();
     this.activeToolEvents.clear();
+    this.completedToolEvents.clear();
+    this.pendingParallelToolCalls.clear();
     this.clearExtensionWidgets(false);
 
     const finishDispose = () => {
@@ -4013,7 +4170,10 @@ export class AgentSessionWrapper {
   ): Promise<T> {
     if (!this._alive) return Promise.reject(closedSessionUiError());
     const required = options.required === true;
-    const timeout = options.timeout;
+    const rawTimeout = options.timeout;
+    // As pi's TUI (`opts.timeout > 0`, counted down in seconds): only a positive number is a
+    // deadline, and a huge one (Infinity, Number.MAX_SAFE_INTEGER) waits for the person.
+    const timeout = typeof rawTimeout === "number" && rawTimeout > 0 && Number.isFinite(rawTimeout) ? rawTimeout : undefined;
     const signal = options.signal;
     const stopSignal = this.extensionUiAbortController.signal;
     const abortForUiFailure = (reason: string, reject: (error: Error) => void): void => {
@@ -4032,11 +4192,12 @@ export class AgentSessionWrapper {
     const abortSignal = signal ? AbortSignal.any([signal, stopSignal]) : stopSignal;
 
     const id = randomUUID();
+    const deadline = Date.now() + (timeout ?? 0);
     const fullRequest = {
       type: "extension_ui_request",
       id,
       ...request,
-      ...(timeout ? { timeout, expiresAt: Date.now() + timeout } : {}),
+      ...(timeout ? { timeout, expiresAt: deadline } : {}),
     };
 
     return new Promise((resolve, reject) => {
@@ -4073,7 +4234,14 @@ export class AgentSessionWrapper {
         reject(stopSignal.reason);
       };
 
-      if (timeout) timeoutId = setTimeout(() => fail("timeout"), timeout);
+      // setTimeout fires after 1 ms past 2^31 - 1 ms, so a long deadline is waited in steps.
+      const armTimeout = () => {
+        const left = deadline - Date.now();
+        timeoutId = left <= MAX_TIMER_MS
+          ? setTimeout(() => fail("timeout"), Math.max(0, left))
+          : setTimeout(armTimeout, MAX_TIMER_MS);
+      };
+      if (timeout) armTimeout();
       abortSignal.addEventListener("abort", onAbort, { once: true });
 
       this.pendingUiRequests.set(id, fullRequest as AgentEvent);
@@ -4094,7 +4262,7 @@ export class AgentSessionWrapper {
   private createExtensionUiContext(): ExtensionUiContextLike {
     return {
       select: (title, options, opts) => this.requestExtensionUi(
-        { method: "select", title, options, ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+        { method: "select", title, options },
         undefined,
         (response) => "value" in response ? response.value : undefined,
         { timeout: opts?.timeout, signal: opts?.signal },
@@ -4106,13 +4274,13 @@ export class AgentSessionWrapper {
         { timeout: opts?.timeout, signal: opts?.signal, required: true },
       ),
       confirm: (title, message, opts) => this.requestExtensionUi(
-        { method: "confirm", title, message, ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+        { method: "confirm", title, message },
         false,
         (response) => "confirmed" in response ? response.confirmed : false,
         { timeout: opts?.timeout, signal: opts?.signal },
       ),
       input: (title, placeholder, opts) => this.requestExtensionUi(
-        { method: "input", title, ...(placeholder !== undefined ? { placeholder } : {}), ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+        { method: "input", title, ...(placeholder !== undefined ? { placeholder } : {}) },
         undefined,
         (response) => "value" in response ? response.value : undefined,
         { timeout: opts?.timeout, signal: opts?.signal },
@@ -4124,7 +4292,7 @@ export class AgentSessionWrapper {
         { timeout: opts?.timeout, signal: opts?.signal, required: true },
       ),
       editor: (title, prefill, opts) => this.requestExtensionUi(
-        { method: "editor", title, ...(prefill !== undefined ? { prefill } : {}), ...(opts?.timeout ? { timeout: opts.timeout } : {}) },
+        { method: "editor", title, ...(prefill !== undefined ? { prefill } : {}) },
         undefined,
         (response) => "value" in response ? response.value : undefined,
         { timeout: opts?.timeout, signal: opts?.signal },
@@ -4604,15 +4772,6 @@ function closingRpcSessionWait(sessionId: string): Promise<void> | null {
   return wait.done ? null : wait.promise;
 }
 
-function normalizeRpcCwd(cwd: string): string {
-  const resolvedCwd = resolve(cwd);
-  try {
-    return realpathSync(resolvedCwd);
-  } catch {
-    return resolvedCwd;
-  }
-}
-
 function getStartingSessionCwds(): Map<string, number> {
   if (!globalThis.__piStartingSessionCwds) globalThis.__piStartingSessionCwds = new Map();
   return globalThis.__piStartingSessionCwds;
@@ -4620,7 +4779,7 @@ function getStartingSessionCwds(): Map<string, number> {
 
 function trackStartingSession(cwd: string): () => void {
   const startingCwds = getStartingSessionCwds();
-  const key = normalizeRpcCwd(cwd);
+  const key = realPathOrResolved(cwd);
   startingCwds.set(key, (startingCwds.get(key) ?? 0) + 1);
   return () => {
     const remaining = (startingCwds.get(key) ?? 1) - 1;
@@ -4631,6 +4790,36 @@ function trackStartingSession(cwd: string): () => void {
 
 export function getRpcSession(sessionId: string): AgentSessionWrapper | undefined {
   return getRegistry().get(sessionId);
+}
+
+/**
+ * The session's wrapper while it is alive, for reads that should come from its in-memory
+ * `SessionManager` rather than the file. A closing wrapper is left out: its replacement may
+ * already be reading the file.
+ */
+export function getLiveRpcSession(sessionId: string): AgentSessionWrapper | undefined {
+  const rpc = getRpcSession(sessionId);
+  return rpc?.isAlive() ? rpc : undefined;
+}
+
+/**
+ * Settings › General changed pi's global `steeringMode` or `followUpMode`: each open
+ * session takes the values its own settings resolve now (a project's .pi/settings.json
+ * still wins), as pi's TUI applies its /settings choice to the running session at once.
+ * Queued messages stay queued; they go out by the new mode.
+ */
+export async function applyQueueModesToLiveSessions(): Promise<void> {
+  await Promise.all(Array.from(getRegistry().values(), async (wrapper) => {
+    if (!wrapper.isAlive()) return;
+    const { settingsManager, agent } = wrapper.inner;
+    try {
+      await settingsManager.reload();
+      agent.steeringMode = settingsManager.getSteeringMode();
+      agent.followUpMode = settingsManager.getFollowUpMode();
+    } catch {
+      // Unreadable settings keep this session's mode until it reloads.
+    }
+  }));
 }
 
 /**
@@ -4763,8 +4952,8 @@ export async function setRpcSessionTools(
     ...(toolNames !== undefined ? { toolNames } : {}),
     ...(model ? { initialModel: { provider: model.provider, modelId: model.id } } : {}),
     allowInitialModelFallback: true,
-    ...(currentThinkingLevel && THINKING_LEVEL_NAMES.has(currentThinkingLevel as ThinkingLevel)
-      ? { thinkingLevel: currentThinkingLevel as ThinkingLevel }
+    ...(isThinkingLevel(currentThinkingLevel)
+      ? { thinkingLevel: currentThinkingLevel }
       : {}),
   });
   return { session: started.session, sessionId: started.realSessionId, recreated: true };
@@ -4910,10 +5099,10 @@ export async function getRpcSessionSnapshot(
 }
 
 export function hasBusyRpcSessionForCwd(cwd: string): boolean {
-  const targetCwd = normalizeRpcCwd(cwd);
+  const targetCwd = realPathOrResolved(cwd);
   if (getStartingSessionCwds().has(targetCwd)) return true;
   return Array.from(getRegistry().values()).some(
-    (session) => normalizeRpcCwd(session.cwd) === targetCwd && session.isRunning(),
+    (session) => realPathOrResolved(session.cwd) === targetCwd && session.isRunning(),
   );
 }
 
@@ -4922,18 +5111,18 @@ export function hasBusyRpcSessionForCwd(cwd: string): boolean {
  * 所以信任项目这类会 `destroyRpcSessionsForCwd()` 的操作用它单独拦一次。
  */
 export function hasRecallOnlyRpcMessagesForCwd(cwd: string): boolean {
-  const targetCwd = normalizeRpcCwd(cwd);
+  const targetCwd = realPathOrResolved(cwd);
   return Array.from(getRegistry().values()).some(
-    (session) => normalizeRpcCwd(session.cwd) === targetCwd
+    (session) => realPathOrResolved(session.cwd) === targetCwd
       && typeof session.hasRecallOnlyParkedPrompts === "function"
       && session.hasRecallOnlyParkedPrompts(),
   );
 }
 
 export async function destroyRpcSessionsForCwd(cwd: string): Promise<number> {
-  const targetCwd = normalizeRpcCwd(cwd);
+  const targetCwd = realPathOrResolved(cwd);
   const sessions = Array.from(getRegistry().values()).filter(
-    (session) => normalizeRpcCwd(session.cwd) === targetCwd,
+    (session) => realPathOrResolved(session.cwd) === targetCwd,
   );
   await Promise.all(sessions.map((session) => session.shutdown()));
   return sessions.length;
@@ -5094,6 +5283,12 @@ export function getCompletionNotificationSuppressedRpcSessionIds(): string[] {
   for (const [sessionId, session] of getRegistry()) {
     if (session.isRunning() && session.hasSuppressedCompletionNotifications()) {
       ids.add(session.sessionId || sessionId);
+    }
+  }
+  // 团队普通成员完成任务后只需汇报给 Leader 或相关成员，不触发 pi-web 浏览器/声音完成通知。
+  for (const team of listTeams()) {
+    for (const member of team.members) {
+      if (member.role === "member") ids.add(member.sessionId);
     }
   }
   return [...ids];
@@ -5323,7 +5518,7 @@ export async function startRpcSession(
       settingsManager,
       resourceLoaderOptions: subagentResources
         ? {
-            ...subagentExtensionLoaderOptions(subagentResources),
+            ...subagentExtensionLoaderOptions(subagentResources, configuredPackageRoots(sessionCwd, agentDir, settingsManager)),
             ...skillsBinding!.loaderOptions,
             extensionFactories: subagentExtensionFactories,
             noPromptTemplates: true,
@@ -5575,6 +5770,7 @@ export async function startRpcSession(
     const mcpHost = builtins?.mcpHost ?? subagentMcp?.mcpHost;
     const startupIssues = collectStartupIssues({
       diagnostics: services.diagnostics,
+      modelsJsonError: services.modelRuntime.getError(),
       extensions: services.resourceLoader.getExtensions(),
     });
     for (const issue of startupIssues) console.warn(`[pi-web] session ${inner.sessionId}: ${issue.message}`);

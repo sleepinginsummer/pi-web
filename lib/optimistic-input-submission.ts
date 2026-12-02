@@ -1,20 +1,40 @@
+import type { SessionReferenceTarget } from "./session-reference-target";
+
 export type OptimisticInputSnapshot<TImage> = {
   value: string;
   images: TImage[];
   textAttachment: string | null;
+  references?: SessionReferenceTarget[];
   draftKey: string | null;
 };
 
-/** 失败内容放在等待期间的新草稿之前，文字与附件都不能因输入框非空而丢失。 */
+function mergeReferences(
+  submitted: readonly SessionReferenceTarget[] | undefined,
+  current: readonly SessionReferenceTarget[] | undefined,
+): SessionReferenceTarget[] | undefined {
+  if (!submitted?.length && !current?.length) return undefined;
+  const merged: SessionReferenceTarget[] = [];
+  const seen = new Set<string>();
+  for (const item of [...(submitted ?? []), ...(current ?? [])]) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  return merged;
+}
+
+/** 失败内容放在等待期间的新草稿之前，文字、附件与会话引用都不能因输入框非空而丢失。 */
 export function prependSubmittedInput<TImage>(
   submitted: OptimisticInputSnapshot<TImage>,
   current: OptimisticInputSnapshot<TImage>,
 ): OptimisticInputSnapshot<TImage> {
+  const references = mergeReferences(submitted.references, current.references);
   return {
     draftKey: current.draftKey,
     value: [submitted.value, current.value].filter((text) => text.length > 0).join("\n\n"),
     images: [...submitted.images, ...current.images],
     textAttachment: [submitted.textAttachment, current.textAttachment].filter((text) => text != null).join("\n\n") || null,
+    ...(references ? { references } : {}),
   };
 }
 

@@ -58,6 +58,8 @@ for (const edited of [false, true]) test(`前台暂存首发${edited ? "保留�
   Object.assign(context, {
     draftKey: targetKey, setValue: noOp, setTextAttachment: noOp, setImageAttachmentError: noOp,
     setAtQuery: noOp, setHistoryMenuOpen: noOp, setAttachedImages: noOp,
+    argumentCompletionRequestRef: { current: 0 }, argumentCompletionAbortRef: { current: null }, argumentCompletionSnapshotRef: { current: null }, argumentCompletionRequestSnapshotRef: { current: null }, argumentCompletionSuppressedRef: { current: null }, setArgumentCompletions: noOp, setArgumentCompletionIndex: noOp, setArgumentCompletionLoading: noOp, setHashQuery: noOp, setHashMenuOpen: noOp,
+    sessionReferencesRef: { current: [] }, attachedReferencesRef: { current: [] }, setSessionReferences: noOp, setAttachedReferences: noOp,
   });
   compile(`(${keyChange.arguments[0].getText(asts[2])})`, context)();
   assert.deepEqual(store.getDraft(sourceKey), edited ? updated : null);
@@ -130,6 +132,8 @@ test("删除、清空和草稿切换在 React 提交前同步更新同一份附�
     imageToDraftImage: ({ data, mimeType }) => ({ data, mimeType }),
     draftImagesToAttachedImages: images => (images ?? []).map(image => ({ ...image, previewUrl: `data:${image.mimeType};base64,${image.data}` })),
     setValue() {}, setTextAttachment() {}, setAtQuery() {}, setImageAttachmentError() {}, setHistoryMenuOpen() {},
+    argumentCompletionRequestRef: { current: 0 }, argumentCompletionAbortRef: { current: null }, argumentCompletionSnapshotRef: { current: null }, argumentCompletionRequestSnapshotRef: { current: null }, argumentCompletionSuppressedRef: { current: null }, setArgumentCompletions() {}, setArgumentCompletionIndex() {}, setArgumentCompletionLoading() {}, setHashQuery() {}, setHashMenuOpen() {},
+    sessionReferencesRef: { current: [] }, attachedReferencesRef: { current: [] }, setSessionReferences() {}, setAttachedReferences() {},
     textareaRef: { current: null },
   });
   context.setAttachedImages = callback(asts[2], "setAttachedImages", context);

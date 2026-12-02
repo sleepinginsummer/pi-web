@@ -13,24 +13,44 @@ import {
   parseGitPorcelainV1,
   type GitPorcelainEntry,
 } from "./git-status";
+import { readOnlyGitEnvironment } from "./git-environment";
 import { resolveExistingPath } from "./paths";
 
 const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_STATUS_MAX_BUFFER = 8 * 1024 * 1024;
+// A diff is bounded by its own output, never by the size of the file it describes.
+// A 1 MiB patch is already far past what the viewer can usefully render.
+const GIT_DIFF_MAX_BYTES = 1024 * 1024;
 
-async function git(cwd: string, args: string[], maxBuffer = GIT_STATUS_MAX_BUFFER): Promise<string> {
-  const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
+/** What one git child gets: a bigger buffer, and the request whose abort kills it. */
+interface GitRunOptions {
+  maxBuffer?: number;
+  signal?: AbortSignal;
+}
+
+// `git diff` refreshes the index's stat cache under `.git/index.lock` once it met a
+// file whose stat changed but whose content did not, and `GIT_OPTIONAL_LOCKS=0`
+// does not stop that: these diffs only read.
+const READ_ONLY_GIT_CONFIG = ["-c", "diff.autoRefreshIndex=false"];
+
+async function git(
+  cwd: string,
+  args: string[],
+  { maxBuffer = GIT_STATUS_MAX_BUFFER, signal }: GitRunOptions = {},
+): Promise<string> {
+  const { stdout } = await execFileAsync("git", ["-C", cwd, ...READ_ONLY_GIT_CONFIG, ...args], {
     timeout: GIT_TIMEOUT_MS,
     maxBuffer,
-    env: { ...process.env, LC_ALL: "C" },
+    env: readOnlyGitEnvironment(),
+    signal,
   });
   return stdout;
 }
 
-async function findRepositoryRoot(cwd: string): Promise<string | null> {
+async function findRepositoryRoot(cwd: string, signal?: AbortSignal): Promise<string | null> {
   try {
-    return (await git(cwd, ["rev-parse", "--show-toplevel"])).replace(/\r?\n$/, "") || null;
+    return (await git(cwd, ["rev-parse", "--show-toplevel"], { signal })).replace(/\r?\n$/, "") || null;
   } catch {
     return null;
   }
@@ -56,20 +76,61 @@ function toGitPath(filePath: string): string {
 async function readStatusEntries(
   repositoryRoot: string,
   gitConfig: readonly string[] = [],
+  { pathspec, signal }: { pathspec?: string; signal?: AbortSignal } = {},
 ): Promise<GitPorcelainEntry[]> {
   const output = await git(repositoryRoot, [
     ...gitConfig,
+    ...(pathspec === undefined ? [] : ["--literal-pathspecs"]),
     "status",
     "--porcelain=v1",
     "-z",
     "--untracked-files=all",
-  ]);
+    ...(pathspec === undefined ? [] : ["--", pathspec]),
+  ], { signal });
   return parseGitPorcelainV1(output);
+}
+
+/**
+ * The path a staged rename came from. A status limited to the new name filters the old
+ * one out before rename detection, so the rename reads as an addition there; the index
+ * against HEAD still pairs them, and reading it stats no file in the work tree.
+ */
+async function readStagedRenameSource(
+  repositoryRoot: string,
+  relativePath: string,
+  gitConfig: readonly string[],
+): Promise<string | undefined> {
+  try {
+    const records = (await git(repositoryRoot, [
+      ...gitConfig,
+      "diff",
+      "--cached",
+      "--no-ext-diff",
+      "-M",
+      "--name-status",
+      "-z",
+      "HEAD",
+    ])).split("\0");
+    // `-z` writes each change as its status, then one path, or two for a rename or copy.
+    for (let i = 0; i < records.length && records[i];) {
+      const status = records[i];
+      if (status.startsWith("R") || status.startsWith("C")) {
+        if (status.startsWith("R") && records[i + 2] === relativePath) return records[i + 1];
+        i += 3;
+      } else {
+        i += 2;
+      }
+    }
+  } catch {
+    // An unborn HEAD has nothing to rename from.
+  }
+  return undefined;
 }
 
 async function readTrackedLineStats(
   repositoryRoot: string,
   cwd: string,
+  signal?: AbortSignal,
 ): Promise<{ additions: number; deletions: number }> {
   const relativeCwd = toGitPath(path.relative(repositoryRoot, cwd));
   const pathspec = relativeCwd || ".";
@@ -83,7 +144,7 @@ async function readTrackedLineStats(
       "HEAD",
       "--",
       pathspec,
-    ]);
+    ], { signal });
     let additions = 0;
     let deletions = 0;
     for (const line of output.split(/\r?\n/)) {
@@ -159,7 +220,10 @@ async function countUntrackedLines(filePaths: readonly string[], signal?: AbortS
 
 /** `signal`: the request's; once it aborts the scan stops and this throws. */
 export async function getGitStatus(cwd: string, signal?: AbortSignal): Promise<GitStatusResponse> {
-  const repositoryRoot = await findRepositoryRoot(cwd);
+  const repositoryRoot = await findRepositoryRoot(cwd, signal);
+  // A replaced request has already killed this scan's git children: it reports
+  // itself aborted, not the "not a repository" a killed rev-parse falls back to.
+  signal?.throwIfAborted();
   if (!repositoryRoot) {
     return {
       isGitRepository: false,
@@ -176,9 +240,12 @@ export async function getGitStatus(cwd: string, signal?: AbortSignal): Promise<G
   const realRoot = resolveExistingPath(repositoryRoot);
   const realCwd = resolveExistingPath(cwd);
   const [entries, trackedLineStats] = await Promise.all([
-    readStatusEntries(repositoryRoot),
-    readTrackedLineStats(realRoot, realCwd),
+    readStatusEntries(repositoryRoot, [], { signal }),
+    readTrackedLineStats(realRoot, realCwd, signal),
   ]);
+  // The rejected commands above are how a replaced refresh ends, and there is no
+  // listing to report for it.
+  signal?.throwIfAborted();
   const files: GitFileStatus[] = [];
   for (let index = 0; index < entries.length; index++) {
     // Tens of thousands of paths take long enough to stall the server on their own.
@@ -254,7 +321,7 @@ async function createTrackedFilePatch(
       "HEAD",
       "--",
       ...paths,
-    ], TEXT_PREVIEW_MAX_BYTES * 4);
+    ], { maxBuffer: GIT_DIFF_MAX_BYTES });
   } catch {
     return null;
   }
@@ -271,6 +338,20 @@ async function findFileRepositoryRoot(cwd: string, filePath: string): Promise<st
     directory = parent;
   }
   return (await findRepositoryRoot(directory)) ?? (await findRepositoryRoot(cwd));
+}
+
+/** Whether HEAD holds a blob at this path; a missing path or a failed git command holds none. */
+async function hasHeadBlob(
+  repositoryRoot: string,
+  gitPath: string,
+  gitConfig: readonly string[],
+): Promise<boolean> {
+  try {
+    const type = await git(repositoryRoot, [...gitConfig, "cat-file", "-t", `HEAD:${gitPath}`]);
+    return type.trim() === "blob";
+  } catch {
+    return false;
+  }
 }
 
 export async function getGitFileDiff(cwd: string, filePath: string): Promise<GitFileDiffResponse> {
@@ -290,9 +371,15 @@ export async function getGitFileDiff(cwd: string, filePath: string): Promise<Git
 
   const resolvedFilePath = path.resolve(filePath);
   const relativePath = toGitPath(path.relative(realRoot, realFilePath));
-  const entries = await readStatusEntries(repositoryRoot, gitConfig);
-  const entry = entries.find((candidate) => candidate.path === relativePath);
+  // Only this path's status: a whole-repository status stats every tracked file, which on
+  // a slow mount (a Windows folder through WSL) is seconds for one click.
+  const entries = await readStatusEntries(repositoryRoot, gitConfig, { pathspec: relativePath });
+  let entry = entries.find((candidate) => candidate.path === relativePath);
   if (!entry) return { supported: false };
+  if (entry.indexStatus === "A") {
+    const originalPath = await readStagedRenameSource(repositoryRoot, relativePath, gitConfig);
+    if (originalPath) entry = { ...entry, indexStatus: "R", originalPath };
+  }
 
   const { status } = classifyGitStatus(entry);
   if (status === "deleted") {
@@ -301,25 +388,33 @@ export async function getGitFileDiff(cwd: string, filePath: string): Promise<Git
     return { supported: true, status, patch };
   }
 
-  let stat: fs.Stats;
-  try {
-    stat = fs.lstatSync(resolvedFilePath);
-  } catch {
-    return { supported: false };
-  }
-  if (!stat.isFile() || stat.size > TEXT_PREVIEW_MAX_BYTES) return { supported: false };
+  // The path as given, not its real path: a link (a file turned into one, say)
+  // would show its target's diff, and a submodule is a directory.
+  const stat = await fs.promises.lstat(resolvedFilePath).catch(() => null);
+  if (!stat?.isFile()) return { supported: false };
 
-  const currentBuffer = fs.readFileSync(resolvedFilePath);
-  if (hasNullByte(currentBuffer)) return { supported: false };
-  const newContent = currentBuffer.toString("utf8");
+  // A path in HEAD needs no working-copy bytes: `git diff HEAD` reads the blobs,
+  // its output is capped, and a binary file answers "Binary files … differ" with
+  // no hunk. A new file (untracked, a staged addition, a conflict with no HEAD
+  // blob) may need its bytes for an added-file patch, so only those are bounded.
+  // A rename's blob lives under its old name in HEAD.
+  const hasHeadFile = status !== "untracked"
+    && await hasHeadBlob(repositoryRoot, entry.originalPath ?? relativePath, gitConfig);
+  let newContent: string | undefined;
+  if (!hasHeadFile) {
+    if (stat.size > TEXT_PREVIEW_MAX_BYTES) return { supported: false };
+    const buffer = fs.readFileSync(resolvedFilePath);
+    if (hasNullByte(buffer)) return { supported: false };
+    newContent = buffer.toString("utf8");
+  }
 
   let patch: string;
   if (status === "untracked") {
-    patch = createAddedFilePatch(relativePath, newContent);
+    patch = createAddedFilePatch(relativePath, newContent!);
   } else {
     const trackedPatch = await createTrackedFilePatch(repositoryRoot, relativePath, entry.originalPath, gitConfig);
     if (trackedPatch === null) {
-      if (status !== "added") return { supported: false };
+      if (status !== "added" || newContent === undefined) return { supported: false };
       patch = createAddedFilePatch(relativePath, newContent);
     } else {
       patch = trackedPatch;

@@ -18,6 +18,8 @@ const { createStreamingStore } = await jiti.import("../lib/streaming-message.ts"
 const { splitFinalAssistantBlocks } = await jiti.import("../lib/message-display.ts");
 const { clearExpandedToolCalls, setToolCallExpanded } = await jiti.import("../lib/tool-call-expansion.ts");
 const source = await readFile(new URL("./MessageView.tsx", import.meta.url), "utf8");
+const { buildReferenceBlock } = await jiti.import("../lib/session-reference.ts");
+const { sessionToMarkdown } = await jiti.import("../lib/session-markdown.ts");
 
 function renderMessage(message, props = {}) {
   return renderToStaticMarkup(
@@ -28,6 +30,33 @@ function renderMessage(message, props = {}) {
     ),
   );
 }
+
+test("真实用户消息组件保留引用长度边界，再归一化 CRLF 与独立 CR", () => {
+  const id = "11111111-1111-4111-8111-111111111111";
+  for (const ending of ["\r\n", "\r", "\n"]) {
+    const transcript = sessionToMarkdown([{ type: "message", id: "source", parentId: null,
+      message: { role: "user", content: `引用第一行${ending}引用第二行` } }], "source");
+    const raw = buildReferenceBlock({ id, title: "换行引用", path: "/tmp/source.jsonl", ...transcript }, "换行引用");
+    for (const content of [`之前${ending}${raw}${ending}之后`, [{ type: "text", text: raw }]]) {
+      const html = renderMessage({ role: "user", content });
+      assert.ok(html.includes(`href="?session=${id}"`), "必须保留可展开的引用卡片和会话链接");
+      assert.ok(!html.includes("引用第一行"), "引用正文默认收起，不能泄漏到普通用户正文");
+    }
+    const expandedSkill = `<skill name="review" location="/skills/review/SKILL.md">${ending}References are relative to /skills/review.${ending}${ending}Review files.${ending}</skill>${ending}${ending}${raw}`;
+    const html = renderMessage({ role: "user", content: expandedSkill });
+    assert.ok(html.includes(`href="?session=${id}"`), "技能参数中的引用也须保留原始长度");
+    assert.match(html, /Skill:[\s\S]*review/);
+  }
+});
+
+test("引用里的技能示例不会参与当前用户消息的技能转换", () => {
+  const id = "22222222-2222-4222-8222-222222222222";
+  const raw = buildReferenceBlock({ id, title: "引用技能示例", path: "/tmp/source.jsonl", messageCount: 1, omittedMessages: 0,
+    markdown: '<skill name="example" location="/tmp/SKILL.md">\n引用中的技能内容\n</skill>' }, "引用技能示例");
+  const html = renderMessage({ role: "user", content: raw });
+  assert.ok(html.includes(`href="?session=${id}"`));
+  assert.ok(!html.includes("引用中的技能内容"));
+});
 
 test("历史回复和流式回复把会话 ID 传给本地正文图片", () => {
   const sessionId = "01a1d7e2-ba81-70dd-bc02-ce2a84d02a3b";
@@ -463,7 +492,7 @@ test("renders a complete SDK skill expansion as a compact command", () => {
     content: COMPLETE_SKILL_EXPANSION,
   });
 
-  assert.match(html, /\/skill:review/);
+  assert.match(html, /Skill:[\s\S]*review/);
   assert.match(html, /src\/main\.ts/);
   assert.doesNotMatch(html, /Review the supplied files/);
 });
@@ -513,7 +542,7 @@ test("renders lone carriage returns in compact command arguments as line breaks"
     content: COMPLETE_SKILL_EXPANSION.replace("src/main.ts", "src/main.ts\rsrc/app.ts"),
   });
 
-  assert.match(html, /\/skill:review/);
+  assert.match(html, /Skill:[\s\S]*review/);
   assert.match(html, /src\/main\.ts<br\/>src\/app\.ts/);
   assert.doesNotMatch(html, /\r/);
 });

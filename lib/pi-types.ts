@@ -22,6 +22,7 @@ export interface BashResultLike {
   truncated?: boolean;
   fullOutputPath?: string;
   toolTiming?: ToolTimingInfo;
+  fullOutputError?: string;
 }
 
 export interface ContextUsage {
@@ -103,6 +104,9 @@ interface ResourceLoaderLike {
 }
 
 interface ExtensionRunnerLike {
+  getCommand(name: string): {
+    getArgumentCompletions?: (prefix: string) => Array<{ value: string; label: string; description?: string }> | null | Promise<Array<{ value: string; label: string; description?: string }> | null>;
+  } | undefined;
   getRegisteredCommands(): Array<{
     name: string;
     invocationName: string;
@@ -188,6 +192,7 @@ export interface AgentSessionLike {
    */
   readonly systemPrompt: string;
   readonly agent: {
+    readonly toolExecution: "parallel" | "sequential";
     state?: {
       /** Replayed from the transcript's system messages since Pi 0.86; never assign it. */
       readonly systemPrompt?: string;
@@ -196,12 +201,20 @@ export interface AgentSessionLike {
       model?: ModelLike;
       streamingMessage?: PiAgentMessage;
       /** The declared tools, with the descriptions `prepareLoadout` hooks set for the model. */
-      readonly tools?: readonly { readonly name: string; readonly description: string }[];
+      readonly tools?: readonly { readonly name: string; readonly description: string; readonly executionMode?: "parallel" | "sequential" }[];
     };
     prepareNextTurnWithContext?: (
       context: PrepareNextTurnContext,
       signal?: AbortSignal,
     ) => AgentLoopTurnUpdate | Promise<AgentLoopTurnUpdate | undefined> | undefined;
+    /** How many queued steers a turn takes; the SDK reads it from settings at creation and reload. */
+    steeringMode?: "all" | "one-at-a-time";
+    /** How many queued follow-ups a turn takes, read like `steeringMode`. */
+    followUpMode?: "all" | "one-at-a-time";
+    /** Steers and follow-ups pi has queued, its custom messages included (`getSteeringMessages()` lists texts only). */
+    hasQueuedMessages(): boolean;
+    /** The current run's abort signal; Stop aborts it. */
+    readonly signal?: AbortSignal;
   };
   readonly extensionRunner: ExtensionRunnerLike;
   readonly promptTemplates: readonly PromptTemplateLike[];
@@ -227,6 +240,7 @@ export interface AgentSessionLike {
     },
   ): Promise<void>;
   abort(): Promise<void>;
+  waitForIdle(): Promise<void>;
   executeBash(command: string, onChunk?: (chunk: string) => void, options?: {
     excludeFromContext?: boolean;
     operations?: BashOperations;

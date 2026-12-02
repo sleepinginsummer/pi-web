@@ -6,11 +6,7 @@ import {
 } from "@/lib/session-title-events";
 import { getRpcSession, startRpcSession, type AgentSessionWrapper } from "@/lib/rpc-manager";
 import { invalidateSessionListCache, resolveSessionPath } from "@/lib/session-reader";
-
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+import { errorMessage } from "@/lib/errors";
 
 async function runAutoNameTask(
   sessionId: string,

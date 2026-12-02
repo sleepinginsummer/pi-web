@@ -6,8 +6,20 @@ import type { ModelSelectionViewActions, ModelSelectionViewState } from "@/lib/m
 import type { ModelsDataDiagnostic } from "@/lib/model-types";
 import type { WorktreeInfo } from "@/lib/types";
 import type { SkillsResponse } from "@/lib/api-types";
-import { clearDraft, createDraftFromUserMessage, getDraft, notifyRecalledDraft, recallRevision, setDraft, subscribeRecalledDraft, type ChatDraft, type ChatDraftImage } from "@/lib/draft-store";
-import type { UserMessage } from "@/lib/types";
+import type { SessionInfo, UserMessage } from "@/lib/types";
+import {
+  clearDraft,
+  createDraftFromUserMessage,
+  getDraft,
+  holdStoredDraft,
+  notifyRecalledDraft,
+  recallRevision,
+  rekeyDraft as rekeyStoredDraft,
+  setDraft,
+  subscribeRecalledDraft,
+  type ChatDraft,
+  type ChatDraftImage,
+} from "@/lib/draft-store";
 import { prependChatDraft, type QueuedMessage } from "@/lib/queued-messages";
 import { applySlashSelection, findSlashQuery } from "@/lib/slash-command";
 import {
@@ -21,6 +33,14 @@ import {
 } from "@/lib/file-fuzzy";
 import { FileMentionPalette, HistoryPalette, SlashPalette } from "./InputPalettes";
 import { buildSlashCommandLayout, getSlashDescription, SLASH_SOURCE_ORDER, type SlashCommandPaletteItem } from "@/lib/slash-command-palette";
+import { extractHashQuery, filterSessionEntries, HASH_RESULT_LIMIT, type HashQueryMatch } from "@/lib/session-fuzzy";
+import {
+  canAddSessionReference,
+  referenceTitle,
+  withSessionReferences,
+  type SessionReferenceTarget,
+} from "@/lib/session-reference-target";
+import { formatShortRelativeTime } from "@/lib/i18n/format";
 import { getMarkdownListContinuation } from "@/lib/markdown-list-continuation";
 import { quoteSeparator } from "@/lib/quoted-selection";
 import { isBareMcpCommand, isBuiltinMcpCommand } from "@/lib/mcp-command";
@@ -35,6 +55,7 @@ import { ModelPicker, type ModelPickerOption } from "./ModelPicker";
 import { ComposerStopButton, ComposerTopUtilities, FastModeControl, InputControls, MobileComposerMenu, ThinkingControl } from "./InputControls";
 import { ComposerContextPill } from "./ComposerContextPill";
 import { ContextUsageIndicator, type ContextUsageSnapshot } from "./ContextUsageIndicator";
+import { formatCompactCount } from "@/lib/session-stats-format";
 import type { SessionStatsInfo } from "@/lib/pi-types";
 import { MessageStash } from "./MessageStash";
 import type { StashedContent } from "@/lib/message-stash-protocol";
@@ -47,6 +68,17 @@ export interface AttachedImage {
   data: string;   // base64, no prefix
   mimeType: string;
   previewUrl: string; // object URL for display
+}
+
+const ANCHORED_MENU_GAP = 8;
+
+export function getUpwardMenuMaxHeight(menuBottom: number, visibleTop: number, gap = ANCHORED_MENU_GAP): number {
+  return Math.max(0, Math.floor(menuBottom - visibleTop - gap));
+}
+
+export function cycleListIndex(index: number, length: number, delta: number): number {
+  if (length <= 0) return 0;
+  return ((index + delta) % length + length) % length;
 }
 
 interface Props {
@@ -67,6 +99,8 @@ interface Props {
   modelActions: ModelSelectionViewActions;
   /** The session's folder, when it no longer exists (moved or renamed): said instead of a model error (#1422). */
   missingCwd?: string | null;
+  /** Fork the session into another folder: offered while `missingCwd` is shown and the session can be forked. */
+  onForkMissingCwd?: () => void;
   /** Every available model, once loaded for the selector's "all" scope. */
   allModelList?: { id: string; name: string; provider: string; providerName?: string }[] | null;
   /** Set only while `enabledModels` narrows the list: loads `allModelList`. */
@@ -102,6 +136,7 @@ interface Props {
    */
   extensionUiOpen?: boolean;
   onLoadSlashCommands?: () => Promise<SlashCommandInfo[]> | SlashCommandInfo[];
+  onGetArgumentCompletions?: (name: string, prefix: string, signal: AbortSignal) => Promise<Array<{ value: string; label: string; description?: string }> | null>;
   onBuiltinCommand?: (message: string) => Promise<BuiltinSlashCommandResult>;
   soundEnabled?: boolean;
   onSoundToggle?: () => void;
@@ -127,6 +162,8 @@ interface Props {
 export interface ChatInputHandle {
   replaceMessage: (message: UserMessage) => void;
   insertText: (text: string) => void;
+  /** Add a quoted session's chip: the sidebar's "Insert into chat", a dragged row, or the picker. */
+  addSessionReference: (reference: SessionReferenceTarget) => void;
   /** An extension's `setEditorText()`: the draft becomes `text`, as pi's editor `setText()` does (undoable). */
   setText: (text: string) => void;
   /** An extension's `pasteToEditor()`: `text` at the caret as typed, like a paste. */
@@ -149,6 +186,71 @@ const TEXTAREA_MAX_HEIGHT = 200;
 /** 超过此长度的纯文本粘贴改为 TXT 条目，避免 textarea 参与大文本渲染。 */
 const TEXT_ATTACHMENT_THRESHOLD = 10_000;
 const MODEL_OPTION_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+export interface ArgumentCompletionTarget {
+  commandName: string;
+  prefix: string;
+  start: number;
+  end: number;
+}
+
+export function argumentCompletionSnapshotKey(value: string, start: number, end: number, draftKey: string | undefined): string {
+  return JSON.stringify([value, start, end, draftKey]);
+}
+
+export function argumentCompletionSnapshotIsCurrent(storedSnapshot: string | null, currentSnapshot: string | null): boolean {
+  return storedSnapshot !== null && storedSnapshot === currentSnapshot;
+}
+
+export function argumentCompletionIsSuppressed(snapshot: string, suppressedSnapshot: string | null): boolean {
+  return snapshot === suppressedSnapshot;
+}
+
+export function ownsArgumentCompletionRequest(
+  requestId: number,
+  currentRequestId: number,
+  controller: AbortController,
+  currentController: AbortController | null,
+): boolean {
+  return requestId === currentRequestId && controller === currentController;
+}
+
+export function argumentCompletionOwnsEscape(input: {
+  visibleResults: boolean;
+  pendingRequest: boolean;
+  snapshot: string | null;
+  suppressedSnapshot: string | null;
+}): boolean {
+  return input.visibleResults || (input.pendingRequest && input.snapshot !== null && input.suppressedSnapshot !== input.snapshot);
+}
+
+export function getArgumentCompletionTarget(value: string, caret: number): ArgumentCompletionTarget | null {
+  const beforeCaret = value.slice(0, caret);
+  const leadingTrim = beforeCaret.length - beforeCaret.trimStart().length;
+  const commandText = beforeCaret.trimStart();
+  if (!commandText.startsWith("/")) return null;
+  const separator = commandText.indexOf(" ");
+  if (separator <= 0) return null;
+  return {
+    commandName: commandText.slice(1, separator),
+    prefix: commandText.slice(separator + 1),
+    start: leadingTrim + separator + 1,
+    end: caret,
+  };
+}
+
+export function replaceArgumentCompletion(
+  textarea: HTMLTextAreaElement,
+  target: ArgumentCompletionTarget,
+  value: string,
+  draftKey: string | undefined,
+  afterNativeInput: (snapshot: string) => void,
+): string {
+  replaceTextareaRange(textarea, target.start, target.end, value);
+  const snapshot = argumentCompletionSnapshotKey(textarea.value, textarea.selectionStart, textarea.selectionEnd, draftKey);
+  afterNativeInput(snapshot);
+  return snapshot;
+}
 
 // Plain replacement for when execCommand is unavailable or refuses: no undo
 // entry, but the mention still lands and React's onChange still fires.
@@ -205,7 +307,8 @@ export function replaceTextareaRange(
  * overflows the box stays cut off instead of showing a scrollbar.
  *
  * The "auto" step clamps scrollTop to 0, so the scroll the browser gave the
- * caret is captured first and restored last.
+ * caret is captured first and restored last; a caret at the end follows the
+ * end of the text instead.
  */
 export function autoGrowTextarea(ta: HTMLTextAreaElement): void {
   // The "auto" step fits the whole text, which clamps scrollTop to 0; keep the
@@ -217,6 +320,10 @@ export function autoGrowTextarea(ta: HTMLTextAreaElement): void {
   ta.style.height = `${ta.value ? Math.min(ta.scrollHeight, maxHeight) : ta.clientHeight}px`;
   ta.style.overflowY = ta.value && ta.scrollHeight > ta.clientHeight ? "auto" : "hidden";
   ta.scrollTop = scrollTop;
+  // A re-wrap with no keystroke (the run's buttons narrowing the composer, a
+  // font change) brings no browser caret scroll, so the old offset can leave an
+  // end caret below the fold.
+  if (ta.value) scrollTextareaCaretIntoView(ta);
 }
 
 /**
@@ -228,6 +335,60 @@ export function autoGrowTextarea(ta: HTMLTextAreaElement): void {
  */
 export function scrollTextareaCaretIntoView(ta: HTMLTextAreaElement): void {
   if (ta.selectionEnd === ta.value.length) ta.scrollTop = ta.scrollHeight;
+}
+
+function getVisibleTopBoundary(element: HTMLElement): number {
+  let visibleTop = window.visualViewport?.offsetTop ?? 0;
+
+  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    const overflowY = window.getComputedStyle(parent).overflowY;
+    if (overflowY === "auto" || overflowY === "scroll" || overflowY === "hidden" || overflowY === "clip") {
+      visibleTop = Math.max(visibleTop, parent.getBoundingClientRect().top + parent.clientTop);
+    }
+  }
+
+  return visibleTop;
+}
+
+function subscribeUpwardMenuMaxHeight(
+  menu: HTMLElement,
+  onChange: (height: number) => void,
+): () => void {
+  let frameId: number | null = null;
+  const update = () => {
+    frameId = null;
+    onChange(getUpwardMenuMaxHeight(
+      menu.getBoundingClientRect().bottom,
+      getVisibleTopBoundary(menu),
+    ));
+  };
+  const scheduleUpdate = () => {
+    if (frameId !== null) cancelAnimationFrame(frameId);
+    frameId = requestAnimationFrame(update);
+  };
+
+  update();
+  const parent = menu.parentElement;
+  const layoutContainer = parent?.parentElement;
+  const anchorObserver = typeof ResizeObserver === "undefined" || !parent
+    ? null
+    : new ResizeObserver(scheduleUpdate);
+  if (parent) anchorObserver?.observe(parent);
+  if (layoutContainer) anchorObserver?.observe(layoutContainer);
+  const viewport = window.visualViewport;
+  viewport?.addEventListener("resize", scheduleUpdate);
+  viewport?.addEventListener("scroll", scheduleUpdate);
+  window.addEventListener("resize", scheduleUpdate);
+  window.addEventListener("scroll", scheduleUpdate, true);
+
+  return () => {
+    anchorObserver?.disconnect();
+    viewport?.removeEventListener("resize", scheduleUpdate);
+    viewport?.removeEventListener("scroll", scheduleUpdate);
+    window.removeEventListener("resize", scheduleUpdate);
+    window.removeEventListener("scroll", scheduleUpdate, true);
+    if (frameId !== null) cancelAnimationFrame(frameId);
+  };
 }
 
 function formatTokenCount(tokens: number): string {
@@ -402,7 +563,7 @@ function QueuedMessageRow({ kind, message }: { kind: "steer" | "follow-up"; mess
   );
 }
 
-function ModelNoticeBanner({ tone, title, body, onClose }: { tone: "error" | "warning"; title: string; body: string; onClose?: () => void }) {
+function ModelNoticeBanner({ tone, title, body, onClose, children }: { tone: "error" | "warning"; title: string; body: string; onClose?: () => void; children?: React.ReactNode }) {
   const { t } = useI18n();
   const color = tone === "error" ? "239,68,68" : "234,179,8";
   return (
@@ -443,6 +604,7 @@ function ModelNoticeBanner({ tone, title, body, onClose }: { tone: "error" | "wa
       <div style={{ minWidth: 0, flex: 1 }}>
         <div style={{ fontWeight: 600 }}>{title}</div>
         <div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{body}</div>
+        {children}
       </div>
       {onClose && (
         <button
@@ -468,11 +630,36 @@ function ModelNoticeBanner({ tone, title, body, onClose }: { tone: "error" | "wa
   );
 }
 
-/** The session's folder no longer exists: nothing was sent, and no model was asked (#1422). */
-export function MissingCwdBanner({ cwd }: { cwd?: string | null }) {
+/**
+ * The session's folder no longer exists: nothing was sent, and no model was asked (#1422).
+ * `onFork` offers pi's Fork (pi 1.5.2): the session copied into a folder that exists.
+ */
+export function MissingCwdBanner({ cwd, onFork }: { cwd?: string | null; onFork?: () => void }) {
   const { t } = useI18n();
   if (!cwd) return null;
-  return <ModelNoticeBanner tone="error" title={t("chat.cwdMissingTitle")} body={t("chat.cwdMissingBody", { cwd })} />;
+  return (
+    <ModelNoticeBanner tone="error" title={t("chat.cwdMissingTitle")} body={t("chat.cwdMissingBody", { cwd })}>
+      {onFork && (
+        <button
+          type="button"
+          onClick={onFork}
+          style={{
+            display: "block",
+            marginTop: 6,
+            padding: "2px 8px",
+            border: "1px solid currentColor",
+            borderRadius: 5,
+            background: "transparent",
+            color: "inherit",
+            cursor: "pointer",
+            font: "inherit",
+          }}
+        >
+          {t("chat.cwdMissingFork")}
+        </button>
+      )}
+    </ModelNoticeBanner>
+  );
 }
 
 export function ModelErrorBanner({ error }: { error?: string | null }) {
@@ -505,6 +692,59 @@ export function ModelScopeWarningBanner({ warnings }: { warnings?: string[] }) {
   );
 }
 
+// Keep the slash and argument-completion palettes visually consistent.
+function paletteShellStyle(maxHeight: string): React.CSSProperties {
+  return {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: "calc(100% + 8px)",
+    zIndex: 120,
+    background: "var(--bg)",
+    border: "1px solid var(--border)",
+    borderRadius: 8,
+    boxShadow: "0 -6px 20px rgba(0,0,0,0.12)",
+    overflow: "hidden",
+    boxSizing: "border-box",
+    display: "flex",
+    flexDirection: "column",
+    maxHeight,
+  };
+}
+
+function paletteHeaderStyle(): React.CSSProperties {
+  return {
+    padding: "8px 10px",
+    borderBottom: "1px solid var(--border)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    fontSize: 11,
+    color: "var(--text-dim)",
+    flexShrink: 0,
+  };
+}
+
+function paletteCardStyle(active: boolean): React.CSSProperties {
+  return {
+    width: "100%",
+    minWidth: 0,
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "flex-start",
+    gap: 4,
+    justifyContent: "center",
+    padding: "8px 10px",
+    border: `1px solid ${active ? "var(--accent)" : "var(--border)"}`,
+    borderRadius: 7,
+    background: active ? "var(--bg-selected)" : "var(--bg-panel)",
+    color: "var(--text)",
+    cursor: "pointer",
+    textAlign: "left",
+    boxShadow: active ? "0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent)" : "none",
+  };
+}
 
 export function ModelDataDiagnosticBanner({ diagnostics }: { diagnostics?: ModelsDataDiagnostic[] }) {
   const { t } = useI18n();
@@ -517,11 +757,12 @@ export function ModelDataDiagnosticBanner({ diagnostics }: { diagnostics?: Model
   });
   return <ModelNoticeBanner tone="warning" title={t("chat.modelDataWarning")} body={messages.join("\n")} />;
 }
+
 export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatInput({
-  onSend, sendError, onAbort, onSideChat, onQueuedSubmit, isStreaming, creationSettingsLocked = false, extensionsInitializing = false, modelState, modelActions, missingCwd, allModelList, onLoadAllModels,
+  onSend, sendError, onAbort, onSideChat, onQueuedSubmit, isStreaming, creationSettingsLocked = false, extensionsInitializing = false, modelState, modelActions, missingCwd, onForkMissingCwd, allModelList, onLoadAllModels,
   contextUsage, sessionStats, onCompact, onAbortCompaction, isCompacting, compactError, onDismissCompactError, compactResult, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending, onToolPresetChange, onRefreshTools,
   retryInfo, queuedMessages, inputHistory = [], onRecallQueue,
-  slashCommands, slashCommandsLoading, onLoadSlashCommands,
+  slashCommands, slashCommandsLoading, onLoadSlashCommands, onGetArgumentCompletions,
   extensionUiOpen = false,
   onBuiltinCommand,
   soundEnabled, onSoundToggle, onAudioUnlock, notificationEnabled, notificationPermission, onNotificationToggle,
@@ -535,7 +776,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   leadingTopToolbar,
   compact = false,
 }: Props, ref) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const {
     error: modelError,
     scopeWarnings: modelScopeWarnings,
@@ -568,15 +809,33 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     draftKey ? getDraft(draftKey)?.textAttachment ?? null : null
   ));
   const [textPreviewOpen, setTextPreviewOpen] = useState(false);
+  // Quoted sessions show as chips beside the images; their `[title](#session:id)`
+  // tokens are written into the message only when it is sent (#1716).
+  const [attachedReferences, setAttachedReferences] = useState<SessionReferenceTarget[]>(() => (
+    draftKey ? getDraft(draftKey)?.references ?? [] : []
+  ));
   const trimmedValue = value.trimStart();
-  const bashMode = attachedImages.length === 0 && !textAttachment && trimmedValue.startsWith("!");
+  const bashMode = attachedImages.length === 0 && !textAttachment && attachedReferences.length === 0 && trimmedValue.startsWith("!");
   const bashExcluded = bashMode && trimmedValue.startsWith("!!");
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [slashCursor, setSlashCursor] = useState<number | null>(null);
+  const [argumentCompletions, setArgumentCompletions] = useState<Array<{ value: string; label: string; description?: string }>>([]);
+  const [argumentCompletionIndex, setArgumentCompletionIndex] = useState(0);
+  const [argumentCompletionMaxHeight, setArgumentCompletionMaxHeight] = useState<number | null>(null);
+  const [argumentCaretRevision, setArgumentCaretRevision] = useState(0);
   const [atQuery, setAtQuery] = useState<AtQueryMatch | null>(null);
   const [atMenuOpen, setAtMenuOpen] = useState(false);
   const [atActiveIndex, setAtActiveIndex] = useState(0);
+  // # session autocomplete: like @ for files, but the completion inserts a
+  // reference token whose transcript the server quotes at send time
+  // (lib/session-reference.ts).
+  const [hashQuery, setHashQuery] = useState<HashQueryMatch | null>(null);
+  const [hashMenuOpen, setHashMenuOpen] = useState(false);
+  const [hashMenuMaxHeight, setHashMenuMaxHeight] = useState<number | null>(null);
+  const [hashActiveIndex, setHashActiveIndex] = useState(0);
+  const [hashSessions, setHashSessions] = useState<SessionInfo[] | null>(null);
+  const [hashLoading, setHashLoading] = useState(false);
   const [imageWarningDismissed, setImageWarningDismissed] = useState(false);
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
   const [textareaMaxHeight, setTextareaMaxHeight] = useState(TEXTAREA_MAX_HEIGHT);
@@ -599,7 +858,17 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const lastCompositionEndAtRef = useRef(0);
   const pendingPasteRef = useRef<object | null>(null);
   const slashCommandsRequestedRef = useRef(false);
+  const argumentCompletionRequestRef = useRef(0);
+  const argumentCompletionAbortRef = useRef<AbortController | null>(null);
+  const argumentCompletionSnapshotRef = useRef<string | null>(null);
+  const argumentCompletionRequestSnapshotRef = useRef<string | null>(null);
+  const argumentCompletionSuppressedRef = useRef<string | null>(null);
   const slashItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const argumentCompletionItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const argumentCompletionMenuRef = useRef<HTMLDivElement>(null);
+  const hashMenuRef = useRef<HTMLDivElement>(null);
+  const hashItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hashFetchingRef = useRef(false);
   const fileIndexMetaRef = useRef<{ cwd: string; fetchedAt: number } | null>(null);
   const fileIndexFetchingRef = useRef<string | null>(null);
   const draftKeyRef = useRef(draftKey);
@@ -612,6 +881,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     setAttachedImagesState(next);
   }, []);
   const textAttachmentRef = useRef<string | null>(textAttachment);
+  const attachedReferencesRef = useRef(attachedReferences);
   const pendingImageCountRef = useRef(0);
   const imageReaderMountedRef = useRef(true);
   useEffect(() => {
@@ -623,6 +893,33 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const queuedSubmitPendingRef = useRef(false);
   valueRef.current = value;
   textAttachmentRef.current = textAttachment;
+  attachedReferencesRef.current = attachedReferences;
+  const argumentCompletionVisible = !extensionUiOpen && !isComposingRef.current && argumentCompletions.length > 0
+    && argumentCompletionSnapshotIsCurrent(argumentCompletionSnapshotRef.current, argumentCompletionSnapshotKey(
+      textareaRef.current?.value ?? value,
+      textareaRef.current?.selectionStart ?? 0,
+      textareaRef.current?.selectionEnd ?? 0,
+      draftKey,
+    ));
+
+  // A referenced session joins the composer as a chip: its text never enters the
+  // textarea, so the draft stays the user's own words and the token is built
+  // when the message is sent (lib/session-reference-target.ts).
+  const addSessionReference = useCallback((reference: SessionReferenceTarget) => {
+    const current = attachedReferencesRef.current;
+    const next = canAddSessionReference(current, reference.id) ? [...current, reference] : current;
+    if (next !== current) {
+      attachedReferencesRef.current = next;
+      setAttachedReferences(next);
+    }
+    setHashQuery(null);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      ta.focus();
+      autoGrowTextarea(ta);
+    });
+  }, []);
 
   /**
    * 把一份取回/移回的草稿并到输入框前面：原有 blob 预览继续复用，移回的 base64 图片不经过
@@ -665,18 +962,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     setAtQuery(null);
   }, [setAttachedImages]);
 
-  // 取回请求可能在切走再切回之后才返回：正文由发起方写进草稿存储，这里接到通知就并进
-  // 已挂载的输入框，否则用户看不到它，下一次编辑还会把本地内容写回同一个键覆盖掉它。
   const subscribedDraftKeyRef = useRef<string | null>(null);
-  // 首次渲染（也就是读初始草稿）时的取回版本：之后只要变过，就说明有投递落在了初读与订阅之间。
   const initialRecallRevisionRef = useRef(draftKey ? recallRevision(draftKey) : 0);
   useEffect(() => {
     if (!draftKey) return;
     const firstMount = subscribedDraftKeyRef.current === null;
     subscribedDraftKeyRef.current = draftKey;
-    // 投递可能落在「读完初始草稿」之后、「订阅生效」之前：那份通知不会补发，所以先补收一次，
-    // 否则首次写回会拿旧内容覆盖刚取回的正文和附件。看取回版本，不看恢复标记——那个标记在
-    // 上下文加载成功时就会清掉，恰好是补页提交之后。
     if (firstMount && recallRevision(draftKey) !== initialRecallRevisionRef.current) {
       const stored = getDraft(draftKey);
       if (stored && (stored.value !== valueRef.current || stored.images.length !== attachedImagesRef.current.length)) {
@@ -684,7 +975,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       }
     }
     return subscribeRecalledDraft(draftKey, (draft) => {
-      // 交出旧键后订阅清理尚未执行时，通知只能留在存储里，不能再改旧输入框或安排聚焦。
       if (draftKeyRef.current !== draftKey) return;
       prependDraft(draft);
     });
@@ -699,7 +989,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const textarea = textareaRef.current;
       if (!textarea) return;
       if (!force && textarea.scrollHeight <= textarea.clientHeight) return;
-      // 空值按单行测量，避免 placeholder 折行把输入卡片撑高；同时保留浏览器的光标滚动。
       autoGrowTextarea(textarea);
       if (document.activeElement === textarea) scrollTextareaCaretIntoView(textarea);
       textareaAtMaxHeightRef.current = !!textarea.value && textarea.scrollHeight > textarea.clientHeight;
@@ -707,11 +996,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, []);
 
   const handlePaletteDraftMaxHeight = useCallback((height: number | null) => {
-    // 仅在补全展开期间借出草稿空间，关闭或空间变大后恢复正常上限。
     setTextareaMaxHeight(Math.min(TEXTAREA_MAX_HEIGHT, Math.max(compact ? 96 : 24, height ?? TEXTAREA_MAX_HEIGHT)));
   }, [compact]);
 
   useImperativeHandle(ref, () => ({
+    addSessionReference,
     setText(text: string) {
       const ta = textareaRef.current;
       if (!ta) {
@@ -724,6 +1013,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       ta.setSelectionRange(0, ta.value.length);
       replaceTextareaRange(ta, 0, ta.value.length, text);
       setAtQuery(null);
+      setHashQuery(null);
       requestAnimationFrame(() => autoGrowTextarea(ta));
     },
     pasteText(text: string) {
@@ -736,6 +1026,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       }
       replaceTextareaRange(ta, ta.selectionStart ?? ta.value.length, ta.selectionEnd ?? ta.value.length, text);
       setAtQuery(null);
+      setHashQuery(null);
       requestAnimationFrame(() => autoGrowTextarea(ta));
     },
     insertIfEmpty(text: string) {
@@ -744,6 +1035,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       if (current.trim()) return;
       setValue(text);
       setAtQuery(null);
+      setHashQuery(null);
       requestAnimationFrame(() => {
         if (!ta) return;
         ta.focus();
@@ -761,6 +1053,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const combined = [text, current].filter((t) => t.trim()).join("\n\n");
       setValue(combined);
       setAtQuery(null);
+      setHashQuery(null);
       requestAnimationFrame(() => {
         if (!ta) return;
         ta.focus();
@@ -768,6 +1061,36 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         autoGrowTextarea(ta);
         scrollTextareaCaretIntoView(ta);
       });
+    },
+    rekeyDraft(previousKey: string, nextKey: string) {
+      if (previousKey === nextKey) return;
+      if (draftKeyRef.current !== previousKey) {
+        rekeyStoredDraft(previousKey, nextKey);
+        return;
+      }
+      const currentDraft = {
+        value: valueRef.current,
+        images: attachedImagesRef.current.map(imageToDraftImage),
+        textAttachment: textAttachmentRef.current ?? undefined,
+      };
+      const moved = rekeyStoredDraft(previousKey, nextKey, currentDraft) ?? { value: "", images: [] };
+      draftKeyRef.current = nextKey;
+      const movedImages = draftImagesToAttachedImages(moved.images);
+      valueRef.current = moved.value;
+      setValue(moved.value);
+      setAttachedImages((current) => {
+        current.forEach(revokeImagePreview);
+        return movedImages;
+      });
+      setAtQuery(null);
+      setHashQuery(null);
+      setHistoryMenuOpen(false);
+    },
+    focus() {
+      const ta = textareaRef.current;
+      if (!ta) return;
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
     },
     insertText(text: string) {
       const ta = textareaRef.current;
@@ -781,6 +1104,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const sep = before.length > 0 && !before.endsWith(" ") ? " " : "";
       replaceTextareaRange(ta, start, end, sep + text);
       setAtQuery(null);
+      setHashQuery(null);
     },
     addImages(files: File[]) {
       processImageFiles(files);
@@ -806,13 +1130,6 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         ta.style.height = `${Math.min(ta.scrollHeight, TEXTAREA_MAX_HEIGHT)}px`;
       });
     },
-    // The caret goes after a draft that came back, so typing continues it.
-    focus() {
-      const ta = textareaRef.current;
-      if (!ta) return;
-      ta.focus();
-      ta.setSelectionRange(ta.value.length, ta.value.length);
-    },
     insertQuote(text: string) {
       const ta = textareaRef.current;
       if (!ta) {
@@ -823,6 +1140,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       const end = ta.selectionEnd ?? ta.value.length;
       replaceTextareaRange(ta, start, end, quoteSeparator(ta.value.slice(0, start)) + text);
       setAtQuery(null);
+      setHashQuery(null);
     },
     prepareDraftKeyChange(sourceKey: string) {
       if (draftKeyRef.current !== sourceKey) return;
@@ -946,6 +1264,24 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     });
   }, [setAttachedImages]);
 
+  const removeSessionReference = useCallback((id: string) => {
+    setAttachedReferences((prev) => {
+      const next = prev.filter((reference) => reference.id !== id);
+      attachedReferencesRef.current = next;
+      return next;
+    });
+  }, []);
+
+  // A chip's tooltip: the project folder and when the session last changed,
+  // the two facts a title alone does not tell.
+  const referenceTooltip = useCallback((reference: SessionReferenceTarget) => {
+    const project = reference.cwd ? reference.cwd.split(/[\\/]/).pop() ?? "" : "";
+    const updated = reference.modified
+      ? formatShortRelativeTime(reference.modified, locale, new Date())
+      : "";
+    return [project, updated].filter(Boolean).join(" · ") || referenceTitle(reference);
+  }, [locale]);
+
   const clearImages = useCallback((revoke = true) => {
     setAttachedImages((prev) => {
       if (revoke) prev.forEach(revokeImagePreview);
@@ -954,9 +1290,17 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, [setAttachedImages]);
 
   const clearInput = useCallback((revokeImages = true) => {
+    argumentCompletionRequestRef.current += 1;
+    argumentCompletionAbortRef.current?.abort();
+    argumentCompletionAbortRef.current = null;
+    argumentCompletionRequestSnapshotRef.current = null;
+    argumentCompletionSnapshotRef.current = null;
+    argumentCompletionSuppressedRef.current = null;
+    setArgumentCompletions([]);
     valueRef.current = "";
     setValue("");
     setAtQuery(null);
+    setHashQuery(null);
     setHistoryMenuOpen(false);
     setTextPreviewOpen(false);
     setImageAttachmentError(null);
@@ -965,6 +1309,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     textAttachmentRef.current = null;
     setTextAttachment(null);
     clearImages(revokeImages);
+    attachedReferencesRef.current = [];
+    setAttachedReferences([]);
     if (textareaRef.current) {
       // 发送成功后立即同步 DOM，避免异步会话切换期间旧草稿短暂回写到输入框。
       textareaRef.current.value = "";
@@ -1003,19 +1349,24 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       value: valueRef.current,
       images: attachedImagesRef.current,
       textAttachment: textAttachmentRef.current,
+      references: attachedReferencesRef.current,
       draftKey: draftKeyRef.current ?? null,
     });
+    const nextReferences = snapshot.references ?? [];
     valueRef.current = snapshot.value;
     textAttachmentRef.current = snapshot.textAttachment;
+    attachedReferencesRef.current = nextReferences;
     setValue(snapshot.value);
     setAttachedImages(snapshot.images);
     setTextAttachment(snapshot.textAttachment);
+    setAttachedReferences(nextReferences);
     setAtQuery(null);
     if (snapshot.draftKey) {
       setDraft(snapshot.draftKey, {
         value: snapshot.value,
         images: snapshot.images.map(imageToDraftImage),
         textAttachment: snapshot.textAttachment ?? undefined,
+        references: nextReferences,
       });
     }
     requestAnimationFrame(() => {
@@ -1044,8 +1395,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         value: current?.value ?? "",
         images: current?.images ?? [],
         textAttachment: current?.textAttachment ?? null,
+        references: current?.references ?? [],
       });
-      setDraft(snapshot.draftKey, { ...restored, textAttachment: restored.textAttachment ?? undefined });
+      setDraft(snapshot.draftKey, {
+        ...restored,
+        textAttachment: restored.textAttachment ?? undefined,
+        references: restored.references,
+      });
     }
     releaseSubmittedImages(snapshot.images);
   }, [releaseSubmittedImages]);
@@ -1067,8 +1423,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       value,
       images: attachedImages.map(imageToDraftImage),
       textAttachment: textAttachment ?? undefined,
+      references: attachedReferences,
     });
-  }, [attachedImages, draftKey, textAttachment, value]);
+  }, [attachedImages, attachedReferences, draftKey, textAttachment, value]);
 
   useEffect(() => {
     const previousDraftKey = draftKeyRef.current;
@@ -1079,14 +1436,28 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         value: valueRef.current,
         images: attachedImagesRef.current.map(imageToDraftImage),
         textAttachment: textAttachmentRef.current ?? undefined,
+        references: attachedReferencesRef.current,
       });
     }
     const draft = draftKey ? getDraft(draftKey) : null;
     draftKeyRef.current = draftKey;
-    setValue(draft?.value ?? "");
+    argumentCompletionRequestRef.current += 1;
+    argumentCompletionAbortRef.current?.abort();
+    argumentCompletionAbortRef.current = null;
+    argumentCompletionRequestSnapshotRef.current = null;
+    argumentCompletionSnapshotRef.current = null;
+    argumentCompletionSuppressedRef.current = null;
+    setArgumentCompletions([]);
+    const nextValue = draft?.value ?? "";
+    const nextReferences = draft?.references ?? [];
+    valueRef.current = nextValue;
+    attachedReferencesRef.current = nextReferences;
+    setValue(nextValue);
     setTextAttachment(draft?.textAttachment ?? null);
+    setAttachedReferences(nextReferences);
     setImageAttachmentError(null);
     setAtQuery(null);
+    setHashQuery(null);
     setHistoryMenuOpen(false);
     setAttachedImages((prev) => {
       prev.forEach(revokeImagePreview);
@@ -1171,12 +1542,16 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     builtinCommandFocusRef.current = document.activeElement === textareaRef.current ? textareaRef.current : null;
     builtinCommandPendingRef.current = true;
     setBuiltinCommandPending(true);
+    // The command stays in the composer while it runs, but it was already
+    // issued: a reload meanwhile must not bring it back to be run again.
+    const releaseStoredDraft = draftKeyRef.current ? holdStoredDraft(draftKeyRef.current) : null;
     try {
       const result = await onBuiltinCommand(msg);
       // 命令等待期间外部路径可能恢复草稿，只清理仍与提交内容一致的输入。
       if (result.handled && !result.error && canClearBuiltinCommandInput(valueRef.current, attachedImagesRef.current.length, msg)) clearInput();
       return result.handled;
     } finally {
+      releaseStoredDraft?.();
       builtinCommandPendingRef.current = false;
       setBuiltinCommandPending(false);
     }
@@ -1184,7 +1559,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   const handleSend = useCallback(async () => {
     const msg = value.trim();
-    if (!msg && !attachedImages.length && !textAttachment) return;
+    const references = attachedReferencesRef.current;
+    if (!msg && !attachedImages.length && !textAttachment && !references.length) return;
     // 初始化未完成时服务端会让 prompt 排队等待，这里保持输入、明确等待而不是静默无响应。
     if (extensionsInitializing) return;
     onAudioUnlock?.();
@@ -1194,16 +1570,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     const messageWithTextAttachment = textAttachment
       ? [msg, `<attached_text filename="pasted-text.txt">\n${textAttachment}\n</attached_text>`].filter(Boolean).join("\n\n")
       : msg;
+    const finalMessage = withSessionReferences(messageWithTextAttachment, references);
+    const submittedReferences = [...references];
     const submittedImages = [...attachedImages];
     await submitOptimistically(
-      { value, images: submittedImages, textAttachment, draftKey: draftKeyRef.current ?? null },
-      () => onSend(messageWithTextAttachment, submittedImages.length ? submittedImages : undefined),
+      { value, images: submittedImages, textAttachment, references: submittedReferences, draftKey: draftKeyRef.current ?? null },
+      () => onSend(finalMessage, submittedImages.length ? submittedImages : undefined),
     );
   }, [value, textAttachment, attachedImages, isStreaming, extensionsInitializing, runBuiltinCommand, onSend, onAudioUnlock, submitOptimistically]);
 
   // 有内容才可发送；扩展绑定未完成时按钮保持不可用并显示等待状态。
   const sendButtonDisabled = extensionsInitializing
-    || (!value.trim() && !attachedImages.length && !textAttachment);
+    || (!value.trim() && !attachedImages.length && !textAttachment && !attachedReferences.length);
   const slashInputEnd = Math.min(slashCursor ?? value.length, value.length);
   const slashInputPrefix = value.slice(0, slashInputEnd);
   // @ token 中的 / 属于路径；让 slashQuery 保持 null，避免计算候选并触发命令加载。
@@ -1229,7 +1607,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     ? t(slashQuery ? "chat.match" : "chat.command")
     : t(slashQuery ? "chat.matches" : "chat.commands", { count: filteredSlashCommands.length });
   const hasInputText = Boolean(value.trim());
-  const canQueueStreamingMessage = (hasInputText || attachedImages.length > 0) && !textAttachment && !queuedSubmitPending;
+  const canQueueStreamingMessage = (hasInputText || attachedImages.length > 0 || attachedReferences.length > 0) && !textAttachment && !queuedSubmitPending;
   // 模型能力未知时不阻止发送；仅对明确不支持图片的模型提示。
   const stackedComposer = stacksComposerLayout(compact, isMobile);
   const showImageUnsupportedWarning = (
@@ -1252,6 +1630,11 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     const pos = cursor ?? text.length;
     setAtQuery(extractAtQuery(text.slice(0, pos)));
   }, [cwd]);
+
+  const updateHashQuery = useCallback((text: string, cursor: number | null) => {
+    const pos = cursor ?? text.length;
+    setHashQuery(extractHashQuery(text.slice(0, pos)));
+  }, []);
 
   const atQueryText = atQuery?.query ?? null;
   const atLocalMatches: FileIndexEntry[] = React.useMemo(() => (
@@ -1338,6 +1721,107 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       });
   }, [atTokenActive, cwd]);
 
+  // ── # session autocomplete ──────────────────────────────────────────────
+  // The composer's project root (from the catalogue) ranks that project's
+  // sessions first, as OpenCode ranks its @ session search.
+  const currentProjectRoot = React.useMemo(() => {
+    if (!cwd || !hashSessions) return undefined;
+    return hashSessions.find((s) => s.cwd === cwd)?.projectRoot ?? undefined;
+  }, [cwd, hashSessions]);
+
+  const hashMatches: SessionInfo[] = React.useMemo(() => (
+    hashQuery !== null && hashSessions
+      ? filterSessionEntries(hashSessions, hashQuery.query, HASH_RESULT_LIMIT, currentProjectRoot)
+      : []
+  ), [hashQuery, hashSessions, currentProjectRoot]);
+
+  // A query of several words that matches nothing is prose after a `#tag`, not
+  // a search: the menu closes rather than stay up (taking the arrow keys) for
+  // the rest of the line.
+  const hashGaveUp = hashQuery !== null && hashSessions !== null && hashMatches.length === 0 && /\s/.test(hashQuery.query);
+  const hashTokenKey = hashQuery === null || hashGaveUp ? null : `${hashQuery.start}:${hashQuery.query}`;
+  useEffect(() => {
+    if (hashTokenKey === null) {
+      setHashMenuOpen(false);
+      setHashActiveIndex(0);
+      return;
+    }
+    setHashMenuOpen(true);
+    setHashActiveIndex(0);
+  }, [hashTokenKey]);
+
+  // Fetch the session catalogue when the menu opens, once per component
+  // instance; the server caches its own scan.
+  useEffect(() => {
+    if (!hashMenuOpen || hashSessions !== null || hashFetchingRef.current) return;
+    hashFetchingRef.current = true;
+    setHashLoading(true);
+    fetch("/api/sessions")
+      .then((res) => {
+        if (!res.ok) throw new Error(`sessions fetch failed: ${res.status}`);
+        return res.json() as Promise<{ sessions?: SessionInfo[] }>;
+      })
+      .then((data) => setHashSessions(data.sessions ?? []))
+      .catch(() => {
+        // Leave the menu empty; the next open retries.
+      })
+      .finally(() => {
+        hashFetchingRef.current = false;
+        setHashLoading(false);
+      });
+  }, [hashMenuOpen, hashSessions]);
+
+  const applyHashCompletion = useCallback((session: SessionInfo) => {
+    if (!hashQuery) return;
+    const ta = textareaRef.current;
+    const caret = ta?.selectionStart ?? value.length;
+    // The query leaves the draft by state, not by typing it out: the chip takes
+    // its place, and a native edit here raced the controlled value (the text
+    // came back on the next render).
+    const next = `${value.slice(0, hashQuery.start)}${value.slice(caret)}`;
+    valueRef.current = next;
+    setValue(next);
+    if (ta) {
+      ta.value = next;
+      ta.setSelectionRange(hashQuery.start, hashQuery.start);
+    }
+    setHashMenuOpen(false);
+    setHashActiveIndex(0);
+    addSessionReference({
+      id: session.id,
+      title: session.name || session.firstMessage || session.id,
+      cwd: session.cwd,
+      modified: session.modified,
+    });
+  }, [hashQuery, addSessionReference, value]);
+
+  useEffect(() => {
+    if (hashActiveIndex >= hashMatches.length) {
+      setHashActiveIndex(Math.max(0, hashMatches.length - 1));
+    }
+  }, [hashMatches.length, hashActiveIndex]);
+
+  useEffect(() => {
+    hashItemRefs.current.length = hashMatches.length;
+  }, [hashMatches.length]);
+
+  useEffect(() => {
+    if (!hashMenuOpen || extensionUiOpen) return;
+    hashItemRefs.current[hashActiveIndex]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [hashActiveIndex, hashMenuOpen, extensionUiOpen]);
+
+  useLayoutEffect(() => {
+    if (!hashMenuOpen || hashQuery === null || extensionUiOpen) {
+      setHashMenuMaxHeight(null);
+      return;
+    }
+    const menu = hashMenuRef.current;
+    if (!menu) return;
+    return subscribeUpwardMenuMaxHeight(menu, (nextHeight) => {
+      setHashMenuMaxHeight((current) => current === nextHeight ? current : nextHeight);
+    });
+  }, [hashMenuOpen, hashQuery, extensionUiOpen]);
+
   const applyAtCompletion = useCallback((entry: FileIndexEntry) => {
     if (!atQuery) return;
     const ta = textareaRef.current;
@@ -1360,6 +1844,19 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     }
   }, [atMatches.length, atActiveIndex]);
 
+  useLayoutEffect(() => {
+    if (!argumentCompletionVisible || extensionUiOpen) {
+      setArgumentCompletionMaxHeight(null);
+      return;
+    }
+    const menu = argumentCompletionMenuRef.current;
+    if (!menu) return;
+    return subscribeUpwardMenuMaxHeight(menu, (height) => setArgumentCompletionMaxHeight((current) => current === height ? current : height));
+  }, [argumentCompletionVisible, extensionUiOpen]);
+
+  useEffect(() => {
+    if (argumentCompletionVisible) argumentCompletionItemRefs.current[argumentCompletionIndex]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [argumentCompletionIndex, argumentCompletionVisible]);
 
   useEffect(() => {
     if (historyActiveIndex >= inputHistory.length) {
@@ -1368,11 +1865,99 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, [inputHistory.length, historyActiveIndex]);
 
 
+  const invalidateArgumentCompletion = useCallback(() => {
+    argumentCompletionRequestRef.current += 1;
+    argumentCompletionAbortRef.current?.abort();
+    argumentCompletionAbortRef.current = null;
+    argumentCompletionRequestSnapshotRef.current = null;
+    argumentCompletionSnapshotRef.current = null;
+    setArgumentCompletions([]);
+    setArgumentCaretRevision((revision) => revision + 1);
+  }, []);
+
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    setArgumentCompletions([]);
+    argumentCompletionSnapshotRef.current = null;
+    argumentCompletionAbortRef.current?.abort();
+    argumentCompletionAbortRef.current = null;
+    argumentCompletionRequestSnapshotRef.current = null;
+    if (!onGetArgumentCompletions || !draftKey || extensionUiOpen || isComposingRef.current || !textarea) return;
+    const snapshot = argumentCompletionSnapshotKey(value, textarea.selectionStart, textarea.selectionEnd, draftKey);
+    if (argumentCompletionIsSuppressed(snapshot, argumentCompletionSuppressedRef.current) || textarea.selectionStart !== textarea.selectionEnd) return;
+    const target = getArgumentCompletionTarget(value, textarea.selectionStart);
+    if (!target || !slashCommands?.some((command) => command.name === target.commandName && command.source === "extension")) return;
+    const requestId = ++argumentCompletionRequestRef.current;
+    const controller = new AbortController();
+    argumentCompletionAbortRef.current = controller;
+    argumentCompletionRequestSnapshotRef.current = snapshot;
+    const timer = window.setTimeout(() => {
+      onGetArgumentCompletions(target.commandName, target.prefix, controller.signal).then((items) => {
+        const current = textareaRef.current;
+        const currentSnapshot = current && argumentCompletionSnapshotKey(current.value, current.selectionStart, current.selectionEnd, draftKeyRef.current);
+        const isCurrentRequest = ownsArgumentCompletionRequest(
+          requestId,
+          argumentCompletionRequestRef.current,
+          controller,
+          argumentCompletionAbortRef.current,
+        );
+        if (isCurrentRequest) {
+          argumentCompletionRequestSnapshotRef.current = null;
+          argumentCompletionAbortRef.current = null;
+        }
+        if (!isCurrentRequest || controller.signal.aborted || isComposingRef.current || currentSnapshot !== snapshot) return;
+        argumentCompletionSnapshotRef.current = snapshot;
+        setArgumentCompletions(items ?? []);
+        setArgumentCompletionIndex(0);
+      }).catch(() => {
+        const isCurrentRequest = ownsArgumentCompletionRequest(
+          requestId,
+          argumentCompletionRequestRef.current,
+          controller,
+          argumentCompletionAbortRef.current,
+        );
+        if (isCurrentRequest) {
+          argumentCompletionRequestSnapshotRef.current = null;
+          argumentCompletionAbortRef.current = null;
+        }
+        if (isCurrentRequest && !controller.signal.aborted) setArgumentCompletions([]);
+      });
+    }, 100);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      if (argumentCompletionAbortRef.current === controller) {
+        argumentCompletionAbortRef.current = null;
+        argumentCompletionRequestSnapshotRef.current = null;
+      }
+    };
+  }, [value, draftKey, slashCommands, onGetArgumentCompletions, extensionUiOpen, argumentCaretRevision]);
+
+  const applyArgumentCompletion = useCallback((item: { value: string; label: string; description?: string }) => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const caret = textarea.selectionStart;
+    const snapshot = argumentCompletionSnapshotKey(textarea.value, caret, textarea.selectionEnd, draftKeyRef.current);
+    if (argumentCompletionSnapshotRef.current !== snapshot || caret !== textarea.selectionEnd) return;
+    const target = getArgumentCompletionTarget(textarea.value, caret);
+    if (!target) return;
+    replaceArgumentCompletion(textarea, target, item.value, draftKeyRef.current, (snapshot) => {
+      argumentCompletionSuppressedRef.current = snapshot;
+    });
+    setValue(textarea.value);
+    setArgumentCompletions([]);
+    requestAnimationFrame(() => {
+      textarea.focus();
+      autoGrowTextarea(textarea);
+    });
+  }, []);
+
   const applyHistoryInput = useCallback((text: string) => {
     setValue(text);
     setHistoryMenuOpen(false);
     setHistoryActiveIndex(0);
     setAtQuery(null);
+    setHashQuery(null);
     requestAnimationFrame(() => {
       const ta = textareaRef.current;
       if (!ta) return;
@@ -1405,15 +1990,19 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, [slashCursor, value]);
 
   const sendToSideChat = useCallback(() => {
-    const msg = value.trim();
-    if (!msg || attachedImages.length || !onSideChat) return;
+    const text = value.trim();
+    const references = attachedReferencesRef.current;
+    if ((!text && !references.length) || attachedImages.length || !onSideChat) return;
+    const message = withSessionReferences(text, references);
     clearInput();
-    onSideChat(msg);
+    onSideChat(message);
   }, [value, attachedImages, onSideChat, clearInput]);
 
   const sendQueued = useCallback(async (mode: "steer" | "followup") => {
-    const msg = value.trim();
-    if (msg.startsWith("!") && !attachedImages.length && !textAttachment) {
+    const text = value.trim();
+    const submittedReferences = [...attachedReferencesRef.current];
+    const msg = withSessionReferences(text, submittedReferences);
+    if (text.startsWith("!") && !attachedImages.length && !textAttachment) {
       await handleSend();
       return;
     }
@@ -1427,7 +2016,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       // 发送即清空：服务端已受理的排队消息不该再占着输入框（命令可能跑很久才回执）。
       // 只有明确未受理或请求失败才把文字和附件放回，见 submitOptimistically。
       await submitOptimistically(
-        { value, images: submittedImages, textAttachment, draftKey: draftKeyRef.current ?? null },
+        { value, images: submittedImages, textAttachment, references: submittedReferences, draftKey: draftKeyRef.current ?? null },
         () => onQueuedSubmit(
           msg,
           mode === "steer" ? "steer" : "followUp",
@@ -1503,6 +2092,46 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       if (acceptShortcut && (isComposing || recentlyComposed)) {
         if (recentlyComposed) e.preventDefault();
         return;
+      }
+
+      if (e.key === "Escape" && !isComposing && !extensionUiOpen) {
+        const textarea = textareaRef.current;
+        const target = textarea && getArgumentCompletionTarget(textarea.value, textarea.selectionStart);
+        const snapshot = textarea && argumentCompletionSnapshotKey(textarea.value, textarea.selectionStart, textarea.selectionEnd, draftKeyRef.current);
+        const commandHasCompleter = target && onGetArgumentCompletions
+          && slashCommands?.some((command) => command.name === target.commandName && command.source === "extension");
+        const visibleResults = Boolean(snapshot && argumentCompletionSnapshotRef.current === snapshot && argumentCompletions.length > 0);
+        const ownsArgumentCompletion = argumentCompletionOwnsEscape({
+          visibleResults,
+          pendingRequest: Boolean(commandHasCompleter && argumentCompletionRequestSnapshotRef.current === snapshot && argumentCompletionAbortRef.current),
+          snapshot,
+          suppressedSnapshot: argumentCompletionSuppressedRef.current,
+        });
+        if (ownsArgumentCompletion) {
+          e.preventDefault();
+          if (snapshot) argumentCompletionSuppressedRef.current = snapshot;
+          invalidateArgumentCompletion();
+          return;
+        }
+      }
+
+      const textarea = textareaRef.current;
+      const currentArgumentSnapshot = textarea && argumentCompletionSnapshotKey(textarea.value, textarea.selectionStart, textarea.selectionEnd, draftKeyRef.current);
+      const hasCurrentArgumentResults = Boolean(currentArgumentSnapshot
+        && argumentCompletionSnapshotRef.current === currentArgumentSnapshot
+        && argumentCompletions.length > 0);
+      if (hasCurrentArgumentResults && !extensionUiOpen && !isComposing) {
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const delta = e.key === "ArrowDown" ? 1 : -1;
+          setArgumentCompletionIndex((index) => (index + delta + argumentCompletions.length) % argumentCompletions.length);
+          return;
+        }
+        if ((e.key === "Tab" || acceptShortcut) && argumentCompletions[argumentCompletionIndex]) {
+          e.preventDefault();
+          applyArgumentCompletion(argumentCompletions[argumentCompletionIndex]);
+          return;
+        }
       }
 
       if (activeInputPalette === "history" && !extensionUiOpen && !isComposing) {
@@ -1598,10 +2227,35 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         }
       }
 
+      // # session menu — mirrors the @ file menu; skip while composing.
+      if (hashMenuOpen && hashQuery !== null && !extensionUiOpen && !isComposing) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setHashActiveIndex((i) => cycleListIndex(i, hashMatches.length, 1));
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setHashActiveIndex((i) => cycleListIndex(i, hashMatches.length, -1));
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setHashMenuOpen(false);
+          return;
+        }
+        if ((e.key === "Tab" || acceptShortcut) && hashMatches[hashActiveIndex]) {
+          e.preventDefault();
+          void applyHashCompletion(hashMatches[hashActiveIndex]);
+          return;
+        }
+      }
+
       if (e.key === "ArrowUp" && !isComposing && !isStreaming && inputHistory.length > 0 && value.trim().length === 0) {
         e.preventDefault();
         setSlashMenuOpen(false);
         setAtMenuOpen(false);
+        setHashMenuOpen(false);
         setHistoryActiveIndex(inputHistory.length - 1);
         setHistoryMenuOpen(true);
         return;
@@ -1623,7 +2277,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         }
       }
     },
-    [isMobile, enterSendMode, isStreaming, onQueuedSubmit, onAbort, activeInputPalette, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMatches, atActiveIndex, applyAtCompletion, inputHistory, historyActiveIndex, applyHistoryInput, extensionUiOpen, value]
+    [isMobile, enterSendMode, isStreaming, onQueuedSubmit, onAbort, activeInputPalette, argumentCompletions, argumentCompletionIndex, applyArgumentCompletion, onGetArgumentCompletions, slashCommands, invalidateArgumentCompletion, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMatches, atActiveIndex, applyAtCompletion, hashMenuOpen, hashQuery, hashMatches, hashActiveIndex, applyHashCompletion, inputHistory, historyActiveIndex, applyHistoryInput, extensionUiOpen, value]
   );
 
   const handleInput = useCallback((event: React.FormEvent<HTMLTextAreaElement>) => {
@@ -1671,6 +2325,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     setTextAttachment(pastedText);
     setValue("");
     setAtQuery(null);
+    setHashQuery(null);
     setSlashMenuOpen(false);
   }, [compact, processImageFiles]);
 
@@ -1738,7 +2393,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     ? Math.max(0, compactResult.tokensBefore - compactResult.estimatedTokensAfter)
     : 0;
   const compactResultText = compactResult
-    ? `${compactResult.reason && compactResult.reason !== "manual" ? `${compactResult.reason[0].toUpperCase()}${compactResult.reason.slice(1)} ` : t("chat.compacted")} ${formatTokenCount(compactResult.tokensBefore)} -> ${formatTokenCount(compactResult.estimatedTokensAfter)} tokens (${t("chat.tokensSaved", { saved: formatTokenCount(compactSavedTokens) })})`
+    ? `${compactResult.reason && compactResult.reason !== "manual" ? `${compactResult.reason[0].toUpperCase()}${compactResult.reason.slice(1)} ` : t("chat.compacted")} ${formatCompactCount(compactResult.tokensBefore)} -> ${formatCompactCount(compactResult.estimatedTokensAfter)} tokens (${t("chat.tokensSaved", { saved: formatCompactCount(compactSavedTokens) })})`
     : null;
 
   // Close dropdowns on outside click
@@ -1936,7 +2591,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         onChange={handleFilePick}
       />}
       <div style={{ ...(compact ? undefined : { display: "flex", flexDirection: "column", minHeight: 0, width: "100%" }), maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
-        <MissingCwdBanner cwd={missingCwd} />
+        <MissingCwdBanner cwd={missingCwd} onFork={onForkMissingCwd} />
         {!compact && <ModelErrorBanner error={modelError} />}
         {sendError && <ModelNoticeBanner tone="error" title={t("chat.sendFailed")} body={sendError} />}
         {!compact && <ModelScopeWarningBanner warnings={modelScopeWarnings} />}
@@ -2145,6 +2800,47 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             </button>
           </div>
         )}
+        {/* Quoted sessions: chips beside the attachments, removed with the × */}
+        {attachedReferences.length > 0 && (
+          <div style={{ display: "flex", gap: 6, marginBottom: 6, flexWrap: "wrap" }}>
+            {attachedReferences.map((reference) => (
+              <span
+                key={reference.id}
+                title={referenceTooltip(reference)}
+                style={{
+                  display: "flex", alignItems: "center", gap: 4,
+                  maxWidth: 260, padding: "3px 4px 3px 7px",
+                  border: "1px solid rgba(59,130,246,0.28)", borderRadius: 6,
+                  background: "color-mix(in srgb, var(--accent) 8%, var(--bg-panel))",
+                  color: "var(--text)", fontSize: 12,
+                }}
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, color: "var(--accent)" }} aria-hidden="true">
+                  <path d="M8 8h8M8 12h8M8 16h5" /><rect x="4" y="4" width="16" height="16" rx="2" />
+                </svg>
+                <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {referenceTitle(reference)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => removeSessionReference(reference.id)}
+                  aria-label={t("chat.removeReference")}
+                  title={t("chat.removeReference")}
+                  style={{
+                    display: "flex", alignItems: "center", justifyContent: "center",
+                    width: 16, height: 16, flexShrink: 0, padding: 0,
+                    border: "none", borderRadius: 4, background: "none",
+                    color: "var(--text-dim)", cursor: "pointer",
+                  }}
+                >
+                  <svg width="8" height="8" viewBox="0 0 8 8" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+                    <line x1="1" y1="1" x2="7" y2="7" /><line x1="7" y1="1" x2="1" y2="7" />
+                  </svg>
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         {/* 插入/粘贴的图片放在毛玻璃工具栏正上方，多图自动向上换行，绝不挤压下方左右毛玻璃胶囊 */}
         {attachedImages.length > 0 && (
           <div
@@ -2315,6 +3011,129 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               onDraftMaxHeightChange={handlePaletteDraftMaxHeight}
             />
           )}
+          {argumentCompletionVisible && !extensionUiOpen && (
+            <div ref={argumentCompletionMenuRef} role="listbox" aria-label={t("chat.slashCommands", { label: slashCommandCountLabel })} style={{ ...paletteShellStyle(argumentCompletionMaxHeight === null ? "min(48vh, 360px)" : `min(48vh, 360px, ${argumentCompletionMaxHeight}px)`), zIndex: 121 }}>
+              <div style={paletteHeaderStyle()}>
+                <span>{t("chat.slashCommands", { label: argumentCompletions.length === 1 ? t("chat.match") : t("chat.matches", { count: argumentCompletions.length }) })}</span>
+                <span style={{ fontFamily: "var(--font-mono)" }}>{t("chat.tabEnter")}</span>
+              </div>
+              <div style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", padding: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+                {argumentCompletions.map((item, index) => (
+                  <button key={`${item.value}:${index}`} ref={(node) => { argumentCompletionItemRefs.current[index] = node; }} type="button" role="option" aria-selected={index === argumentCompletionIndex}
+                    onMouseDown={(event) => { event.preventDefault(); applyArgumentCompletion(item); }}
+                    onMouseEnter={() => setArgumentCompletionIndex(index)}
+                    style={paletteCardStyle(index === argumentCompletionIndex)}>
+                    <span style={{ fontSize: 13, overflowWrap: "anywhere", wordBreak: "break-word" }}>{item.label}</span>
+                    {item.description && <span style={{ color: "var(--text-dim)", fontSize: 11, lineHeight: 1.35 }}>{item.description}</span>}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {hashMenuOpen && hashQuery !== null && !extensionUiOpen && (() => {
+            const loading = hashLoading && hashSessions === null;
+            const matchCountLabel = hashMatches.length === 1 ? t("chat.match") : t("chat.matches", { count: hashMatches.length });
+            return (
+              <div
+                ref={hashMenuRef}
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  bottom: "calc(100% + 8px)",
+                  zIndex: 120,
+                  background: "var(--bg)",
+                  border: "1px solid var(--border)",
+                  borderRadius: 8,
+                  boxShadow: "0 -6px 20px rgba(0,0,0,0.12)",
+                  overflow: "hidden",
+                  boxSizing: "border-box",
+                  display: "flex",
+                  flexDirection: "column",
+                  maxHeight: hashMenuMaxHeight === null
+                    ? "min(48vh, 400px)"
+                    : `min(48vh, 400px, ${hashMenuMaxHeight}px)`,
+                }}
+              >
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderBottom: "1px solid var(--border)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    fontSize: 11,
+                    color: "var(--text-dim)",
+                    flexShrink: 0,
+                  }}
+                >
+                  <span>
+                    {loading
+                      ? t("chat.loadingSessions")
+                      : t("chat.sessions", { label: matchCountLabel })}
+                  </span>
+                  <span style={{ fontFamily: "var(--font-mono)" }}>{t("chat.tabEnter")}</span>
+                </div>
+                <div style={{ flex: "1 1 auto", minHeight: 0, overflowY: "auto", padding: 4 }}>
+                  {!loading && hashMatches.length === 0 ? (
+                    <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-dim)" }}>
+                      {t("chat.noMatchingSessions")}
+                    </div>
+                  ) : (
+                    hashMatches.map((session, index) => {
+                      const active = index === hashActiveIndex;
+                      const title = session.name || session.firstMessage || session.id;
+                      const cwdBase = session.cwd.split(/[\\/]/).pop() || session.cwd;
+                      return (
+                        <button
+                          key={session.id}
+                          ref={(node) => {
+                            hashItemRefs.current[index] = node;
+                          }}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            void applyHashCompletion(session);
+                          }}
+                          onMouseEnter={() => setHashActiveIndex(index)}
+                          style={{
+                            width: "100%",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                            padding: "6px 8px",
+                            border: "none",
+                            borderRadius: 6,
+                            background: active ? "var(--bg-selected)" : "none",
+                            color: "var(--text)",
+                            cursor: "pointer",
+                            textAlign: "left",
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {title}
+                          </span>
+                          <span style={{
+                            minWidth: 0,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            fontSize: 11,
+                            color: "var(--text-dim)",
+                            fontFamily: "var(--font-mono)",
+                          }}>
+                            {cwdBase} · {formatShortRelativeTime(session.modified, locale)}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            );
+          })()}
           <div
             className={compact ? undefined : "composer-card"}
             style={{
@@ -2348,27 +3167,38 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             value={value}
             readOnly={queuedSubmitPending}
             onChange={(e) => {
+              valueRef.current = e.target.value;
+              argumentCompletionSuppressedRef.current = null;
+              invalidateArgumentCompletion();
               setValue(e.target.value);
               const textarea = e.currentTarget;
               // 某些移动端/自动填充输入事件会在光标更新前触发 change。
               requestAnimationFrame(() => setSlashCursor(textarea.selectionStart));
               setHistoryMenuOpen(false);
               updateAtQuery(e.target.value, e.target.selectionStart);
+              updateHashQuery(e.target.value, e.target.selectionStart);
             }}
             onSelect={(e) => {
               const el = e.currentTarget;
               setSlashCursor(el.selectionStart);
+              invalidateArgumentCompletion();
               updateAtQuery(el.value, el.selectionStart);
+              updateHashQuery(el.value, el.selectionStart);
             }}
             onKeyDown={handleKeyDown}
             onCompositionStart={() => {
               isComposingRef.current = true;
+              invalidateArgumentCompletion();
             }}
             onCompositionEnd={(e) => {
               isComposingRef.current = false;
+              argumentCompletionSuppressedRef.current = null;
               lastCompositionEndAtRef.current = Date.now();
               const el = e.currentTarget;
+              setValue(el.value);
+              invalidateArgumentCompletion();
               updateAtQuery(el.value, el.selectionStart);
+              updateHashQuery(el.value, el.selectionStart);
             }}
             onInput={handleInput}
             onPaste={handlePaste}

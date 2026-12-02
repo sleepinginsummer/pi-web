@@ -28,6 +28,8 @@ export function useRunningSessions() {
   const [startingSessions, setStartingSessions] = useState<ReadonlyMap<string, string>>(() => new Map());
   // Sessions whose subagents can still report back with a run there: not done yet (#1434).
   const [subagentsActiveSessionIds, setSubagentsActiveSessionIds] = useState<Set<string>>(() => new Set());
+  // 不触发完成通知的会话（子代理、侧聊、团队普通成员等）。
+  const [suppressedCompletionSessionIds, setSuppressedCompletionSessionIds] = useState<Set<string>>(() => new Set());
   // 后台命令与待触发定时任务：侧栏单独显示，不参与运行中、完成通知和未读。
   const [backgroundActivity, setBackgroundActivity] = useState<BackgroundActivityMap>(() => new Map());
   const [sessionListVersion, setSessionListVersion] = useState<number | null>(null);
@@ -39,10 +41,11 @@ export function useRunningSessions() {
   const completionSummariesRef = useRef<ReadonlyMap<string, SessionCompletionSummary>>(new Map());
   const getCompletionSummary = useCallback((sessionId: string) => completionSummariesRef.current.get(sessionId), []);
 
-  const commitSnapshot = useCallback((ids: string[], awaitingIds: string[], subagentsActiveIds: string[]) => {
+  const commitSnapshot = useCallback((ids: string[], awaitingIds: string[], subagentsActiveIds: string[], suppressedIds: string[]) => {
     setRunningSessionIds((current) => stabilizeStringSet(current, ids));
     setAwaitingInputSessionIds((current) => stabilizeStringSet(current, awaitingIds));
     setSubagentsActiveSessionIds((current) => stabilizeStringSet(current, subagentsActiveIds));
+    setSuppressedCompletionSessionIds((current) => stabilizeStringSet(current, suppressedIds));
   }, []);
 
 
@@ -85,6 +88,7 @@ export function useRunningSessions() {
           awaitingInputSessionIds?: string[];
           startingSessions?: Array<{ sessionId: string; firstMessage: string }>;
           subagentsActiveSessionIds?: string[];
+          completionNotificationSuppressedSessionIds?: string[];
           sessionListVersion?: number;
           completionSummaries?: SessionCompletionSummary[];
           backgroundActivity?: SessionBackgroundActivity[];
@@ -105,7 +109,12 @@ export function useRunningSessions() {
           const entries = Object.entries(data.readAt!);
           return entries.length === Object.keys(previous).length && entries.every(([id, at]) => previous[id] === at) ? previous : data.readAt!;
         });
-        commitSnapshot(data.runningSessionIds ?? [], data.awaitingInputSessionIds ?? [], data.subagentsActiveSessionIds ?? []);
+        commitSnapshot(
+          data.runningSessionIds ?? [],
+          data.awaitingInputSessionIds ?? [],
+          data.subagentsActiveSessionIds ?? [],
+          data.completionNotificationSuppressedSessionIds ?? [],
+        );
         setBackgroundActivity((previous) => stabilizeBackgroundActivity(previous, data.backgroundActivity ?? []));
         const starting = data.startingSessions ?? [];
         // 内容不变时保持引用稳定，轮询不重渲染整棵侧栏。
@@ -144,5 +153,5 @@ export function useRunningSessions() {
     };
   }, [commitSnapshot]);
 
-  return { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime };
+  return { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime };
 }

@@ -10,7 +10,9 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-assert.ok(!existsSync(join(root, ".next/dev/lock")), "Run in a checkout without an active dev server");
+const mode = process.env.E2E_SERVER_MODE || "dev";
+assert.ok(mode === "dev" || mode === "start", "E2E_SERVER_MODE must be dev or start");
+assert.ok(mode !== "dev" || !existsSync(join(root, ".next/dev/lock")), "Run in a checkout without an active dev server");
 const artifacts = mkdtempSync(join(tmpdir(), "pi-web-terminal-e2e-"));
 console.log(`Artifacts: ${artifacts}`);
 const agentDir = join(artifacts, "agent");
@@ -40,7 +42,7 @@ const port = probe.address().port;
 await new Promise((resolve) => probe.close(resolve));
 const base = `http://127.0.0.1:${port}`;
 const log = createWriteStream(join(artifacts, "server.log"));
-const server = spawn(process.execPath, [join(root, "node_modules/next/dist/bin/next"), "dev", "-H", "127.0.0.1", "-p", String(port)], {
+const server = spawn(process.execPath, [join(root, "node_modules/next/dist/bin/next"), mode, "-H", "127.0.0.1", "-p", String(port)], {
   cwd: root,
   env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1", HISTFILE: process.platform === "win32" ? "NUL" : "/dev/null", BASH_SILENCE_DEPRECATION_WARNING: "1", SHELL: process.platform === "win32" ? process.env.SHELL : "/bin/bash" },
   stdio: ["ignore", "pipe", "pipe"],
@@ -118,6 +120,8 @@ try {
       await hidePanel();
       await showSidebar();
       await page.getByRole("button", { name: "Settings", exact: true }).click();
+      // 手机设置先显示分类列表，进入常规后才挂载字体控件。
+      if (viewport.width <= 640) await page.getByRole("button", { name: "General", exact: true }).click();
       await page.getByRole("textbox", { name: "Monospace font", exact: true }).fill("monospace");
       await page.getByRole("slider", { name: "Monospace font weight", exact: true }).fill("600");
       await page.keyboard.press("Escape");
@@ -160,6 +164,10 @@ try {
       await run("printf '\\nTHEME:%s:%s\\n' \"$PR695_TOKEN\" \"$$\"");
       await waitOutput(`THEME:alive:${pid}`);
 
+      // A program that asks the terminal a question and reads the answer, as vim does when it starts.
+      await run("printf '\\033[>c'; read -rs -d c -t 5; printf '\\nQUERY:%s\\n' done");
+      await waitOutput("QUERY:done");
+
       await page.reload();
       await ready();
       await page.locator('.terminal-panel:visible[data-terminal-theme="light"]').waitFor();
@@ -168,7 +176,10 @@ try {
       assert.equal(await terminalBackground(), "rgb(17, 19, 24)");
       assert.equal(await page.evaluate(() => localStorage.getItem("pi-web:terminal-theme")), "dark");
       await run("printf '\\nREFRESH:%s:%s\\n' \"$PR695_TOKEN\" \"$$\"");
+      // The history drawn after the reload holds the question asked above. Its answer typed at
+      // the prompt would have joined this command, which then never prints its line.
       await waitOutput(`REFRESH:alive:${pid}`);
+      assert.doesNotMatch(await text(), /0;276;0c/, "replayed history must not type terminal answers at the prompt");
       assert.equal(created.size, 1, "refresh must reconnect, not create");
 
       await context.setOffline(true);
@@ -193,13 +204,26 @@ try {
       await hidePanel();
       await showSidebar();
       await page.getByRole("button", { name: "Settings", exact: true }).click();
-      await page.getByRole("slider", { name: "Chat & terminal font size", exact: true }).fill("18");
-      await page.keyboard.press("Escape");
-      if (viewport.width <= 640) {
-        await page.locator(".sidebar-overlay-backdrop").click({ position: { x: viewport.width - 5, y: 100 } });
-      }
-      await showPanel();
-      await ready();
+      if (viewport.width <= 640) await page.getByRole("button", { name: "General", exact: true }).click();
+      // 字体先更新，PTY 尺寸随后经异步请求应用；等服务端确认后再询问 shell 的列数。
+      const [fontResize] = await Promise.all([
+        page.waitForResponse((response) => {
+          const request = response.request();
+          if (new URL(response.url()).pathname !== `/api/terminal/${id}` || request.method() !== "POST") return false;
+          const body = request.postDataJSON();
+          return body?.type === "resize" && body.cols < columnsBefore;
+        }),
+        (async () => {
+          await page.getByRole("slider", { name: "Chat & terminal font size", exact: true }).fill("18");
+          await page.keyboard.press("Escape");
+          if (viewport.width <= 640) {
+            await page.locator(".sidebar-overlay-backdrop").click({ position: { x: viewport.width - 5, y: 100 } });
+          }
+          await showPanel();
+          await ready();
+        })(),
+      ]);
+      assert.ok(fontResize.ok(), "字体变化后的 PTY 尺寸必须已成功应用");
       assert.equal(await xtermFontSize(), "17px");
       assert.ok(await ptyColumns("COLS_AFTER") < columnsBefore, "A larger font must refit the PTY to fewer columns");
       page.off("request", trackFontConnections);

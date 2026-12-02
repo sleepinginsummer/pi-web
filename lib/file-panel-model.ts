@@ -1,3 +1,5 @@
+import type { FileLineRange, FileLinkTarget } from "./file-links";
+
 export interface FileTab {
   id: string;
   label: string;
@@ -5,11 +7,13 @@ export interface FileTab {
   sourceSessionId?: string | null;
   initialDisplayMode?: "source" | "preview" | "diff";
   page?: number;
+  lines?: FileLineRange;
 }
 
 export interface OpenFileOptions {
   modeHint?: "diff";
   page?: number;
+  target?: FileLinkTarget | number;
   sourceSessionId?: string | null;
 }
 
@@ -28,21 +32,27 @@ export function openFileTab(
   options: OpenFileOptions = {},
 ): FilePanelState {
   const tabId = `file:${filePath}`;
+  const target = options.target;
+  const page = typeof target === "number" ? target : target?.page ?? options.page;
+  const lines = typeof target === "object" && target ? target.lines : undefined;
+  const displayMode: FileTab["initialDisplayMode"] = lines ? "source" : options.modeHint;
   const existing = state.tabs.find((tab) => tab.id === tabId);
   const tabs = existing
     ? state.tabs.map((tab) => tab.id !== tabId ? tab : {
       ...tab,
       ...(options.sourceSessionId ? { sourceSessionId: options.sourceSessionId } : {}),
-      ...(options.modeHint ? { initialDisplayMode: options.modeHint } : {}),
-      ...(options.page !== undefined ? { page: options.page } : {}),
+      ...(displayMode ? { initialDisplayMode: displayMode } : {}),
+      ...(page !== undefined ? { page } : {}),
+      ...(lines ? { lines } : {}),
     })
     : [...state.tabs, {
       id: tabId,
       label: fileName,
       filePath,
       sourceSessionId: options.sourceSessionId,
-      initialDisplayMode: options.modeHint,
-      page: options.page,
+      initialDisplayMode: displayMode,
+      page,
+      lines,
     }];
   return { tabs, activeTabId: tabId, isOpen: true };
 }

@@ -6,13 +6,14 @@ import { StatusIcon, statusColor } from "./AgentSessionPanel";
 import { buildToolResultsMap, EMPTY_TRANSCRIPT, mergeTailPage, prependOlderPage, type SubagentTranscript } from "./subagent-viewer-state";
 import { useI18n } from "@/hooks/useI18n";
 import type { SessionInfo } from "@/lib/types";
+import type { FileLinkTarget } from "@/lib/file-links";
 
 interface Props {
   sessionId: string;
   /** Label from the subagent tool call (`description || profile`), used until the session info loads. */
   fallbackLabel: string;
   running: boolean;
-  onOpenFile: (filePath: string, page?: number) => void;
+  onOpenFile: (filePath: string, target?: FileLinkTarget | number) => void;
 }
 
 const POLL_MS = 2000;

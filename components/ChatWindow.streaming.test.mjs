@@ -17,6 +17,8 @@ Object.defineProperties(globalThis, {
   window: { configurable: true, value: dom.window }, document: { configurable: true, value: dom.window.document },
   navigator: { configurable: true, value: dom.window.navigator }, HTMLElement: { configurable: true, value: dom.window.HTMLElement },
   Element: { configurable: true, value: dom.window.Element }, Node: { configurable: true, value: dom.window.Node },
+  getComputedStyle: { configurable: true, value: dom.window.getComputedStyle.bind(dom.window) },
+  CSS: { configurable: true, value: { supports: () => false } },
   IS_REACT_ACT_ENVIRONMENT: { configurable: true, value: true, writable: true },
 });
 window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });

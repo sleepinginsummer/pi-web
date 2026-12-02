@@ -24,7 +24,7 @@ import { userMessageKey } from "@/lib/prompt-recovery";
 import { clampThinkingLevelToSupported, isThinkingLevel, parseThinkingLevelOption, resolveDisplayedThinkingLevel, type ThinkingLevel, type ThinkingLevelOption } from "@/lib/thinking-levels";
 import { recordThinkingLevelPreference } from "@/lib/thinking-level-preference-client";
 import { createNewSessionRuntime, materializeNewSession, submitNewSessionFirstPrompt, releaseNewSessionMaterialization, type NewSessionMaterializationResult } from "@/lib/new-session-materialization-client";
-import { selectNewSessionRequest, selectPendingNewSession, type PendingNewSessionControl, type PendingNewSessionEvent, type ThinkingLevelSource } from "@/lib/pending-new-session";
+import { DEFAULT_PENDING_NEW_SESSION_CONTROL, selectNewSessionRequest, selectPendingNewSession, type PendingNewSessionControl, type PendingNewSessionEvent, type ThinkingLevelSource } from "@/lib/pending-new-session";
 import { beginDraftModelSwitch, getDraftModelSwitch, isLatestDraftModelSwitch, registerDraftModelSwitch, settleDraftModelSwitch, waitForDraftModelSwitchTask, type DraftModelSelection } from "@/lib/draft-model-switch";
 import { latestPendingNewSessionControl } from "@/lib/pending-new-session-mirror";
 import { projectExtensionBinding } from "@/lib/new-session-protocol";
@@ -34,6 +34,7 @@ import { useRunCompletion } from "@/hooks/useRunCompletion";
 import { STREAM_CLOSED, STREAM_OPEN, createStreamSource, type StreamEventSource } from "@/lib/sse-broker-client";
 import { SESSION_BINDING_DEADLINE_MS, useSessionBindingPoll } from "@/hooks/useSessionBindingPoll";
 import { createSideChat, SIDE_REFUSAL_MESSAGES } from "@/lib/side-chat-client";
+import { withLiveUserEntryId, type DeliveredUserMessage } from "@/lib/message-keys";
 import {
   clearManualStopNotificationSuppression,
   markManualStopNotificationSuppressed,
@@ -58,20 +59,23 @@ import {
   markDraftRestorePending,
   notifyRecalledDraft,
   parkedNewSessionDraftKey,
+  rekeyDraft,
   setDraft,
   subscribeDraftRestore,
   type ChatDraft,
   captureDraftTransfer,
+  holdStoredDraft,
   type DraftTransfer,
 } from "@/lib/draft-store";
 import { CONFIGURED_TOOL_PRESET, getPresetFromToolNames, getToolNamesForPreset, normalizeBuiltinToolName, SETTINGS_BUILTIN_TOOLS, type ToolEntry } from "@/lib/tool-presets";
 import type { SessionStatsInfo } from "@/lib/pi-types";
+import { isNestedToolExecutionEvent, isSystemMessageEvent, toolResultFromExecutionEnd } from "@/lib/agent-event-wire";
+import { getToolExecutionProgress } from "@/lib/tool-execution-progress";
+import { CODEMODE_TOOL_NAME, getCodemodeProgress } from "@/lib/codemode-view";
 import { createShownNotices, extensionErrorMessage } from "@/lib/startup-issues";
 import type { BashResultLike } from "@/lib/pi-types";
 import { formatSessionSummary } from "@/lib/session-stats-format";
 import { carryMessageKeys, messageRenderKeys } from "@/lib/message-keys";
-import { isNestedToolExecutionEvent, isSystemMessageEvent } from "@/lib/agent-event-wire";
-import { CODEMODE_TOOL_NAME, getCodemodeProgress } from "@/lib/codemode-view";
 import { bareMcpOpensSettings } from "@/lib/mcp-command";
 import { copyText } from "@/lib/clipboard";
 import type { SettingsSection } from "@/lib/settings-navigation";
@@ -98,7 +102,6 @@ import {
   createStreamingStore,
   type ClientAssistantMessageEvent,
 } from "@/lib/streaming-message";
-import { getToolExecutionProgress } from "@/lib/tool-execution-progress";
 import type { SessionListRefreshRequest } from "@/lib/session-list-refresh-coordinator";
 
 /** 草稿的档位修订号（用户手动改档的次数）；不是设置态的草稿没有这个字段。 */
@@ -209,8 +212,8 @@ interface AgentEvent {
   [key: string]: unknown;
 }
 
-function filterVisibleExtensionWidgets(widgets: ExtensionWidgetItem[]): ExtensionWidgetItem[] {
-  return widgets.filter((widget) => widget.lines.length > 0);
+function filterVisibleExtensionWidgets(widgets: ExtensionWidgetItem[] | undefined): ExtensionWidgetItem[] {
+  return (widgets ?? []).filter((widget) => widget.lines.length > 0);
 }
 
 
@@ -473,7 +476,8 @@ export interface UseAgentSessionOptions {
   onSessionCreatedInBackground?: (session: SessionInfo) => void;
   // 新会话首次落盘或一轮运行结束后刷新侧栏列表。
   onSessionListRefresh?: (request: SessionListRefreshRequest) => void;
-  onSessionForked?: (newSessionId: string) => void;
+  /** A fork to open. `session` is its row when it may belong to another project (a fork into another folder). */
+  onSessionForked?: (newSessionId: string, session?: SessionInfo) => void;
   onSessionEnded?: (sessionId: string) => void;
   /** 顶层工具调用结束；除只读工具外，它可能改动了文件（#1144）。 */
   onToolEnd?: (toolName: string) => void;
@@ -502,6 +506,20 @@ export interface UseAgentSessionOptions {
 // Session id -> user entry being edited. ChatWindow remounts per session, so a
 // pending edit lives here as long as that session's in-memory draft does.
 const pendingHistoryEdits = new Map<string, string>();
+// The target lives only in this page, so its draft text is never stored: after
+// a reload the rewritten message would join the branch instead of forking it.
+const historyEditDraftHolds = new Map<string, () => void>();
+
+function setPendingHistoryEdit(sessionId: string, entryId: string | null): void {
+  if (entryId) {
+    pendingHistoryEdits.set(sessionId, entryId);
+    if (!historyEditDraftHolds.has(sessionId)) historyEditDraftHolds.set(sessionId, holdStoredDraft(sessionId));
+    return;
+  }
+  pendingHistoryEdits.delete(sessionId);
+  historyEditDraftHolds.get(sessionId)?.();
+  historyEditDraftHolds.delete(sessionId);
+}
 
 const EVENT_STREAM_IDLE_GRACE_MS = 30_000;
 const AGENT_STATE_RECONCILE_MS = 15_000;
@@ -604,7 +622,7 @@ type SlashCommandsResponse = {
 
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
-    navigationKey, isNavigationActive, session, onSideSession, newSessionCwd, pendingNewSessionControl, onPendingNewSessionEvent, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, onSessionEnded, onToolEnd,
+    navigationKey, isNavigationActive, session, onSideSession, newSessionCwd, pendingNewSessionControl = DEFAULT_PENDING_NEW_SESSION_CONTROL, onPendingNewSessionEvent, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, onSessionEnded, onToolEnd,
     modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onSessionStatsPanelOpen, onOpenSettings,
   } = opts;
 
@@ -640,7 +658,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   });
   const [promptMissingCwd, setPromptMissingCwd] = useState<string | null>(null);
   const [submissionError, setSubmissionError] = useState<{ navigationKey: number; message: string } | null>(null);
-  const sendError = submissionError?.navigationKey === navigationKey ? submissionError.message : null;
+  const sendError = submissionError && submissionError.navigationKey === navigationKey ? submissionError.message : null;
   // 服务端 agent_settled/prompt_done 的 aborted：任一客户端停止的运行都不算完成。
   const lastRunAbortedRef = useRef(false);
 
@@ -669,6 +687,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const liveMessageSeqRef = useRef(0);
   // 运行中追加的消息没有 entry id；重读文件时把它们的 key 交给同位置的 entry（lib/message-keys.ts），避免整轮消息重挂载。
   const [messageKeyAliases, setMessageKeyAliases] = useState<ReadonlyMap<string, string>>(() => new Map());
+  // Entry ids of user messages sent during the run, for their "New session" only (withLiveUserEntryId()).
+  const [liveUserEntryIds, setLiveUserEntryIds] = useState<ReadonlyMap<AgentMessage, string>>(() => new Map());
   messagesRef.current = messages;
   entryIdsRef.current = entryIds;
   const [historyPage, setHistoryPage] = useState<HistoryPageState>(
@@ -1025,6 +1045,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [currentDraftControl, newSessionModel, newSessionDefaultModel]);
   const promptRunIdRef = useRef(0);
   const optimisticUserMessageKeyRef = useRef<string | null>(null);
+  const optimisticUserMessageRef = useRef<AgentMessage | null>(null);
+  // The last user message_end shown, until the wrapper's user_message_entry names its entry.
+  const deliveredUserMessageRef = useRef<DeliveredUserMessage | null>(null);
   // 流式期间本地已收齐的消息条数（在 message_end 的 setMessages updater 内同步），
   // 用于 agent_end 时判断是否丢帧、能否跳过全量 context 重载。
   const lastStreamedMessageCountRef = useRef(0);
@@ -1136,13 +1159,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // so cancelling or reloading never hides the rest of the conversation.
   const [editEntryId, setEditEntryId] = useState(() => {
     const sid = session?.id;
-    if (sid && !getDraft(sid)) pendingHistoryEdits.delete(sid);
+    if (sid && !getDraft(sid)) setPendingHistoryEdit(sid, null);
     return (sid && pendingHistoryEdits.get(sid)) || null;
   });
   const setEdit = useCallback((entryId: string | null) => {
     if (!session?.id) return;
-    if (entryId) pendingHistoryEdits.set(session.id, entryId);
-    else pendingHistoryEdits.delete(session.id);
+    setPendingHistoryEdit(session.id, entryId);
     setEditEntryId(entryId);
   }, [session?.id]);
   const handleEditContent = useCallback((message: UserMessage, entryId: string) => {
@@ -1395,6 +1417,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setMessageKeyAliases((aliases) => carryMessageKeys({ ...previousView, aliases }, nextView));
     setMessages(snapshot.messages);
     setEntryIds(snapshot.entryIds);
+    // 历史快照已携带完整 entryIds 并替换旧消息数组：清空本轮临时映射，释放旧消息及其 base64 图片引用。
+    setLiveUserEntryIds((prev) => (prev.size > 0 ? new Map() : prev));
+    deliveredUserMessageRef.current = null;
+    optimisticUserMessageRef.current = null;
     setBranchTailEntryIds(snapshot.branchTailEntryIds);
     branchTailEntryIdsRef.current = snapshot.branchTailEntryIds;
     messagesRef.current = snapshot.messages;
@@ -2445,6 +2471,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return commands;
   }, [requestSlashCommands]);
 
+  const requestArgumentCompletions = useCallback(async (name: string, prefix: string, signal: AbortSignal) => {
+    const sid = sessionIdRef.current ?? await ensureNewSession();
+    if (!sid || signal.aborted || sid !== sessionIdRef.current) return null;
+    const data = await withSessionStartStream(sid, () => sendAgentCommand<Array<{ value: string; label: string; description?: string }> | null>(sid, {
+      type: "get_argument_completions",
+      name,
+      prefix,
+    }, { signal }));
+    return signal.aborted || sid !== sessionIdRef.current ? null : data;
+  }, [ensureNewSession, withSessionStartStream]);
+
   // The list a bare /mcp is decided by: the request under way (the palette starts
   // one as "/mcp" is typed, often still unanswered at Enter), else the list already
   // loaded, else a new request. Null when it cannot be read: guessing would either
@@ -3154,6 +3191,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (needsPhaseReset) setAgentPhase(null);
         break;
       }
+      case "user_message_entry": {
+        // The entry pi appended for the user message_end just before (#1746).
+        const delivered = deliveredUserMessageRef.current;
+        deliveredUserMessageRef.current = null;
+        setLiveUserEntryIds((ids) => withLiveUserEntryId(ids, delivered, event));
+        break;
+      }
       case "message_end": {
         if (isSystemMessageEvent(event)) break;
         const completed = event.message as AgentMessage | undefined;
@@ -3196,6 +3240,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           const deliveredKey = userMessageKey(delivered);
           const optimisticKey = optimisticUserMessageKeyRef.current;
           optimisticUserMessageKeyRef.current = null;
+          const bubble = optimisticKey === deliveredKey ? optimisticUserMessageRef.current : null;
+          deliveredUserMessageRef.current = { timestamp: delivered.timestamp, messages: bubble ? [bubble, delivered] : [delivered] };
           // While the run's own bubble waits, a delivered user message is its prompt.
           if (optimisticKey) markPromptLanded();
           liveMessageSeqRef.current += 1;
@@ -3211,7 +3257,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             return next;
           });
         } else if (completed) {
-          // pi's showCacheMissNotices (#1265): the wrapper sends them beside the message.
+          // pi's notices.* (#1265): the wrapper sends them beside the message.
           const notices = Array.isArray(event.transcriptNotices) ? event.transcriptNotices as TranscriptNotice[] : undefined;
           liveMessageSeqRef.current += 1;
           setMessages((prev) => {
@@ -3219,6 +3265,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             lastStreamedMessageCountRef.current = next.length;
             return next;
           });
+          if (completed.role === "toolResult") {
+            const callId = (completed as ToolResultMessage).toolCallId;
+            setToolClocks((prev) => withoutToolClock(prev, callId));
+            setActiveToolResults((prev) => {
+              if (!prev.has(callId)) return prev;
+              const next = new Map(prev);
+              next.delete(callId);
+              return next;
+            });
+          }
           if (completed.role === "assistant" && sessionIdRef.current) void refreshContextUsage(sessionIdRef.current);
         }
         dispatch({ type: "end" });
@@ -3301,10 +3357,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const id = event.toolCallId as string;
         setToolClocks((previous) => applyToolClockEvent(previous, event, performance.now()));
         onToolEnd?.(event.toolName as string);
+        const result = toolResultFromExecutionEnd(event);
         setActiveToolResults((previous) => {
-          if (!previous.has(id)) return previous;
+          if (!result && !previous.has(id)) return previous;
           const next = new Map(previous);
-          next.delete(id);
+          if (result) next.set(id, result);
+          else next.delete(id);
           return next;
         });
         submittedAskToolCallIdsRef.current.delete(id);
@@ -3819,6 +3877,35 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setForkingEntryId(null);
     }
   }, [addNotice, onSessionForked]);
+
+  /**
+   * pi's Fork for a session whose folder is gone (pi 1.5.2): the whole session
+   * copied into `cwd`, a folder that exists (POST /api/sessions/[id]/fork
+   * `{ cwd }`), then opened. The draft goes along, as the refused prompt was
+   * given back to it. Resolves to an error to show, or null.
+   */
+  const forkIntoCwd = useCallback(async (cwd: string): Promise<string | null> => {
+    const sid = sessionIdRef.current;
+    if (!sid) return translate("sidebar.forkNotFound");
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/fork`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cwd }),
+      });
+      const data = await res.json().catch(() => ({})) as { sessionId?: string; session?: SessionInfo; code?: string; error?: string };
+      if (!res.ok || !data.sessionId || !data.session) {
+        return translate("sidebar.forkFailed", { error: data.error ?? `HTTP ${res.status}` });
+      }
+      rekeyDraft(sid, data.sessionId);
+      onSessionForked?.(data.sessionId, data.session);
+      return null;
+    } catch (e) {
+      return translate("sidebar.forkFailed", { error: e instanceof Error ? e.message : String(e) });
+    }
+  }, [onSessionForked, translate]);
+  const canForkMissingCwd = Boolean(missingCwd) && !isNew && Boolean(session?.id)
+    && session?.relation?.kind !== "subagent" && session?.relation?.kind !== "side";
 
   /** 同一会话的导航串行执行，过期导航和扩展取消均不提交视图。 */
   const navigateToLeaf = useCallback((sid: string, leafId: string | null): Promise<boolean> => {
@@ -4980,13 +5067,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // 保持同一对象引用，下游 memo 组件（ChatInput/MessageView）才能跳过渲染。
   return useMemo(() => ({
     // State
-    data: details, loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, streamingStore,
+    data: details, loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, liveUserEntryIds, streamingStore,
     historyCursor: historyPage.sid === sessionIdRef.current ? historyPage.oldestEntryId : null,
     hasEarlierMessages: historyPage.sid === sessionIdRef.current && historyPage.hasMore,
     loadingEarlierMessages: historyPage.sid === sessionIdRef.current && historyPage.loading,
     earlierPageFailed: historyPage.sid === sessionIdRef.current && historyPage.failed,
     earlierTurnCount: historyPage.sid === sessionIdRef.current ? historyPage.turnsBefore : 0,
-    missingCwd, isModelScopeActive: modelSelectionState.isScoped, allModelList, loadAllModels, agentRunning, modelState: modelViewState, modelActions: modelViewActions, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending,
+    missingCwd, canForkMissingCwd, isModelScopeActive: modelSelectionState.isScoped, allModelList, loadAllModels, agentRunning, modelState: modelViewState, modelActions: modelViewActions, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending,
     externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad,
     retryInfo, contextUsage, systemPrompt, shadowMindEnabled, shadowMindAvailable, shadowMindTogglePending, forkingEntryId,
     isCompacting, compactError, compactResult, sessionStats,
@@ -4998,7 +5085,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // Refs
     sessionIdRef, eventSourceRef,
     // Actions
-    handleSend, handleAbort, startSideChat, handleFork, handleNavigate, loadEarlierMessages, retryEarlierMessages, loadUntilEntryId,
+    handleSend, handleAbort, startSideChat, handleFork, forkIntoCwd, handleNavigate, loadEarlierMessages, retryEarlierMessages, loadUntilEntryId,
     handleCompact, handleQueuedSubmit, handleAbortCompaction, dismissCompactError,
     handleRecallQueue,
     blockedRecall,
@@ -5008,13 +5095,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     handleEditContent,
     cancelEdit: editEntryId ? cancelEdit : undefined,
     addNotice,
+    requestArgumentCompletions,
     dispatch, setAgentRunning, setForkingEntryId,
     bashRunning, pendingBash,
     // Subscriptions
     handleAgentEventRef,
   }), [
-    missingCwd,
-    details, loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, streamingStore, historyPage,
+    missingCwd, canForkMissingCwd,
+    details, loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, liveUserEntryIds, streamingStore, historyPage,
     agentRunning, allModelList, loadAllModels, modelSelectionState.isScoped, startSideChat,
     modelViewState, modelViewActions, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending,
     externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad,
@@ -5026,13 +5114,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     agentPhase, completion, runningCommands,
     activeToolResults, toolClocks, editEntryId, handleEditContent, cancelEdit, addNotice, shadowReportStatuses,
     sessionIdRef, eventSourceRef,
-    handleSend, handleAbort, handleFork, handleNavigate, loadEarlierMessages, retryEarlierMessages, loadUntilEntryId,
+    handleSend, handleAbort, handleFork, forkIntoCwd, handleNavigate, loadEarlierMessages, retryEarlierMessages, loadUntilEntryId,
     handleCompact, handleQueuedSubmit, handleAbortCompaction, dismissCompactError,
     handleRecallQueue,
     blockedRecall,
     handleRecallBlockedQueue,
     handleBuiltinSlashCommand,
     handleShadowMindToggle, handleToolPresetChange, loadTools, refreshTools, loadSlashCommands, setActiveLeafId, setMessages,
+    requestArgumentCompletions,
     dispatch, setAgentRunning, setForkingEntryId,
     bashRunning, pendingBash,
     handleAgentEventRef,

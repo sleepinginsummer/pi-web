@@ -34,7 +34,7 @@ const useAnchorEffects = new Function("scope", `
     pendingScrollRestore, setPendingScrollRestore, restoreAnchorReadyFor, setRestoreAnchorReadyFor,
     restoreLoadPositionRef, prevScrollDistanceRef, historyCursor, searchTarget, loadingEarlierMessages,
     entryIds, setRenderWindow, renderWindowKey, MAX_MOUNTED_HISTORY_GROUPS, hasEarlierMessages,
-    scrollToLatest, loadEarlierMessages, messages, messageContentRef, scrollToElement, visibleCount,
+    scrollToLatest, loadEarlierMessages, messages, transcriptRowsRef, scrollToElement, visibleCount,
     findChatScrollRestoreTarget,
   } = scope;
   ${compiled}
@@ -51,7 +51,7 @@ test("压缩改变活动 leaf 时先挂载本次卡片，再定位；旧 leaf �
     const [pendingScrollRestore, setPendingScrollRestore] = useState(null);
     const [restoreAnchorReadyFor, setRestoreAnchorReadyFor] = useState(null);
     const [renderWindow, setRenderWindow] = useState({ key: "session", count: 1, offset: 0 });
-    const messageContentRef = useRef(null);
+    const transcriptRowsRef = useRef(null);
     const restoreLoadPositionRef = useRef(null);
     const prevScrollDistanceRef = useRef(800);
     useAnchorEffects({
@@ -61,11 +61,11 @@ test("压缩改变活动 leaf 时先挂载本次卡片，再定位；旧 leaf �
       loadingEarlierMessages: false, entryIds, setRenderWindow, renderWindowKey: "session",
       MAX_MOUNTED_HISTORY_GROUPS: maxWindow, hasEarlierMessages: false, scrollToLatest, loadEarlierMessages,
       messages: entryIds.map((id) => ({ role: "custom", customType: "compaction", id })),
-      messageContentRef, scrollToElement, visibleCount: renderWindow.count,
+      transcriptRowsRef, scrollToElement, visibleCount: renderWindow.count,
       findChatScrollRestoreTarget,
     });
     const visibleIds = renderWindow.count === 1 ? entryIds.slice(-1) : entryIds;
-    return React.createElement("div", { ref: messageContentRef }, visibleIds.map((id) => (
+    return React.createElement("div", { ref: transcriptRowsRef }, visibleIds.map((id) => (
       React.createElement("div", { key: id, "data-entry-id": id }, id)
     )));
   }

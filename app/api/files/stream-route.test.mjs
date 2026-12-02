@@ -20,7 +20,7 @@ test("inline SVG is served with a script-blocking content security policy", () =
   assert.match(streamBlock, /Content-Security-Policy/);
   assert.match(streamBlock, /default-src 'none'/);
   assert.match(streamBlock, /style-src 'unsafe-inline'/);
-  assert.match(streamBlock, /frame-ancestors 'self'/);
+  assert.ok(streamBlock.includes("frameAncestorsDirective()"), "预览应复用配置后的嵌入来源策略");
 });
 
 test("served HTML stays in a sandboxed opaque origin", () => {
@@ -29,7 +29,7 @@ test("served HTML stays in a sandboxed opaque origin", () => {
   // so page script can never reach Pi Web's session.
   assert.match(streamBlock, /contentType\.startsWith\("text\/html"\)/);
   assert.match(streamBlock, /sandbox allow-scripts/);
-  assert.doesNotMatch(streamBlock, /sandbox[^"]*allow-same-origin/, "the document must keep an opaque origin");
+  assert.ok(!/sandbox[^\r\n]*allow-same-origin/.test(streamBlock), "HTML 文档必须保留不透明来源");
 });
 
 test("the restrictive headers are applied to every streamFile response shape", () => {

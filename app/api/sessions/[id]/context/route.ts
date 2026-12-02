@@ -5,7 +5,7 @@ import { computeSessionTotalActiveMs } from "@/lib/session-timing";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { getSessionContentIndex, readIndexedContextPage } from "@/lib/session-content-index";
 import { sessionExternalWritePayload } from "@/lib/session-external-write";
-import { attachTranscriptNotices, readSessionTranscriptNotices, readShowCacheMissNotices } from "@/lib/transcript-notices-server";
+import { attachTranscriptNotices, hasAnyNoticeEnabled, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
 import type { SessionEntry } from "@/lib/types";
 import { readSessionShadowMindEnabled } from "@/lib/shadow-session-protocol";
 
@@ -111,7 +111,7 @@ export async function GET(
     // pi 的 showCacheMissNotices（默认关闭）开启时才附带缓存/费用通知（#1265）。它们要对比整条分支上的
     // 前后用量，索引路径只读了当前页，所以此时额外读取完整会话；关闭时索引路径不受影响。
     const noticesCwd = live ? liveRpc!.cwd : (filePath ? readSessionHeader(filePath)?.cwd ?? "" : "");
-    if (noticesCwd && readShowCacheMissNotices(noticesCwd)) {
+    if (noticesCwd && hasAnyNoticeEnabled(noticesCwd)) {
       const fullEntries = live?.entries ?? openSessionManager(filePath!).getEntries();
       context = attachTranscriptNotices(context, readSessionTranscriptNotices({
         entries: fullEntries as unknown as SessionEntry[],

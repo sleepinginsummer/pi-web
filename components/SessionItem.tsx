@@ -156,7 +156,7 @@ function SessionActions({ mobile, open, isPinned, isTopPinned, onToggleTopPinned
   );
 }
 
-function RunningSessionIndicator() {
+export function RunningSessionIndicator() {
   const { t } = useI18n();
   return (
     <span role="img" title={t("sidebar.agentRunning")} aria-label={t("sidebar.agentRunning")} className="session-running-indicator">
@@ -166,7 +166,7 @@ function RunningSessionIndicator() {
 }
 
 /** 与运行中指示器同位置同尺寸，用不同的颜色与动效区分：琥珀色呼吸圆点表示“需要你”。 */
-function AwaitingInputSessionIndicator() {
+export function AwaitingInputSessionIndicator() {
   const { t } = useI18n();
   return (
     <span title={t("sidebar.awaitingInput")} aria-label={t("sidebar.awaitingInput")} style={{ width: 14, height: 14, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0, color: "#d97706" }}>
@@ -246,7 +246,7 @@ function SessionStatusIndicator({ modified, isRunning, isAwaitingInput, backgrou
   return <span title={modified}>{formatRelativeTime(modified, locale)}</span>;
 }
 
-function UnreadSessionIndicator() {
+export function UnreadSessionIndicator() {
   const { t } = useI18n();
   return (
     <span title={t("sidebar.newActivity")} aria-label={t("sidebar.newSessionActivity")} style={{ width: 14, height: 14, display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0, color: "#0891b2" }}>

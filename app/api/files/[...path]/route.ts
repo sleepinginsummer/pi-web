@@ -27,9 +27,10 @@ import { RAW_FILE_PATH_SEGMENT, hasJsonContentType, isApiRequestAllowed } from "
 import {
   inspectUploadTargets,
   parseUploadConflictStrategy,
+  prepareUploadDestination,
   replaceUploadFile,
   uniqueUploadName,
-  validateUploadFileNames,
+  validateUploadPaths,
 } from "@/lib/file-upload";
 import { parseFormDataWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
 import { filePathFromApiSegments, samePath } from "@/lib/paths";
@@ -41,6 +42,10 @@ import { getPreviewDocumentRedirect, isRawPreviewCredentialAllowed, rawPreviewFi
 import { registerFileWatch } from "@/lib/file-watch-registry";
 import { FILE_WATCH_HEARTBEAT_MS } from "@/lib/file-version";
 import { pageStreamLabel, registerPageStream } from "@/lib/page-stream-registry";
+import { contentDisposition } from "@/lib/content-disposition";
+import { frameAncestorsDirective } from "@/lib/frame-ancestors";
+import { errorMessage } from "@/lib/errors";
+import { createDirectory, deleteEntry, FileManageError, moveEntry, resolveManagedDirectory } from "@/lib/file-manage";
 
 const FILE_REQUEST_TYPES = ["list", "read", "download", "meta", "preview", "raw", "watch"] as const;
 type FileRequestType = typeof FILE_REQUEST_TYPES[number];
@@ -56,7 +61,8 @@ const MAX_UPLOAD_TOTAL_BYTES = 100 * 1024 * 1024;
 /** 并发上传同名文件时，`wx` 撞上 EEXIST 就换个空闲名字重试的次数上限。 */
 const MAX_RENAME_ATTEMPTS = 5;
 // Multipart boundaries and headers are not file bytes, but must be bounded too.
-const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_TOTAL_BYTES + 1024 * 1024;
+// A folder adds a part per file for its path, so thousands of files need room.
+const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_TOTAL_BYTES + 16 * 1024 * 1024;
 
 // The source view highlights every language here but text, pdf and word with
 // the Prism grammar of that name (refractor/all); a name it lacks renders
@@ -113,54 +119,32 @@ async function getUploadDirectory(
     // 第一次真正上传时由服务端建出来，而不是让用户去建。
     try {
       fs.mkdirSync(downloadsDirectory, { recursive: true });
+      const realDirectory = fs.realpathSync(directory);
+      if (!samePath(realDirectory, fs.realpathSync(downloadsDirectory))) {
+        return { response: NextResponse.json({ error: "Access denied" }, { status: 403 }) };
+      }
+      return { directory: realDirectory };
     } catch (error) {
       return {
         response: NextResponse.json({
-          error: `Upload directory could not be created: ${error instanceof Error ? error.message : String(error)}`,
+          error: `Upload directory could not be created: ${errorMessage(error)}`,
         }, { status: 500 }),
       };
     }
   }
-  const allowedRoots = await getAllowedFileRoots();
-  if (isDownloadsTarget && !writesDownloads) {
+  if (isDownloadsTarget) {
     // 下载目录只接受聊天那条 `rename` 上传。读权限在第一次写成功后授予，但那是为了预览；
     // 不能让 `overwrite` 之类的策略借这份授权替换目录里原有的文件。
     return { response: NextResponse.json({ error: "Access denied" }, { status: 403 }) };
   }
-  if (!writesDownloads && !isFilePathAllowed(directory, allowedRoots)) {
-    return { response: NextResponse.json({ error: "Access denied" }, { status: 403 }) };
-  }
-
-  let stat: fs.Stats;
   try {
-    stat = fs.statSync(directory);
-  } catch {
-    return { response: NextResponse.json({ error: "Upload directory not found" }, { status: 404 }) };
-  }
-  if (!stat.isDirectory()) {
-    return { response: NextResponse.json({ error: "Upload target is not a directory" }, { status: 400 }) };
-  }
-
-  // A browsable directory can be a symlink. Resolve both sides before writes
-  // so a symlink inside an allowed root cannot redirect uploads outside it.
-  const realDirectory = fs.realpathSync(directory);
-  const realRoots = new Set<string>();
-  for (const root of allowedRoots) {
-    try {
-      realRoots.add(fs.realpathSync(root));
-    } catch {
-      // Ignore stale session roots that no longer exist.
+    return { directory: resolveManagedDirectory(directory, await getAllowedFileRoots()) };
+  } catch (error) {
+    if (error instanceof FileManageError) {
+      return { response: NextResponse.json({ error: error.message }, { status: error.status }) };
     }
+    throw error;
   }
-  // 下载目录没有根可对照：它的 realpath 必须就是 ~/Downloads 本身，符号链接不算。
-  const allowedRealDirectory = writesDownloads
-    ? samePath(realDirectory, fs.realpathSync(downloadsDirectory))
-    : isFilePathAllowed(realDirectory, realRoots);
-  if (!allowedRealDirectory) {
-    return { response: NextResponse.json({ error: "Access denied" }, { status: 403 }) };
-  }
-
-  return { directory: realDirectory };
 }
 
 // A directory link whose target is outside the allowed roots is listed but not
@@ -189,7 +173,39 @@ async function allowLinkedDirectory(
   return NextResponse.json({ path: approval.target });
 }
 
-function parseUploadFileNames(value: unknown): string[] | null {
+const MANAGE_TYPES = new Set(["mkdir", "move", "delete"]);
+
+// mkdir: the path is the parent folder, body { name }. move: the path is the
+// entry, body { destination, name } (a rename keeps its folder). delete: the
+// path is the entry. The explorer refreshes itself afterwards.
+async function manageEntry(request: NextRequest, segments: string[], type: string): Promise<NextResponse> {
+  if (!hasJsonContentType(request)) {
+    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
+  }
+  const body = await request.json().catch(() => null) as { name?: unknown; destination?: unknown } | null;
+  const target = filePathFromApiSegments(segments);
+  const roots = await getAllowedFileRoots();
+  try {
+    if (type === "mkdir") {
+      return NextResponse.json({ path: await createDirectory(target, body?.name, roots) });
+    }
+    if (type === "move") {
+      if (typeof body?.destination !== "string" || !body.destination) {
+        return NextResponse.json({ error: "destination must be a folder path" }, { status: 400 });
+      }
+      return NextResponse.json({ path: await moveEntry(target, body.destination, body.name, roots) });
+    }
+    await deleteEntry(target, roots);
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    if (error instanceof FileManageError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
+  }
+}
+
+function parseUploadPaths(value: unknown): string[] | null {
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) return null;
   return value;
 }
@@ -206,6 +222,7 @@ export async function POST(
     const { path: segments } = await params;
     const type = request.nextUrl.searchParams.get("type") ?? "upload";
     if (type === "allow-link") return allowLinkedDirectory(request, segments);
+    if (MANAGE_TYPES.has(type)) return manageEntry(request, segments, type);
     if (type !== "upload" && type !== "upload-check") {
       return NextResponse.json({ error: "Invalid upload request type" }, { status: 400 });
     }
@@ -222,17 +239,19 @@ export async function POST(
     if ("response" in uploadDirectory) return uploadDirectory.response;
     const { directory } = uploadDirectory;
 
+    // Each file's path is relative to the upload folder: its name, or
+    // `folder/sub/name` for a file of an uploaded folder.
     if (type === "upload-check") {
-      const body = await request.json().catch(() => null) as { fileNames?: unknown } | null;
-      const fileNames = parseUploadFileNames(body?.fileNames);
-      if (!fileNames) {
-        return NextResponse.json({ error: "fileNames must be an array of strings" }, { status: 400 });
+      const body = await request.json().catch(() => null) as { paths?: unknown } | null;
+      const uploadPaths = parseUploadPaths(body?.paths);
+      if (!uploadPaths) {
+        return NextResponse.json({ error: "paths must be an array of strings" }, { status: 400 });
       }
-      const validationError = validateUploadFileNames(fileNames);
+      const validationError = validateUploadPaths(uploadPaths);
       if (validationError) {
         return NextResponse.json({ error: validationError }, { status: 400 });
       }
-      return NextResponse.json(inspectUploadTargets(directory, fileNames));
+      return NextResponse.json(inspectUploadTargets(directory, uploadPaths));
     }
 
     let formData: FormData;
@@ -248,8 +267,13 @@ export async function POST(
     if (files.reduce((total, file) => total + file.size, 0) > MAX_UPLOAD_TOTAL_BYTES) {
       return NextResponse.json({ error: "Uploads must total 100MB or less" }, { status: 413 });
     }
-    const fileNames = files.map((file) => file.name);
-    const validationError = validateUploadFileNames(fileNames);
+    // A `paths` entry beside each file; without them, each file's own name.
+    const pathEntries = formData.getAll("paths");
+    if (pathEntries.length > 0 && (pathEntries.length !== files.length || pathEntries.some((entry) => typeof entry !== "string"))) {
+      return NextResponse.json({ error: "paths must name each file" }, { status: 400 });
+    }
+    const uploadPaths = pathEntries.length > 0 ? pathEntries as string[] : files.map((file) => file.name);
+    const validationError = validateUploadPaths(uploadPaths);
     if (validationError) {
       return NextResponse.json({ error: validationError }, { status: 400 });
     }
@@ -257,7 +281,7 @@ export async function POST(
     // `rename` 自己挑空闲名字、写入用 `wx` 独占，冲突预检对它没有用处（每次 lstat 都是同步 IO）。
     const inspection = strategy === "rename"
       ? { conflicts: [] as string[], nonReplaceable: [] as string[] }
-      : inspectUploadTargets(directory, fileNames);
+      : inspectUploadTargets(directory, uploadPaths);
     if (strategy === "error" && inspection.conflicts.length > 0) {
       return NextResponse.json({
         error: "One or more files already exist",
@@ -273,14 +297,14 @@ export async function POST(
     const skipped: string[] = [];
     const errors: Array<{ name: string; error: string }> = [];
 
-    for (const file of files) {
-      if (conflictSet.has(file.name) && strategy === "skip") {
-        skipped.push(file.name);
+    for (const [index, file] of files.entries()) {
+      const uploadPath = uploadPaths[index];
+      if (conflictSet.has(uploadPath) && strategy === "skip") {
+        skipped.push(uploadPath);
         continue;
       }
-      // 只有「覆盖」策略才会动到已存在的目标；改名选的是空闲名字，跳过的不写，报错的提前返回。
-      if (strategy === "overwrite" && conflictSet.has(file.name) && nonReplaceableSet.has(file.name)) {
-        errors.push({ name: file.name, error: "Cannot replace a directory or symbolic link" });
+      if (strategy === "overwrite" && conflictSet.has(uploadPath) && nonReplaceableSet.has(uploadPath)) {
+        errors.push({ name: uploadPath, error: "Cannot replace a directory or symbolic link" });
         continue;
       }
 
@@ -288,11 +312,12 @@ export async function POST(
       try {
         bytes = Buffer.from(await file.arrayBuffer());
       } catch (error) {
-        errors.push({ name: file.name, error: error instanceof Error ? error.message : String(error) });
+        errors.push({ name: uploadPath, error: errorMessage(error) });
         continue;
       }
 
       try {
+        const destination = prepareUploadDestination(directory, uploadPath);
         // Async writes: a 100MB file written synchronously would stall every
         // stream and request this process serves until the disk catches up.
         if (strategy === "rename") {
@@ -314,16 +339,20 @@ export async function POST(
           continue;
         }
 
-        const destination = path.join(directory, file.name);
-        if (strategy === "overwrite" && conflictSet.has(file.name)) {
+        // `wx` refuses whatever appeared there since, a link included.
+        if (strategy === "overwrite" && conflictSet.has(uploadPath)) {
           await replaceUploadFile(destination, bytes);
         } else {
           await fs.promises.writeFile(destination, bytes, { flag: "wx" });
         }
-        uploaded.push(file.name);
+        uploaded.push(uploadPath);
         paths.push(destination);
       } catch (error) {
-        errors.push({ name: file.name, error: error instanceof Error ? error.message : String(error) });
+        // Something took the name since the check, or another file of this
+        // upload did on a case-insensitive disk (`A/x` and `a/x`): said
+        // without the errno text, which carries the server's absolute path.
+        const exists = (error as NodeJS.ErrnoException).code === "EEXIST";
+        errors.push({ name: uploadPath, error: exists ? "Already exists" : errorMessage(error) });
       }
     }
 
@@ -338,7 +367,7 @@ export async function POST(
       { status: errors.length > 0 ? 207 : 200 },
     );
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
   }
 }
 
@@ -352,6 +381,8 @@ function createFileBodyStream(filePath: string, range?: { start: number; end: nu
         if (closed) return;
         try {
           controller.enqueue(new Uint8Array(chunk));
+          // A client slower than the disk must not make the whole file pile up in memory.
+          if ((controller.desiredSize ?? 1) <= 0) fileStream.pause();
         } catch {
           closed = true;
           fileStream.destroy();
@@ -376,6 +407,9 @@ function createFileBodyStream(filePath: string, range?: { start: number; end: nu
         }
       });
     },
+    pull() {
+      if (!closed) fileStream.resume();
+    },
     cancel() {
       closed = true;
       fileStream.destroy();
@@ -383,25 +417,14 @@ function createFileBodyStream(filePath: string, range?: { start: number; end: nu
   });
 }
 
-function encodeHeaderValue(value: string): string {
-  return encodeURIComponent(value).replace(/[!'()*]/g, (ch) =>
-    `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
-  );
-}
-
-function getContentDisposition(filePath: string, asDownload = false): string {
-  const disposition = asDownload ? "attachment" : "inline";
-  const fileName = path.basename(filePath);
-  const fallback = fileName.replace(/[^\x20-\x7E]|["\\;\r\n]/g, "_") || "download";
-  return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encodeHeaderValue(fileName)}`;
-}
-
 function streamFile(filePath: string, stat: fs.Stats, contentType: string, rangeHeader: string | null, asDownload = false): Response {
   const headers: Record<string, string> = {
     "Content-Type": contentType,
-    "Cache-Control": "no-cache",
+    // no-transform: Next gzips compressible route responses (SVG among them), a 206 included,
+    // which turns a byte range into the range of a different body; file bytes go out as stored.
+    "Cache-Control": "no-cache, no-transform",
     "Accept-Ranges": "bytes",
-    "Content-Disposition": getContentDisposition(filePath, asDownload),
+    "Content-Disposition": contentDisposition(asDownload ? "attachment" : "inline", path.basename(filePath), "download"),
     "X-Content-Type-Options": "nosniff",
   };
   // SVG and HTML are the two inline preview types a browser executes as a
@@ -411,13 +434,13 @@ function streamFile(filePath: string, stat: fs.Stats, contentType: string, range
   // document rendering; <img> preview embedding ignores them.
   if (contentType === "image/svg+xml") {
     headers["Content-Security-Policy"] =
-      "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
+      `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; ${frameAncestorsDirective()}`;
     headers["Referrer-Policy"] = "no-referrer";
   } else if (contentType.startsWith("text/html")) {
     // `sandbox` keeps the document in an opaque origin even when it is opened
     // as a top-level tab, so page scripts cannot reach Pi Web's session. It
     // still permits script and subresources, which a rendered preview needs.
-    headers["Content-Security-Policy"] = "sandbox allow-scripts; frame-ancestors 'self'";
+    headers["Content-Security-Policy"] = `sandbox allow-scripts; ${frameAncestorsDirective()}`;
     headers["Referrer-Policy"] = "no-referrer";
   }
 
@@ -693,7 +716,7 @@ export async function GET(
         headers: {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-cache",
-          "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+          "Content-Security-Policy": `default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; ${frameAncestorsDirective()}`,
           "Referrer-Policy": "no-referrer",
           "X-Content-Type-Options": "nosniff",
         },

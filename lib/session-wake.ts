@@ -53,6 +53,11 @@ export interface WakeSessionInput {
   content: string;
   details?: unknown;
   delivery: WakeDelivery;
+  /**
+   * 在会话就绪后、真正调用 sendCustomMessage 投递前的同步复检钩子。
+   * 若等待初始化期间目标状态发生变化（例如成员被暂停或移出），抛错即可阻止投递。
+   */
+  beforeDeliver?: () => void;
   /** Called if the turn the wake started fails after the wake already resolved. */
   onLateError?: (error: unknown) => void;
 }
@@ -63,6 +68,7 @@ export async function wakeSession(input: WakeSessionInput): Promise<void> {
   const session = await openSessionForDelivery(input.sessionId);
   await session.waitUntilReady();
   if (!session.isAlive()) throw new SessionWakeError("the session closed before the message could be delivered");
+  input.beforeDeliver?.();
   const delivery = session.inner.sendCustomMessage({
     customType: input.customType,
     content: input.content,

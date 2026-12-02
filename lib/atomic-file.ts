@@ -1,5 +1,5 @@
 import { randomUUID } from "crypto";
-import { linkSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "fs";
+import { chmodSync, linkSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { basename, dirname, join } from "path";
 import lockfile from "proper-lockfile";
 
@@ -7,27 +7,38 @@ type AtomicPublish = (tempPath: string, destinationPath: string) => void;
 
 interface AtomicPublishOptions {
   ignoreCleanupFailureAfterPublish?: boolean;
+  mode?: number;
+  exactMode?: boolean;
 }
 
-/** 统一私有临时文件的创建与清理，发布函数决定替换或仅创建语义。 */
-function writePrivateFileViaAtomicPublishSync(
+/**
+ * Replace or create a file atomically: the bytes land in a sibling temp file
+ * that is then published onto the destination. The caller must create the
+ * parent directory first.
+ */
+function writeFileViaAtomicPublishSync(
   path: string,
   contents: string,
   publish: AtomicPublish,
   options: AtomicPublishOptions = {},
 ): void {
+  const { mode = 0o600, exactMode = false } = options;
   const dir = dirname(path);
   const tempPath = join(dir, `.${basename(path)}-${randomUUID()}.tmp`);
   let operationFailed = false;
   let published = false;
 
   try {
+    // `wx`: nothing already at the temporary path is written through. An exact mode is set
+    // by chmod after the bytes are written at 0600, so text that may hold secrets is never
+    // readable by others meanwhile; otherwise `mode` passes through the umask.
     writeFileSync(tempPath, contents, {
       encoding: "utf8",
       flag: "wx",
-      mode: 0o600,
+      mode: exactMode ? 0o600 : mode,
       flush: true,
     });
+    if (exactMode) chmodSync(tempPath, mode);
     publish(tempPath, path);
     published = true;
   } catch (error) {
@@ -52,7 +63,7 @@ function writePrivateFileViaAtomicPublishSync(
  * process permissions. The caller must create the parent directory first.
  */
 export function writePrivateFileAtomicSync(path: string, contents: string): void {
-  writePrivateFileViaAtomicPublishSync(path, contents, renameSync);
+  writeFileViaAtomicPublishSync(path, contents, renameSync, { mode: 0o600 });
 }
 
 /**
@@ -60,7 +71,8 @@ export function writePrivateFileAtomicSync(path: string, contents: string): void
  * 临时文件与目标位于同一目录，通过硬链接把完整内容发布为目标路径。
  */
 export function writePrivateFileCreateAtomicSync(path: string, contents: string): void {
-  writePrivateFileViaAtomicPublishSync(path, contents, linkSync, {
+  writeFileViaAtomicPublishSync(path, contents, linkSync, {
+    mode: 0o600,
     // link 成功即完成 create-only 发布；临时硬链接清理失败不能把成功伪装成失败。
     ignoreCleanupFailureAfterPublish: true,
   });
@@ -79,4 +91,25 @@ export async function withPrivateFileLock<T>(path: string, operation: () => T | 
   } finally {
     await release();
   }
+}
+
+/**
+ * Replace an existing session file atomically, keeping the mode pi gave it
+ * (a new file takes pi's 0644 default through the umask, never the private 0600).
+ */
+export function writeSessionFileAtomicSync(path: string, contents: string): void {
+  // A symlinked session file keeps its link: the bytes replace the file it points at.
+  let target = path;
+  try { target = realpathSync(path); } catch { /* a new file */ }
+  const existingMode = statSync(target, { throwIfNoEntry: false })?.mode;
+  if (existingMode === undefined) writeFileViaAtomicPublishSync(target, contents, renameSync, { mode: 0o644 });
+  else writeFileViaAtomicPublishSync(target, contents, renameSync, { mode: existingMode & 0o777, exactMode: true });
+}
+
+/**
+ * Replace a file atomically and give it exactly `mode`, whatever the umask.
+ * The caller must create the parent directory first.
+ */
+export function writeFileExactModeAtomicSync(path: string, contents: string, mode: number): void {
+  writeFileViaAtomicPublishSync(path, contents, renameSync, { mode, exactMode: true });
 }

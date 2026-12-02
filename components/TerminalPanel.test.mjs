@@ -2,7 +2,51 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
-import { createTerminalWriter, terminalRequest } from "../lib/terminal-client.ts";
+import { createTerminalRefit, createTerminalReplayGate, createTerminalWriter, terminalRequest } from "../lib/terminal-client.ts";
+
+function refitFixture(viewportY = 4) {
+  const renders = new Set();
+  const frames = new Map();
+  let frameId = 0;
+  const buffer = { baseY: 4, viewportY };
+  const terminal = {
+    cols: 45, rows: 40, buffer: { active: buffer },
+    onRender(fn) { renders.add(fn); return { dispose: () => renders.delete(fn) }; },
+    scrollToBottom() { buffer.viewportY = buffer.baseY; },
+  };
+  const refit = createTerminalRefit(terminal, () => { terminal.cols = 34; terminal.rows = 29; buffer.baseY = 15; },
+    (callback) => { frames.set(++frameId, callback); return frameId; }, (id) => frames.delete(id));
+  return { refit, buffer, render: () => { for (const fn of renders) fn(); }, frame: () => { for (const [id, fn] of frames) { frames.delete(id); fn(); } } };
+}
+
+test("字号重排后等待绘制与视口同步结束，再恢复底部跟随", () => {
+  const f = refitFixture();
+  f.refit.refit();
+  f.render();
+  // 复现 xterm 随后拿旧滚动范围把视口退回第 4 行。
+  f.buffer.viewportY = 4;
+  f.frame();
+  assert.equal(f.buffer.viewportY, 15);
+  f.refit.dispose();
+});
+
+test("阅读历史时调整尺寸不会被拉到底部", () => {
+  const f = refitFixture(1);
+  f.refit.refit(); f.render(); f.frame();
+  assert.equal(f.buffer.viewportY, 1);
+  f.refit.dispose();
+});
+
+test("主动滚动和卸载会取消待恢复的底部跟随", () => {
+  for (const cancel of ["cancelFollow", "dispose"]) {
+    const f = refitFixture();
+    f.refit.refit(); f.render();
+    f.buffer.viewportY = 2;
+    f.refit[cancel](); f.frame();
+    assert.equal(f.buffer.viewportY, 2);
+    f.refit.dispose();
+  }
+});
 
 test("terminal errors preserve server diagnostics and explain non-JSON responses", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch");
@@ -159,3 +203,64 @@ test("关闭面板先取消额度申请，再清理已创建的 PTY", () => {
   assert.match(closeEffect, /terminalRequest\(`\/api\/terminal/, "随后才做实际清理");
 });
 
+test("恢复连接在历史解析完成前不就绪，完成后键入和粘贴完整发送", async (t) => {
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, options) => {
+    sent.push(JSON.parse(options.body).data);
+    return Response.json({ success: true });
+  });
+  let disabled = true;
+  const gate = createTerminalReplayGate(() => { disabled = false; });
+  const writer = createTerminalWriter("replay", assert.fail);
+  gate.open(false);
+  const parsed = gate.beginHistoryWrite();
+  assert.equal(disabled, true, "连接建立不等于历史解析完成，输入必须仍处于禁用状态");
+  assert.equal(gate.canSend(), false);
+  if (gate.canSend()) writer.write("设备查询回答");
+  parsed();
+  assert.equal(disabled, false);
+  assert.equal(gate.canSend(), true);
+  writer.write("echo 键入完整内容\r");
+  writer.write("粘贴的完整内容\r");
+  await setImmediate();
+  await writer.stop();
+  assert.equal(sent.join(""), "echo 键入完整内容\r粘贴的完整内容\r");
+});
+
+test("新建 shell 可以回答启动查询，重连的空历史也能恢复就绪", () => {
+  let ready = 0;
+  const gate = createTerminalReplayGate(() => { ready++; });
+  gate.open(true);
+  assert.equal(gate.canSend(), true);
+  assert.equal(ready, 1);
+  gate.disconnect();
+  gate.open(false);
+  assert.equal(gate.canSend(), false);
+  gate.historyEmpty();
+  assert.equal(gate.canSend(), true);
+  assert.equal(ready, 2);
+});
+
+test("旧连接迟到的解析回调不能提前解锁新连接，断开后也不能重新就绪", () => {
+  let ready = 0;
+  const gate = createTerminalReplayGate(() => { ready++; });
+  gate.open(false);
+  const oldParsed = gate.beginHistoryWrite();
+  gate.disconnect();
+  gate.open(false);
+  oldParsed();
+  assert.equal(gate.canSend(), false);
+  assert.equal(ready, 0);
+  const currentParsed = gate.beginHistoryWrite();
+  currentParsed();
+  currentParsed();
+  assert.equal(gate.canSend(), true);
+  assert.equal(ready, 1);
+  gate.disconnect();
+  gate.open(false);
+  const disconnectedParsed = gate.beginHistoryWrite();
+  gate.disconnect();
+  disconnectedParsed();
+  assert.equal(gate.canSend(), false);
+  assert.equal(ready, 1);
+});

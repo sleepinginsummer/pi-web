@@ -3,6 +3,9 @@
 import { Fragment, memo, useState, useRef, useEffect, useMemo, type CSSProperties, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import { MarkdownBody } from "./MarkdownBody";
+import { SessionReferenceBlock } from "./SessionReferenceBlock";
+import { EXPANDABLE_TITLE_STYLE, ExpandableBlock } from "./ExpandableBlock";
+import { mapOutsideSessionReferences, splitSessionReferences } from "@/lib/session-reference-block";
 import { ThinkingIcon } from "./ThinkingIcon";
 import { copyText } from "@/lib/clipboard";
 import { createDraftFromUserMessage, type ChatDraft } from "@/lib/draft-store";
@@ -14,7 +17,8 @@ import { CopyActionIcon, MessageActions, createForkAction, type MessageAction } 
 import { useMessageActionsReveal } from "./useMessageActionsReveal";
 import { formatMessageTime as formatTime, getMessageImages, getMessageText, MessageImage } from "./MessageContentPrimitives";
 import { getAssistantErrorMessage, getThinkingPreview, hasAssistantAnswer, isAssistantAborted, isAssistantBodyBlock, isAssistantTruncated, isDisplayableAssistantBlock, isHiddenCustomMessage, splitThinkingPieces } from "@/lib/message-display";
-import { formatTurnDuration } from "@/lib/turn-duration";
+import { stripAnsi } from "@/lib/ansi";
+import { formatTurnDuration, recordedMs } from "@/lib/turn-duration";
 import { type ToolClock, type ToolClocks } from "@/lib/tool-clock";
 import { ToolTiming } from "./ToolTiming";
 import type { ToolTimingInfo } from "@/lib/tool-timing";
@@ -29,6 +33,8 @@ import { isThinkingExpandedByDefault, THINKING_EXPANDED_EVENT } from "@/lib/thin
 import { TurnWrittenFiles } from "./TurnWrittenFiles";
 import type { WrittenFile } from "@/lib/turn-written-files";
 import { isToolCallExpanded, setToolCallExpanded } from "@/lib/tool-call-expansion";
+import type { FileLinkTarget } from "@/lib/file-links";
+import { parseSkillExpansion, skillExpansionToCommand } from "@/lib/slash-display";
 import type { SubagentToolDetails } from "@/lib/subagent-extension";
 import { CODEMODE_TOOL_NAME, codemodeCalls, codemodeScript, codemodeScriptPreview, stripCodemodeHeader } from "@/lib/codemode-view";
 import { CodemodeCallList } from "./CodemodeToolView";
@@ -51,6 +57,8 @@ import type {
   ToolCallContent,
   ThinkingContent,
 } from "@/lib/types";
+import { isRecord } from "@/lib/is-record";
+import { errorMessage } from "@/lib/errors";
 
 /** 将 provider/id 对应的配置展示名投影到消息元信息，保留响应模型作为回退。 */
 export function getModelDisplayName(provider: string, responseModel: string, modelNames?: Record<string, string>): string {
@@ -149,11 +157,19 @@ function formatMessageBytes(size: number): string {
   return `${size} B`;
 }
 
-function SafeMarkdownBody({ children, className, ...props }: React.ComponentProps<typeof MarkdownBody>) {
+/**
+ * MarkdownBody with an oversized-content guard: huge messages render as a
+ * click-to-reveal plain-text <pre> instead of running the markdown pipeline.
+ * `maxHeight` caps whichever of the two renders, scrolling inside it, so a
+ * caller that caps its text never wraps a second scroll area around the
+ * revealed <pre>'s own.
+ */
+function SafeMarkdownBody({ children, className, maxHeight, ...props }: React.ComponentProps<typeof MarkdownBody> & { maxHeight?: number }) {
   const { t } = useI18n();
   const [showRaw, setShowRaw] = useState(false);
   if (children.length <= MAX_MARKDOWN_CHARS) {
-    return <MarkdownBody className={className} {...props}>{children}</MarkdownBody>;
+    const body = <MarkdownBody className={className} {...props}>{children}</MarkdownBody>;
+    return maxHeight === undefined ? body : <div style={{ maxHeight, overflowY: "auto", minWidth: 0 }}>{body}</div>;
   }
   if (!showRaw) {
     return (
@@ -163,7 +179,7 @@ function SafeMarkdownBody({ children, className, ...props }: React.ComponentProp
     );
   }
   return (
-    <div className={className} style={{ maxHeight: 420, overflow: "auto", fontSize: "calc(12px + var(--chat-font-size-offset, 0px))", lineHeight: 1.5 }}>
+    <div className={className} style={{ maxHeight: maxHeight ?? 420, overflow: "auto", fontSize: "calc(12px + var(--chat-font-size-offset, 0px))", lineHeight: 1.5 }}>
       <pre style={{ margin: 0, padding: "8px 10px", whiteSpace: "pre-wrap", wordBreak: "break-word", fontFamily: "var(--font-mono)", color: "var(--text-muted)" }}>{children}</pre>
     </div>
   );
@@ -180,6 +196,12 @@ function downloadTextFile(content: string): void {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
+
+// Cap the user's text so an abnormally long message does not push the
+// conversation off screen (#419); overflow scrolls inside that text. The cap
+// sits on each piece of text, not the bubble: a quoted session and an expanded
+// skill cap themselves, and one scroll area inside another left two scrollbars.
+const USER_TEXT_MAX_HEIGHT = 300;
 
 function loadThinkingContent(sessionId: string, entryId: string, blockIndex: number): Promise<string> {
   const key = `${sessionId}:${entryId}:${blockIndex}`;
@@ -216,11 +238,13 @@ interface Props {
   toolResults?: Map<string, ToolResultMessage>;
   modelNames?: Record<string, string>;
   cwd?: string;
-  onOpenFile?: (filePath: string) => void;
+  onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void;
   onOpenSubagent?: (sessionId: string, label: string) => void;
   entryId?: string;
   searchBlockIndex?: number;
   onFork?: (entryId: string, draft?: ChatDraft) => void;
+  /** The entry "New session" forks from while `entryId` is unknown: a user message sent during the run (#1746). */
+  forkEntryId?: string;
   forking?: boolean;
   onEditContent?: (message: UserMessage, entryId: string) => void;
   onCancelEdit?: () => void;
@@ -256,11 +280,11 @@ function haveSameRelevantToolEntries<T>(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings }: Props) {
   // display:false 的自定义消息只给模型看，pi TUI 不渲染（#1043）。
   if (isHiddenCustomMessage(message)) return null;
   if (message.role === "user") {
-    return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forking={forking} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} />;
+    return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forkEntryId={entryId ?? forkEntryId} forking={forking} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} />;
   }
   if (message.role === "assistant") {
     return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} searchBlockIndex={searchBlockIndex} onFork={onFork} forking={forking} writtenFiles={writtenFiles} visibleBlockOffset={visibleBlockOffset} visibleBlockLimit={visibleBlockLimit} hiddenProcessBlockCount={hiddenProcessBlockCount} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} markAnswerHeadings={markAnswerHeadings} />;
@@ -291,6 +315,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.entryId === next.entryId
     && prev.searchBlockIndex === next.searchBlockIndex
     && prev.onFork === next.onFork
+    && prev.forkEntryId === next.forkEntryId
     && prev.forking === next.forking
     && prev.onEditContent === next.onEditContent
     && prev.onCancelEdit === next.onCancelEdit
@@ -309,12 +334,13 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.markAnswerHeadings === next.markAnswerHeadings;
 });
 
-function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, onEditContent, onCancelEdit, isEditing }: {
+function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing }: {
   message: UserMessage;
   cwd?: string;
-  onOpenFile?: (filePath: string, page?: number) => void;
+  onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void;
   entryId?: string;
   onFork?: (entryId: string, draft?: ChatDraft) => void;
+  forkEntryId?: string;
   forking?: boolean;
   onEditContent?: (message: UserMessage, entryId: string) => void;
   onCancelEdit?: () => void;
@@ -332,26 +358,40 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
     ? undefined
     : message.content.find((block): block is TextContent => block.type === "text" && Boolean(block.deferredUrl))?.deferredUrl;
 
-  // Session files can hold `\r\n` or lone `\r` line endings (#680). Chrome renders
-  // a lone `\r` as a space even in the pre-wrap command-args and raw-text views.
-  // Copy uses this text too; the session file keeps the original endings.
-  const content = (
+  // 只统一引用以外的换行。引用内任一字符变动都会使 body-length 的边界失效。
+  const rawContent = (
     typeof message.content === "string"
       ? message.content
       : message.content
           .filter((b): b is TextContent => b.type === "text")
           .map((b) => b.text)
           .join("\n")
-  ).replace(/\r\n?/g, "\n");
-  const skillMessage = parseSkillMessage(content);
+  );
+  const content = useMemo(() => mapOutsideSessionReferences(rawContent, (text) => text.replace(/\r\n?/g, "\n")), [rawContent]);
+  const skill = useMemo(() => parseSkillExpansion(content), [content]);
+  const commandText = skill ? skillExpansionToCommand(content) : null;
+  const skillMessage = useMemo(() => {
+    let hasSkills = false;
+    const displayText = mapOutsideSessionReferences(content, (text) => {
+      const parsed = parseSkillMessage(text);
+      if (parsed) hasSkills = true;
+      return parsed?.displayText ?? text;
+    });
+    return hasSkills ? { displayText } : null;
+  }, [content]);
   const displayContent = deferredContent ?? skillMessage?.displayText ?? content;
-  const skillCommand = skillMessage?.displayText ?? null;
+  const skillCommand = commandText ?? skillMessage?.displayText ?? null;
   const longMessageStats = getLongUserMessageStats(displayContent);
 
   const displayableImages = getMessageImages(message.content);
+  const segmentsText = deferredContent ?? (skill ? skill.args : displayContent);
+  // 先按原始长度分块，再处理各块的显示换行；raw 留给复制和引用身份判断。
+  const segments = useMemo(() => splitSessionReferences(segmentsText).map((segment) => segment.kind === "reference"
+    ? { ...segment, body: segment.body.replace(/\r\n?/g, "\n") }
+    : { ...segment, text: segment.text.replace(/\r\n?/g, "\n") }), [segmentsText]);
 
   const time = formatTime(message.timestamp);
-  const canFork = !!entryId && !!onFork;
+  const canFork = !!forkEntryId && !!onFork;
   const canEdit = !!entryId && !!onEditContent;
   const canCancelEdit = !!isEditing && !!onCancelEdit;
   // 技能展开消息编辑回斜杠命令，保留原消息的图片。
@@ -387,7 +427,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
       creatingTitle: t("i18n.creatingSession"),
       label: t("i18n.newSession"),
       title: t("i18n.newSessionTitle"),
-      onClick: () => onFork!(entryId!, createDraftFromUserMessage(message)),
+      onClick: () => onFork!(forkEntryId!, createDraftFromUserMessage(editTarget)),
     })] : []),
   ];
   if (canCancelEdit) actions.push({
@@ -431,7 +471,15 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
               ))}
             </div>
           )}
-          {displayContent && longMessageStats.compact ? (
+          {skill && (
+            <ExpandableBlock
+              label={t("chat.skillBlock")}
+              title={<span style={{ ...EXPANDABLE_TITLE_STYLE, color: "var(--text)" }}>{skill.name}</span>}
+            >
+              <MarkdownBody className="markdown-user-message" keepLineBreaks cwd={cwd} onOpenFile={onOpenFile}>{skill.content}</MarkdownBody>
+            </ExpandableBlock>
+          )}
+          {segmentsText && longMessageStats.compact && !segments.some((segment) => segment.kind === "reference") ? (
             <div style={{ minWidth: 0 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 9, minHeight: 34 }}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, color: "var(--text-muted)" }}>
@@ -458,7 +506,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>
                   )}
                 </button>
-                <button type="button" onClick={() => downloadTextFile(displayContent)} title={t("i18n.downloadFile")} aria-label={t("i18n.downloadFile")} style={{ display: "flex", width: 26, height: 26, alignItems: "center", justifyContent: "center", padding: 0, border: "none", background: "none", color: "var(--text-muted)", cursor: "pointer" }}>
+                <button type="button" onClick={() => downloadTextFile(segmentsText)} title={t("i18n.downloadFile")} aria-label={t("i18n.downloadFile")} style={{ display: "flex", width: 26, height: 26, alignItems: "center", justifyContent: "center", padding: 0, border: "none", background: "none", color: "var(--text-muted)", cursor: "pointer" }}>
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 21h14" />
                   </svg>
@@ -466,12 +514,18 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
               </div>
               {longMessageExpanded && (
                 <pre style={{ maxHeight: 420, margin: "8px 0 0", paddingTop: 8, overflow: "auto", borderTop: "1px solid rgba(59,130,246,0.16)", whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontFamily: "var(--font-mono)", fontSize: 12, lineHeight: 1.55 }}>
-                  {displayContent}
+                  {segmentsText}
                 </pre>
               )}
             </div>
-          ) : displayContent ? (
-            <MarkdownBody className="markdown-user-message" cwd={cwd} onOpenFile={onOpenFile} keepLineBreaks>{displayContent}</MarkdownBody>
+          ) : segments.length > 0 ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
+              {segments.map((segment, index) => (
+                segment.kind === "reference"
+                  ? <SessionReferenceBlock key={`reference-${index}`} reference={segment} />
+                  : <SafeMarkdownBody key={`text-${index}`} className="markdown-user-message" maxHeight={USER_TEXT_MAX_HEIGHT} keepLineBreaks cwd={cwd} onOpenFile={onOpenFile}>{segment.text}</SafeMarkdownBody>
+              ))}
+            </div>
           ) : null}
           {deferredUrl && deferredContent === null && (
             <button type="button" onClick={loadDeferred} style={{ marginTop: 7, padding: 0, border: 0, background: "none", color: "var(--accent)", cursor: "pointer", fontSize: 11 }}>
@@ -554,7 +608,7 @@ function AssistantMessageView({
   toolClocks?: ToolClocks;
   modelNames?: Record<string, string>;
   cwd?: string;
-  onOpenFile?: (filePath: string) => void;
+  onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void;
   onOpenSubagent?: (sessionId: string, label: string) => void;
   showTimestamp?: boolean;
   prevTimestamp?: number;
@@ -633,7 +687,7 @@ function AssistantMessageView({
   // Thinking duration of a completed message: the whole response's generation time, which pi
   // records since 1.1 (`durationMs`, from the request's start). Older messages only have
   // timestamps: the time since the previous message.
-  const messageDurationMs = message.role === "assistant" ? recordedDurationMs(message.durationMs) : undefined;
+  const messageDurationMs = message.role === "assistant" ? recordedMs(message.durationMs) : undefined;
   const thinkingDurationFromFile = useMemo<number | undefined>(() => {
     const ms = messageDurationMs ?? (message.timestamp && prevTimestamp ? message.timestamp - prevTimestamp : undefined);
     if (ms === undefined) return undefined;
@@ -645,7 +699,7 @@ function AssistantMessageView({
   const toolCallDurations = useMemo<Map<string, number>>(() => {
     const map = new Map<string, number>();
     for (const [callId, result] of toolResults ?? []) {
-      const ms = recordedDurationMs(result.toolTiming?.durationMs) ?? recordedDurationMs(result.durationMs);
+      const ms = recordedDurationMs(result.toolTiming?.durationMs) ?? recordedMs(result.durationMs);
       if (ms !== undefined) map.set(callId, ms);
     }
     return map;
@@ -669,7 +723,7 @@ function AssistantMessageView({
   const copyContent = () => {
     // A refused copy is silent: no "Copied", and the rejection is handled
     // so it never surfaces as an unhandled one (lib/clipboard.ts).
-    copyText(textContent).then(() => {
+    copyText(stripAnsi(textContent)).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     }, () => {});
@@ -867,7 +921,7 @@ function AssistantMessageView({
   );
 }
 
-function BlockView({ block, searchTarget, toolResults, toolsNotRun, toolClocks, isStreaming, streamingDuration, toolCallDurations, cwd, onOpenFile, onOpenSubagent, sessionId, entryId, blockIndex, markAnswerHeadings }: { block: AssistantContentBlock; searchTarget?: boolean; toolResults?: Map<string, ToolResultMessage>; toolsNotRun?: boolean; toolClocks?: ToolClocks; isStreaming?: boolean; streamingDuration?: number; toolCallDurations?: Map<string, number>; cwd?: string; onOpenFile?: (filePath: string) => void; onOpenSubagent?: (sessionId: string, label: string) => void; sessionId?: string; entryId?: string; blockIndex: number; markAnswerHeadings?: boolean }) {
+function BlockView({ block, searchTarget, toolResults, toolsNotRun, toolClocks, isStreaming, streamingDuration, toolCallDurations, cwd, onOpenFile, onOpenSubagent, sessionId, entryId, blockIndex, markAnswerHeadings }: { block: AssistantContentBlock; searchTarget?: boolean; toolResults?: Map<string, ToolResultMessage>; toolsNotRun?: boolean; toolClocks?: ToolClocks; isStreaming?: boolean; streamingDuration?: number; toolCallDurations?: Map<string, number>; cwd?: string; onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void; onOpenSubagent?: (sessionId: string, label: string) => void; sessionId?: string; entryId?: string; blockIndex: number; markAnswerHeadings?: boolean }) {
   if (block.type === "text") {
     return <div data-search-target={searchTarget || undefined}><TextBlock block={block as TextContent} isStreaming={isStreaming} cwd={cwd} sessionId={sessionId} onOpenFile={onOpenFile} markAnswerHeadings={markAnswerHeadings} answerBlockIndex={blockIndex} /></div>;
   }
@@ -886,7 +940,7 @@ function BlockView({ block, searchTarget, toolResults, toolsNotRun, toolClocks, 
   return null;
 }
 
-function TextBlock({ block, isStreaming, cwd, sessionId, onOpenFile, markAnswerHeadings, answerBlockIndex }: { block: TextContent; isStreaming?: boolean; cwd?: string; sessionId?: string; onOpenFile?: (filePath: string) => void; markAnswerHeadings?: boolean; answerBlockIndex?: number }) {
+function TextBlock({ block, isStreaming, cwd, sessionId, onOpenFile, markAnswerHeadings, answerBlockIndex }: { block: TextContent; isStreaming?: boolean; cwd?: string; sessionId?: string; onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void; markAnswerHeadings?: boolean; answerBlockIndex?: number }) {
   // 普通文本始终读当前块；只有按需加载的完整正文进入 state，避免稳定块 key 冻结流式内容。
   const [loaded, setLoaded] = useState<{ url: string; text: string } | null>(null);
   const fullContentLoaded = loaded !== null && loaded.url === block.deferredUrl;
@@ -904,7 +958,7 @@ function TextBlock({ block, isStreaming, cwd, sessionId, onOpenFile, markAnswerH
     }).catch((cause) => setError(String(cause))).finally(() => setLoading(false));
   };
   return <>
-    <SafeMarkdownBody isStreaming={isStreaming} cwd={cwd} sessionId={sessionId} onOpenFile={onOpenFile} markAnswerHeadings={markAnswerHeadings} answerBlockIndex={answerBlockIndex}>{text}</SafeMarkdownBody>
+    <SafeMarkdownBody isStreaming={isStreaming} cwd={cwd} sessionId={sessionId} onOpenFile={onOpenFile} markAnswerHeadings={markAnswerHeadings} answerBlockIndex={answerBlockIndex}>{stripAnsi(text)}</SafeMarkdownBody>
     {block.deferredUrl && !fullContentLoaded && (
       <button type="button" onClick={load} disabled={loading} style={{ padding: 0, border: 0, background: "none", color: "var(--accent)", cursor: loading ? "default" : "pointer", fontSize: 11 }}>
         {loading ? "loading..." : "view full content"}
@@ -922,7 +976,9 @@ function ImageBlock({ block }: { block: ImageContent }) {
 // streamed chunk laid all of it out again (the prompt anchor reads layout after
 // each commit). As pieces, only the last one changes. Thinking that fits one
 // piece stays one text node.
-function ThinkingText({ text }: { text: string }) {
+function ThinkingText({ text: rawText }: { text: string }) {
+  // Escape sequences dropped, as in TextBlock (#1753).
+  const text = useMemo(() => stripAnsi(rawText), [rawText]);
   const pieces = useMemo(() => splitThinkingPieces(text), [text]);
   if (pieces.length === 1) return text;
   // No memo: React already skips a div whose text is unchanged, and a memo
@@ -985,7 +1041,7 @@ export function ThinkingBlock({ block, duration, sessionId, entryId, blockIndex 
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
+          setError(errorMessage(err));
           setLoading(false);
         }
       });
@@ -1066,7 +1122,6 @@ function isSubagentToolDetails(value: unknown): value is SubagentToolDetails {
 function recordedDurationMs(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
-
 
 // `resultFooter` is drawn under the result, so only while the card is expanded:
 // what it offers acts on the result the reader is looking at.
@@ -1154,6 +1209,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
   const isError = (result?.isError ?? false)
     || (isApplyPatchToolName(block.toolName) && applyPatchResultHasFailures(result?.details));
   const subagent = isSubagentToolDetails(result?.details) ? result.details : null;
+  const imageUnsupportedBy = readImageUnsupportedModel(block.toolName, result?.details);
   const codemodeCallCount = codemode ? codemode.calls.length + codemode.omitted : 0;
 
   return (
@@ -1232,6 +1288,23 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
 
       {/* ── Result images — always visible, independent of the collapsed details ── */}
       {resultImages.length > 0 && <div style={{ display: "flex", gap: 8, flexWrap: "wrap", padding: 10 }}>{resultImages.map((image, index) => <MessageImage key={index} image={image} variant="assistant" />)}</div>}
+
+      {/* ── The model saw a placeholder for the image above: shown collapsed too, as pi's TUI does ── */}
+      {imageUnsupportedBy && (
+        <div
+          data-image-unsupported-notice
+          style={{
+            padding: "6px 10px",
+            color: TRANSCRIPT_NOTICE_WARNING_COLOR,
+            fontSize: "calc(12px + var(--chat-font-size-offset, 0px))",
+            lineHeight: 1.5,
+            background: "var(--bg)",
+            borderTop: "1px solid rgba(34,197,94,0.15)",
+          }}
+        >
+          {t("chat.readImageUnsupported", { model: imageUnsupportedBy })}
+        </div>
+      )}
 
       {/* ── Expanded body with clickable left collapse rail ── */}
       {expanded && (
@@ -1689,8 +1762,15 @@ function singlePatchPath(text: string | undefined): string | null {
   return files?.length === 1 ? stackedFilePath(files[0]) || null : null;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/**
+ * The model a `read` result says saw a placeholder instead of its image. pi 1.6 keeps this out of the
+ * content the model gets and records it in `details.imageUnsupportedByModel` (#12131); its TUI read
+ * renderer draws it under the card, collapsed or not.
+ */
+export function readImageUnsupportedModel(toolName: string, details: unknown): string | null {
+  if (toolName !== "read" || !isRecord(details)) return null;
+  const model = details.imageUnsupportedByModel;
+  return typeof model === "string" && model !== "" ? model : null;
 }
 
 function PairedResult({ text, textBlocks, images, isEmpty, isError }: {
@@ -1746,7 +1826,7 @@ function CompactionMessageView({ message }: { message: CustomMessage }) {
   const summary = getMessageText(message.content);
   const time = formatTime(message.timestamp);
   const tokensBefore = (message.details as { tokensBefore?: unknown } | undefined)?.tokensBefore;
-  // pi's showCacheMissNotices (#1265): what the compaction billed, in its card.
+  // pi's notices.compactionCosts (#1265): what the compaction billed, in its card.
   const costNotice = getTranscriptNotices(message).find((notice) => notice.kind === "summary_cost" && notice.source === "compaction");
 
   return (
@@ -2086,10 +2166,15 @@ function BashExecutionView({ message, sessionId }: { message: BashExecutionMessa
 
   // pi keeps the end of a long output (2000 lines or 50KB) and writes all of it
   // to a temp file. The card's result is that end, so the line under it says so
-  // and offers the rest. It sits inside the expanded card: loading the file
+  // and offers the rest, or says why pi could not save it, as pi's
+  // `bashTruncationNote()`. It sits inside the expanded card: loading the file
   // changes the text right above it.
   const linkStyle: CSSProperties = { color: "var(--accent)", fontSize: 11, textDecoration: "underline" };
-  const fullOutputFooter = message.truncated && fullOutputUrl ? (
+  const truncationNote = fullError
+    ?? (fullShown ? t("chat.fullOutputShown")
+      : !fullOutputUrl && message.fullOutputError ? t("chat.fullOutputNotSaved", { error: message.fullOutputError })
+      : t("chat.outputTruncated"));
+  const fullOutputFooter = message.truncated ? (
     <div
       style={{
         display: "flex",
@@ -2102,10 +2187,8 @@ function BashExecutionView({ message, sessionId }: { message: BashExecutionMessa
         borderTop: `1px solid ${isError ? "rgba(248,113,113,0.3)" : "rgba(34,197,94,0.15)"}`,
       }}
     >
-      <span role="status">
-        {fullError ?? t(fullShown ? "chat.fullOutputShown" : "chat.outputTruncated")}
-      </span>
-      {!fullShown && (
+      <span role="status">{truncationNote}</span>
+      {fullOutputUrl && !fullShown && (
         <button
           type="button"
           onClick={loadFullOutput}
@@ -2115,14 +2198,18 @@ function BashExecutionView({ message, sessionId }: { message: BashExecutionMessa
           {loadingFull ? t("chat.loadingFullOutput") : t("chat.viewFullOutput")}
         </button>
       )}
-      <a href={`${fullOutputUrl}&download=1`} style={linkStyle}>
-        {t("chat.downloadFullOutput")}
-      </a>
+      {fullOutputUrl && (
+        <a href={`${fullOutputUrl}&download=1`} style={linkStyle}>
+          {t("chat.downloadFullOutput")}
+        </a>
+      )}
     </div>
   ) : null;
 
+  // No top margin: transcript rows keep their margins inside (useSkipOffscreenRows),
+  // so the row above already ends in its gap.
   return (
-    <div style={{ margin: "6px 0" }}>
+    <div style={{ marginBottom: 6 }}>
       <ToolCallBlock block={block} result={result} resultFooter={fullOutputFooter}
         timing={message.toolTiming ?? (isPending && message.timestamp !== undefined ? { startedAt: message.timestamp } : undefined)}
         timingRunning={isPending} />

@@ -1,3 +1,5 @@
+import { recordedMs } from "./turn-duration";
+
 /** 工具卡片的实时计时：开始时间使用墙上时钟，耗时使用本地单调时钟；供客户端使用。 */
 
 /** startedAt 是页面的单调时钟坐标，wallStartedAt 是显示用的实际开始时刻。 */
@@ -16,10 +18,6 @@ interface ToolExecutionEventLike {
   startedAt?: unknown;
 }
 
-function nonNegative(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
 /**
  * 参数出现或工具开始时建立时钟，重放用 elapsedMs 还原；重复开始不重置。
  * 结束保留服务端展示耗时；嵌套调用由父 codemode 的快照独立计时。
@@ -30,15 +28,17 @@ export function applyToolClockEvent(clocks: ToolClocks, event: ToolExecutionEven
   if (event.type === "tool_execution_start") {
     if (clocks.has(id)) return clocks;
     const next = new Map(clocks);
-    next.set(id, { startedAt: now - (nonNegative(event.elapsedMs) ?? 0),
-      wallStartedAt: nonNegative(event.startedAt) ?? Date.now() - (nonNegative(event.elapsedMs) ?? 0) });
+    next.set(id, {
+      startedAt: now - (recordedMs(event.elapsedMs) ?? 0),
+      wallStartedAt: recordedMs(event.startedAt) ?? Date.now() - (recordedMs(event.elapsedMs) ?? 0),
+    });
     return next;
   }
   if (event.type === "tool_execution_end") {
-    const durationMs = nonNegative(event.durationMs);
+    const durationMs = recordedMs(event.durationMs);
     if (durationMs === undefined) return withoutToolClock(clocks, id);
     const next = new Map(clocks);
-    next.set(id, { durationMs, wallStartedAt: nonNegative(event.startedAt) ?? clocks.get(id)?.wallStartedAt });
+    next.set(id, { durationMs, wallStartedAt: recordedMs(event.startedAt) ?? clocks.get(id)?.wallStartedAt });
     return next;
   }
   return clocks;

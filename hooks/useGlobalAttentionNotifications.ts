@@ -4,8 +4,14 @@ import { useEffect, useRef } from "react";
 import { createStreamSource } from "@/lib/sse-broker-client";
 import type { AttentionEvent } from "@/lib/attention-events";
 import { compactNotificationText } from "@/lib/notification-text";
+import type { SessionNotificationOptions } from "@/lib/session-notifications";
 
-type NotifySession = (title: string, body: string, sessionId?: string | null) => Promise<void>;
+type NotifySession = (
+  title: string,
+  body: string,
+  sessionId?: string | null,
+  options?: SessionNotificationOptions,
+) => Promise<void>;
 
 type GlobalAttentionNotificationOptions = {
   notifySession: NotifySession;
@@ -45,15 +51,22 @@ export function useGlobalAttentionNotifications({
       }
       if (event.type !== "attention" || !event.sessionId || !event.requestId) return;
 
-      const title = event.kind === "dialog"
+      const title = event.kind === "dialog" || event.kind === "notify"
         ? compactNotificationText(event.title ?? "", 48) || attentionTitle
         : attentionTitle;
       const body = event.kind === "ask"
         ? getAskQuestion(event.args) ?? attentionBody
         : event.kind === "dialog"
           ? compactNotificationText(event.body ?? "", 80) || attentionBody
-          : attentionBody;
-      void notifySessionRef.current(title, body, event.sessionId);
+          : event.kind === "notify"
+            ? compactNotificationText(event.body, 120) || attentionBody
+            : attentionBody;
+      void notifySessionRef.current(
+        title,
+        body,
+        event.sessionId,
+        event.kind === "notify" ? { showWhenActive: true } : undefined,
+      );
     };
     eventSource.onerror = (error) => {
       // EventSource 会自动重连；记录异常但不主动关闭。

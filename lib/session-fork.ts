@@ -1,16 +1,16 @@
 import { basename, join } from "node:path";
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import {
   SessionManager,
   type SessionEntry,
   type SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { writePrivateFileCreateAtomicSync } from "./atomic-file";
 import { SIDE_SESSION_NAME } from "./session-family";
 import { createSessionToolSelectionEntry, readSessionToolSelection } from "./session-tool-selection";
 import { createSideBoundaryEntry, createSideMetadataEntry, readSideRelation } from "./side-session";
-import { SUBAGENT_META_TYPE } from "./subagents";
+import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
 import type { SessionEntry as WebSessionEntry } from "./types";
 
 export interface ForkedSession {
@@ -223,7 +223,7 @@ export function createClonedSession(
   return { newSessionId: prepared.sessionId, newSessionFile };
 }
 
-export type SessionForkRefusal = "not_found" | "unsaved" | "empty" | "subagent" | "side";
+export type SessionForkRefusal = "not_found" | "unsaved" | "empty" | "subagent" | "side" | "cwd-invalid" | "cwd-exists";
 
 /** A fork route refusal, its code the client's translated notice. */
 export class SessionForkError extends Error {
@@ -246,6 +246,64 @@ export function createSideSession(
   liveLeafId?: string | null,
   name: string = SIDE_SESSION_NAME,
 ): { sessionId: string; path: string } {
+  const copy = copySessionBranch(sourcePath, liveLeafId, () => name);
+  const [header, first, ...rest] = readFileSync(copy.path, "utf8").trimEnd().split("\n");
+  const firstEntry = JSON.parse(first) as { parentId?: string | null };
+  const metadata = createSideMetadataEntry(copy.sourceSessionId, `side-${randomUUID()}`, firstEntry.parentId ?? null);
+  firstEntry.parentId = metadata.id;
+  const leaf = JSON.parse(rest.at(-1) ?? first) as { id: string };
+  const pin = copy.toolSelection && createSessionToolSelectionEntry(copy.toolSelection, `side-tools-${randomUUID()}`, leaf.id);
+  const boundary = createSideBoundaryEntry(`side-boundary-${randomUUID()}`, pin?.id ?? leaf.id);
+  const added = [...(pin ? [pin] : []), boundary].map((entry) => JSON.stringify(entry));
+  writeFileSync(copy.path, [header, JSON.stringify(metadata), JSON.stringify(firstEntry), ...rest, ...added].join("\n") + "\n", { encoding: "utf8" });
+  return { sessionId: copy.sessionId, path: copy.path };
+}
+
+/**
+ * pi's Fork for a session whose folder is gone (pi 1.5.2, `switchToForkedSession()`):
+ * `SessionManager.forkFrom()` copies the whole file, every branch and its
+ * `session_info` names, into a new session of `targetCwd`, filed under that
+ * folder's session directory, header `parentSession` = the source. The source
+ * stays as it was. Like the sidebar's Fork, it runs on disk with no runtime,
+ * and refuses what that refuses: a subagent's or side chat's metadata would
+ * fold the copy into a family it no longer belongs to. Offered only where pi
+ * offers it: a source whose own folder still exists is refused (`cwd-exists`).
+ */
+export function forkSessionIntoCwd(sourcePath: string, targetCwd: string): { sessionId: string; path: string } {
+  if (!existsSync(sourcePath)) throw new SessionForkError("not_found", "Session not found");
+  let isDirectory = false;
+  try {
+    isDirectory = statSync(targetCwd).isDirectory();
+  } catch {
+    // Missing or unreadable: refused below.
+  }
+  if (!isDirectory) throw new SessionForkError("cwd-invalid", `Directory does not exist: ${targetCwd}`);
+
+  const source = SessionManager.open(sourcePath);
+  const sourceCwd = source.getCwd();
+  if (sourceCwd && existsSync(sourceCwd)) {
+    throw new SessionForkError("cwd-exists", `The session's folder still exists: ${sourceCwd}`);
+  }
+  const entries = source.getEntries() as unknown as WebSessionEntry[];
+  if (readSubagentRun(entries, "", sourcePath)) {
+    throw new SessionForkError("subagent", "A subagent session cannot be forked");
+  }
+  if (readSideRelation(entries)) throw new SessionForkError("side", "A side chat cannot be forked");
+  if (!entries.some((entry) => entry.type === "message")) {
+    throw new SessionForkError("empty", "Nothing to fork: the session has no messages");
+  }
+
+  const fork = SessionManager.forkFrom(sourcePath, targetCwd);
+  const path = fork.getSessionFile();
+  if (!path || !existsSync(path)) throw new Error("Failed to fork the session");
+  return { sessionId: fork.getSessionId(), path };
+}
+
+function copySessionBranch(
+  sourcePath: string,
+  liveLeafId: string | null | undefined,
+  nameFor: (source: SessionManager) => string | undefined,
+): { sessionId: string; path: string; name: string | undefined; sourceSessionId: string; toolSelection: string[] | undefined } {
   const live = liveLeafId !== undefined;
   if (!existsSync(sourcePath)) {
     throw live
@@ -275,15 +333,18 @@ export function createSideSession(
   // 来源运行中，工具结果尚未写入是常态。侧聊只把继承内容当背景，不会接着执行；
   // 缺结果的调用由 pi-ai 发送前补齐。
   const copy = createClonedSession(sourcePath, leafId, { allowWithoutAssistant: true, allowUnfinishedToolCalls: true });
-  const [header, first, ...rest] = readFileSync(copy.newSessionFile, "utf8").trimEnd().split("\n");
-  const firstEntry = JSON.parse(first) as { parentId?: string | null };
-  const metadata = createSideMetadataEntry(sourceSessionId, `side-${randomUUID()}`, firstEntry.parentId ?? null);
-  firstEntry.parentId = metadata.id;
-  const leaf = JSON.parse(rest.at(-1) ?? first) as { id: string };
-  const named = { type: "session_info", id: `side-name-${randomUUID()}`, parentId: leaf.id, timestamp: new Date().toISOString(), name };
-  const pin = toolSelection && createSessionToolSelectionEntry(toolSelection, `side-tools-${randomUUID()}`, named.id);
-  const boundary = createSideBoundaryEntry(`side-boundary-${randomUUID()}`, pin?.id ?? named.id);
-  const added = [named, ...(pin ? [pin] : []), boundary].map((entry) => JSON.stringify(entry));
-  writeFileSync(copy.newSessionFile, [header, JSON.stringify(metadata), JSON.stringify(firstEntry), ...rest, ...added].join("\n") + "\n", "utf8");
-  return { sessionId: copy.newSessionId, path: copy.newSessionFile };
+  const copyName = nameFor(manager);
+  if (copyName) {
+    const lines = readFileSync(copy.newSessionFile, "utf8").trimEnd().split("\n");
+    const last = JSON.parse(lines.at(-1)!) as { id?: string };
+    const named = {
+      type: "session_info",
+      id: `side-name-${randomUUID()}`,
+      parentId: last.id ?? null,
+      timestamp: new Date().toISOString(),
+      name: copyName,
+    };
+    writeFileSync(copy.newSessionFile, [...lines, JSON.stringify(named)].join("\n") + "\n", "utf8");
+  }
+  return { sessionId: copy.newSessionId, path: copy.newSessionFile, name: copyName, sourceSessionId, toolSelection };
 }

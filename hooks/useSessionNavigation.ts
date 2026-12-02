@@ -205,7 +205,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     hydrateSelectedSession(session.id);
   }, [applySessionSelection, consumeAutoTopPin, hydrateSelectedSession, invalidateNotificationNavigation, invalidateWorkspaceRestore, onRefresh]);
 
-  const sessionForked = useCallback((newSessionId: string) => {
+  const sessionForked = useCallback((newSessionId: string, session?: SessionInfo) => {
     invalidateWorkspaceRestore();
     invalidateNotificationNavigation();
     activeSessionIdRef.current = newSessionId;
@@ -213,13 +213,19 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     onRefresh();
     bumpSessionKey();
     setNewSessionCwd(null);
-    setSelectedSession((current) => ({
-      ...(current ?? { path: "", cwd: "", created: "", modified: "", messageCount: 0, firstMessage: "" }),
-      id: newSessionId,
-    }));
+    if (session) {
+      // 分叉接口已返回新会话元数据（如 forkIntoCwd 切换了目录/项目），直接采用而不是沿用旧会话字段。
+      setSelectedSession(session);
+      requestSidebarLocate(newSessionId);
+    } else {
+      setSelectedSession((current) => ({
+        ...(current ?? { path: "", cwd: "", created: "", modified: "", messageCount: 0, firstMessage: "" }),
+        id: newSessionId,
+      }));
+    }
     hydrateSelectedSession(newSessionId);
     router.replace(`?session=${encodeURIComponent(newSessionId)}`, { scroll: false });
-  }, [bumpSessionKey, hydrateSelectedSession, invalidateNotificationNavigation, invalidateWorkspaceRestore, onRefresh, router]);
+  }, [bumpSessionKey, hydrateSelectedSession, invalidateNotificationNavigation, invalidateWorkspaceRestore, onRefresh, requestSidebarLocate, router]);
 
   const sessionDeleted = useCallback((sessionId: string) => {
     invalidateWorkspaceRestore();

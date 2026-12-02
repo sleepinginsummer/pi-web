@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { resolveSessionPath } from "@/lib/session-reader";
-import { readIndexedSessionEntry } from "@/lib/session-content-index";
+import { readSessionEntryById } from "@/lib/session-entry-read";
 
 export async function GET(
   req: Request,
@@ -14,10 +13,10 @@ export async function GET(
   }
 
   try {
-    const filePath = await resolveSessionPath(id);
-    if (!filePath) return NextResponse.json({ error: "Session not found" }, { status: 404 });
+    const read = await readSessionEntryById(id, entryId);
+    if (!read) return NextResponse.json({ error: "Session not found" }, { status: 404 });
 
-    const entry = await readIndexedSessionEntry(filePath, entryId);
+    const { entry } = read;
     if (!entry || entry.type !== "message" || entry.message.role !== "assistant") {
       return NextResponse.json({ error: "Assistant message not found" }, { status: 404 });
     }

@@ -4,12 +4,20 @@ import { useCallback, useRef, useState } from "react";
 import {
   closeFileTab,
   EMPTY_FILE_PANEL,
-  openFileTab,
   type FilePanelState,
   type OpenFileOptions,
 } from "@/lib/file-panel-model";
 import type { FileViewerState } from "@/lib/file-viewer-state";
-import { saveFileViewerState, saveParkedFileViewerState, switchFileWorkspace, type ParkedFileWorkspace } from "@/components/file-tab-state";
+import {
+  dropDeletedFileTabs,
+  openFileTab as openFileTabState,
+  retargetFileTabId,
+  retargetFileTabs,
+  saveFileViewerState,
+  saveParkedFileViewerState,
+  switchFileWorkspace,
+  type ParkedFileWorkspace,
+} from "@/components/file-tab-state";
 
 type ViewerTab = FilePanelState["tabs"][number] & {
   viewerState?: FileViewerState;
@@ -28,7 +36,23 @@ export function useFilePanel({ isMobile, onMobileOpen }: { isMobile: boolean; on
   const workspaceGenerationRef = useRef(0);
 
   const openFile = useCallback((filePath: string, fileName: string, options?: OpenFileOptions) => {
-    setState((current) => openFileTab(current, filePath, fileName, options) as PanelState);
+    const tabId = `file:${filePath}`;
+    const target = options?.target;
+    const page = typeof target === "number" ? target : target?.page ?? options?.page;
+    const lines = typeof target === "object" && target ? target.lines : undefined;
+    setState((current) => ({
+      tabs: openFileTabState(current.tabs as Parameters<typeof openFileTabState>[0], {
+        tabId,
+        fileName,
+        filePath,
+        sourceSessionId: options?.sourceSessionId,
+        modeHint: options?.modeHint,
+        page,
+        lines,
+      }) as ViewerTab[],
+      activeTabId: tabId,
+      isOpen: true,
+    }));
     if (isMobile) onMobileOpen();
   }, [isMobile, onMobileOpen]);
 
@@ -77,15 +101,54 @@ export function useFilePanel({ isMobile, onMobileOpen }: { isMobile: boolean; on
     }));
   }, []);
 
+  const retargetEntry = useCallback((from: string, to: string) => {
+    setState((current) => ({
+      ...current,
+      tabs: retargetFileTabs(current.tabs as Parameters<typeof retargetFileTabs>[0], from, to) as ViewerTab[],
+      activeTabId: current.activeTabId ? retargetFileTabId(current.activeTabId, from, to) : current.activeTabId,
+    }));
+    for (const [key, workspace] of parkedWorkspacesRef.current) {
+      parkedWorkspacesRef.current.set(key, {
+        ...workspace,
+        tabs: retargetFileTabs(workspace.tabs, from, to),
+        activeTabId: workspace.activeTabId ? retargetFileTabId(workspace.activeTabId, from, to) : null,
+      });
+    }
+  }, []);
+
+  const dropEntry = useCallback((deleted: string, hasOtherTabs: boolean) => {
+    setState((current) => {
+      const remaining = dropDeletedFileTabs(current.tabs as Parameters<typeof dropDeletedFileTabs>[0], deleted) as ViewerTab[];
+      if (remaining === current.tabs) return current;
+      const activeTabId = current.activeTabId && remaining.some((tab) => tab.id === current.activeTabId)
+        ? current.activeTabId
+        : remaining.at(-1)?.id ?? null;
+      return {
+        ...current,
+        tabs: remaining,
+        activeTabId,
+        isOpen: current.isOpen && (remaining.length > 0 || hasOtherTabs),
+      };
+    });
+    for (const [key, workspace] of parkedWorkspacesRef.current) {
+      const tabs = dropDeletedFileTabs(workspace.tabs, deleted);
+      if (tabs === workspace.tabs) continue;
+      const activeTabId = tabs.some((tab) => tab.id === workspace.activeTabId) ? workspace.activeTabId : tabs.at(-1)?.id ?? null;
+      parkedWorkspacesRef.current.set(key, { ...workspace, tabs, activeTabId, open: workspace.open && activeTabId !== null });
+    }
+  }, []);
+
   return {
     activeTabId: state.activeTabId,
     activateTab,
     clear,
     close,
     closeTab,
+    dropEntry,
     isOpen: state.isOpen,
     open,
     openFile,
+    retargetEntry,
     selectTab,
     saveViewerState,
     switchWorkspace,

@@ -51,7 +51,7 @@ test("draft backfills code mode for legacy profiles and keeps an explicit choice
 });
 
 test("shows code mode as its own field with a plain-language hint", async () => {
-  assert.match(source, /<Field label=\{t\("agents\.codemode"\)\}>/);
+  assert.match(source, /<ConfigField label=\{t\("agents\.codemode"\)\}>/);
   assert.match(source, /<select\s+aria-label=\{t\("agents\.codemode"\)\}\s+value=\{draft\.codemode \?\? "off"\}[\s\S]*?<option value="inherit">[\s\S]*?<option value="on">[\s\S]*?<option value="off">/);
   assert.match(source, /\{t\("agents\.codemodeHint"\)\}/);
   assert.match(source, /codemode: "off",/);

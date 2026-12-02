@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
+import { setupPushSubscription } from "@/lib/push-client";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useTheme } from "@/hooks/useTheme";
 import { THEME_OPTIONS } from "@/lib/theme";
@@ -16,8 +17,10 @@ import {
 } from "@/hooks/useChatAppearance";
 import { useEnterSendMode, setEnterSendMode } from "@/hooks/useEnterSendMode";
 import { sendAgentCommand } from "@/lib/agent-client";
+import { clearStoredDrafts } from "@/lib/draft-store";
 import type { ProjectTrustStatus, ToolSettingsResponse } from "@/lib/api-types";
 import { SETTINGS_BUILTIN_TOOLS } from "@/lib/tool-presets";
+import { NOTICE_SETTING_KEYS, type NoticeSettingKey, type NoticeSettings } from "@/lib/transcript-notices";
 import {
   setLastSettingsSection,
   settingsSectionRequiresProject,
@@ -36,6 +39,9 @@ import { SecretVaultConfig } from "./SecretVaultConfig";
 import { McpConfig } from "./McpConfig";
 import { ConfigButton, ConfigDetailNavigationContext, ConfigSwitch, type ConfigDetailNavigation } from "./SettingsUi";
 import { FontSettings } from "./FontSettings";
+import { HttpProxyForm } from "./HttpProxyForm";
+import { readJsonOrThrow } from "@/lib/fetch-json";
+import { errorMessage } from "@/lib/errors";
 
 interface Props {
   cwd: string | null;
@@ -79,6 +85,17 @@ export function SettingsSectionIcon({ section, size = 16, strokeWidth = 1.8 }: {
   return <svg {...common}><path d="M9 7V2M15 7V2M6 13V8a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v5a6 6 0 0 1-12 0ZM12 19v3" /></svg>;
 }
 
+type QueueMode = "one-at-a-time" | "all";
+type QueueModes = { steeringMode: QueueMode; followUpMode: QueueMode };
+const QUEUE_MODE_SETTINGS = [
+  ["steeringMode", "settings.steeringMode"],
+  ["followUpMode", "settings.followUpMode"],
+] as const;
+const QUEUE_MODES = [
+  ["one-at-a-time", "settings.queueModeOneAtATime"],
+  ["all", "settings.queueModeAll"],
+] as const;
+
 function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, onQuoteSelectionChange }: Pick<Props, "sessionId" | "onSessionReloaded" | "quoteSelectionEnabled" | "onQuoteSelectionChange">) {
   const { locale, setLocale, supportedLocales, t } = useI18n();
   const { preference, setThemePreference } = useTheme();
@@ -90,9 +107,14 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
   const [builtinToolsSaving, setBuiltinToolsSaving] = useState(false);
   const [builtinToolsError, setBuiltinToolsError] = useState<string | null>(null);
   const [thinkingExpanded, setThinkingExpanded] = useState(false);
-  const [cacheMissNotices, setCacheMissNotices] = useState<boolean | null>(null);
-  const [cacheMissNoticesSaving, setCacheMissNoticesSaving] = useState(false);
-  const [cacheMissNoticesError, setCacheMissNoticesError] = useState<string | null>(null);
+  const [notices, setNotices] = useState<NoticeSettings | null>(null);
+  const [noticeSaving, setNoticeSaving] = useState<NoticeSettingKey | null>(null);
+  const [noticesError, setNoticesError] = useState<string | null>(null);
+  const [queueModes, setQueueModes] = useState<QueueModes | null>(null);
+  const [queueModesSaving, setQueueModesSaving] = useState(false);
+  const [queueModesError, setQueueModesError] = useState<string | null>(null);
+  const [pushRegistering, setPushRegistering] = useState(false);
+  const [pushStatus, setPushStatus] = useState<{ kind: "ok" | "error"; message: string } | null>(null);
   const [devServersEnabled, setDevServersEnabled] = useState<boolean | null>(null);
   const [devServersSaving, setDevServersSaving] = useState(false);
   const [devServersError, setDevServersError] = useState<string | null>(null);
@@ -120,6 +142,8 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
     try {
       const response = await fetch("/api/web-auth/session", { method: "DELETE" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      // Unsent text stays in this browser's storage otherwise.
+      clearStoredDrafts();
       window.location.replace("/login");
     } catch {
       setLogoutError(t("auth.logoutFailed"));
@@ -132,26 +156,24 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
     let cancelled = false;
     void fetch("/api/tools/settings")
       .then(async (response) => {
-        const data = await response.json() as ToolSettingsResponse & { error?: string };
-        if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+        const data = await readJsonOrThrow<ToolSettingsResponse>(response);
         if (!cancelled) setShellSettings(data);
       })
       .catch((cause) => {
-        if (!cancelled) setShellError(cause instanceof Error ? cause.message : String(cause));
+        if (!cancelled) setShellError(errorMessage(cause));
       });
     return () => { cancelled = true; };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    void fetch("/api/cache-miss-notices")
+    void fetch("/api/notices")
       .then(async (response) => {
-        const data = await response.json() as { enabled?: boolean; error?: string };
-        if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
-        if (!cancelled) setCacheMissNotices(data.enabled === true);
+        const data = await readJsonOrThrow<{ notices: NoticeSettings }>(response);
+        if (!cancelled) setNotices(data.notices);
       })
       .catch((cause) => {
-        if (!cancelled) setCacheMissNoticesError(cause instanceof Error ? cause.message : String(cause));
+        if (!cancelled) setNoticesError(errorMessage(cause));
       });
     return () => { cancelled = true; };
   }, []);
@@ -165,7 +187,15 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         if (!cancelled) setDevServersEnabled(data.enabled === true);
       })
       .catch((cause) => {
-        if (!cancelled) setDevServersError(cause instanceof Error ? cause.message : String(cause));
+        if (!cancelled) setDevServersError(errorMessage(cause));
+      });
+    void fetch("/api/queue-modes")
+      .then(async (response) => {
+        const data = await readJsonOrThrow<QueueModes>(response);
+        if (!cancelled) setQueueModes(data);
+      })
+      .catch((cause) => {
+        if (!cancelled) setQueueModesError(errorMessage(cause));
       });
     return () => { cancelled = true; };
   }, []);
@@ -188,7 +218,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         onSessionReloaded();
       }
     } catch (cause) {
-      setDevServersError(cause instanceof Error ? cause.message : String(cause));
+      setDevServersError(errorMessage(cause));
     } finally {
       setDevServersSaving(false);
     }
@@ -203,7 +233,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         if (!cancelled) setScheduledTasksEnabled(data.enabled === true);
       })
       .catch((cause) => {
-        if (!cancelled) setScheduledTasksError(cause instanceof Error ? cause.message : String(cause));
+        if (!cancelled) setScheduledTasksError(errorMessage(cause));
       });
     return () => { cancelled = true; };
   }, []);
@@ -226,7 +256,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         onSessionReloaded();
       }
     } catch (cause) {
-      setScheduledTasksError(cause instanceof Error ? cause.message : String(cause));
+      setScheduledTasksError(errorMessage(cause));
     } finally {
       setScheduledTasksSaving(false);
     }
@@ -241,7 +271,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         if (!cancelled) setBackgroundCommandsEnabled(data.enabled === true);
       })
       .catch((cause) => {
-        if (!cancelled) setBackgroundCommandsError(cause instanceof Error ? cause.message : String(cause));
+        if (!cancelled) setBackgroundCommandsError(errorMessage(cause));
       });
     return () => { cancelled = true; };
   }, []);
@@ -264,30 +294,47 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         onSessionReloaded();
       }
     } catch (cause) {
-      setBackgroundCommandsError(cause instanceof Error ? cause.message : String(cause));
+      setBackgroundCommandsError(errorMessage(cause));
     } finally {
       setBackgroundCommandsSaving(false);
     }
   };
 
-  // pi's showCacheMissNotices (#1265); the open chat is read again to show or drop them.
-  const toggleCacheMissNotices = async (enabled: boolean) => {
-    setCacheMissNoticesSaving(true);
-    setCacheMissNoticesError(null);
+  // pi's steeringMode (#1771) and followUpMode; the server applies them to the open sessions too.
+  const chooseQueueMode = async (key: keyof QueueModes, mode: QueueMode) => {
+    setQueueModesSaving(true);
+    setQueueModesError(null);
     try {
-      const response = await fetch("/api/cache-miss-notices", {
+      const response = await fetch("/api/queue-modes", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
+        body: JSON.stringify({ [key]: mode }),
       });
-      const data = await response.json() as { enabled?: boolean; error?: string };
-      if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
-      setCacheMissNotices(data.enabled === true);
+      setQueueModes(await readJsonOrThrow<QueueModes>(response));
+    } catch (cause) {
+      setQueueModesError(errorMessage(cause));
+    } finally {
+      setQueueModesSaving(false);
+    }
+  };
+
+  // pi's notices.* (#1265); the open chat is read again to show or drop them.
+  const toggleNotice = async (key: NoticeSettingKey, shown: boolean) => {
+    setNoticeSaving(key);
+    setNoticesError(null);
+    try {
+      const response = await fetch("/api/notices", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key, shown }),
+      });
+      const data = await readJsonOrThrow<{ notices: NoticeSettings }>(response);
+      setNotices(data.notices);
       if (sessionId) onSessionReloaded();
     } catch (cause) {
-      setCacheMissNoticesError(cause instanceof Error ? cause.message : String(cause));
+      setNoticesError(errorMessage(cause));
     } finally {
-      setCacheMissNoticesSaving(false);
+      setNoticeSaving(null);
     }
   };
 
@@ -300,15 +347,14 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled }),
       });
-      const data = await response.json() as ToolSettingsResponse & { error?: string };
-      if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+      const data = await readJsonOrThrow<ToolSettingsResponse>(response);
       setShellSettings(data);
       if (sessionId) {
         await sendAgentCommand(sessionId, { type: "reload" });
         onSessionReloaded();
       }
     } catch (cause) {
-      setShellError(cause instanceof Error ? cause.message : String(cause));
+      setShellError(errorMessage(cause));
     } finally {
       setShellSaving(false);
     }
@@ -326,16 +372,36 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ builtinTools }),
       });
-      const data = await response.json() as ToolSettingsResponse & { error?: string };
-      if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+      const data = await readJsonOrThrow<ToolSettingsResponse>(response);
       setShellSettings(data);
     } catch (cause) {
-      setBuiltinToolsError(cause instanceof Error ? cause.message : String(cause));
+      setBuiltinToolsError(errorMessage(cause));
     } finally {
       setBuiltinToolsSaving(false);
     }
   };
 
+  const registerPush = async () => {
+    if (pushRegistering) return;
+    setPushRegistering(true);
+    setPushStatus(null);
+    try {
+      if (typeof window === "undefined" || !("Notification" in window)) {
+        throw new Error("unsupported or not permitted");
+      }
+      const permission = Notification.permission === "default"
+        ? await Notification.requestPermission()
+        : Notification.permission;
+      if (permission !== "granted") throw new Error("unsupported or not permitted");
+      const ok = await setupPushSubscription(locale);
+      if (!ok) throw new Error("unsupported or not permitted");
+      setPushStatus({ kind: "ok", message: t("settings.pushRegistered") });
+    } catch (cause) {
+      setPushStatus({ kind: "error", message: `${t("settings.pushRegisterFailed")} ${errorMessage(cause)}` });
+    } finally {
+      setPushRegistering(false);
+    }
+  };
   return (
     <div className="settings-general">
       <section className="settings-general-section">
@@ -493,19 +559,50 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
               </label>
             </div>
           </div>
-          <div className="settings-chat-option settings-chat-switch-option">
-            <span>{t("settings.cacheMissNotices")}</span>
-            <ConfigSwitch
-              checked={cacheMissNotices === true}
-              loading={(cacheMissNotices === null && !cacheMissNoticesError) || cacheMissNoticesSaving}
-              label={t("settings.cacheMissNotices")}
-              describedBy="settings-cache-miss-notices-description"
-              onChange={(enabled) => void toggleCacheMissNotices(enabled)}
-            />
-          </div>
+          {QUEUE_MODE_SETTINGS.map(([key, heading]) => (
+            <div key={key} className="settings-chat-option settings-chat-switch-option" role="radiogroup" aria-label={t(heading)}>
+              <span>{t(heading)}</span>
+              <div className="settings-send-mode-options">
+                {QUEUE_MODES.map(([mode, label]) => (
+                  <label key={mode} className="settings-send-mode-option">
+                    <input
+                      type="radio"
+                      name={key}
+                      value={mode}
+                      checked={queueModes?.[key] === mode}
+                      disabled={queueModes === null || queueModesSaving}
+                      onChange={() => void chooseQueueMode(key, mode)}
+                      className="sr-only"
+                    />
+                    <span className="settings-send-mode-label">{t(label)}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          ))}
         </div>
-        <p id="settings-cache-miss-notices-description" className="settings-general-description">{t("settings.cacheMissNoticesDescription")}</p>
-        {cacheMissNoticesError && <p role="alert" className="settings-general-error">{cacheMissNoticesError}</p>}
+        {queueModesError && <p role="alert" className="settings-general-error">{queueModesError}</p>}
+      </section>
+
+      <section className="settings-general-section">
+        <h3 className="settings-general-heading">{t("settings.notices")}</h3>
+        <div className="settings-chat-options">
+          {NOTICE_SETTING_KEYS.map((key) => (
+            <div key={key} className="settings-chat-option settings-chat-switch-option">
+              <span>{t(`settings.notice.${key}`)}</span>
+              <ConfigSwitch
+                checked={notices?.[key] === true}
+                loading={(notices === null && !noticesError) || noticeSaving === key}
+                disabled={noticeSaving !== null}
+                label={t(`settings.notice.${key}`)}
+                describedBy="settings-notices-description"
+                onChange={(shown) => void toggleNotice(key, shown)}
+              />
+            </div>
+          ))}
+        </div>
+        <p id="settings-notices-description" className="settings-general-description">{t("settings.noticesDescription")}</p>
+        {noticesError && <p role="alert" className="settings-general-error">{noticesError}</p>}
       </section>
 
       {shellSettings && (
@@ -547,6 +644,10 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
       )}
 
 
+
+      <section className="settings-general-section">
+        <HttpProxyForm label={t("settings.httpProxy")} />
+      </section>
 
       <section className="settings-general-section">
         <h3 className="settings-general-heading">{t("settings.devServers")}</h3>

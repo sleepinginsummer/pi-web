@@ -158,7 +158,9 @@ interface Props {
   explorerRefreshKey?: number;
   onExplorerRefresh?: () => void;
   onAtMention?: (relativePath: string, isDir: boolean) => void;
-  onAtMentions?: (relativePaths: string[]) => void;
+  onAtMentions?: (entries: Array<{ path: string; isDir: boolean }>) => void;
+  onFileEntryMoved?: (from: string, to: string) => void;
+  onFileEntryDeleted?: (target: string) => void;
   /** Fired when sessions that are not currently selected finish running.
    *  Lets the app play a cross-workspace completion tone. `since`: no earlier
    *  than the poll that last saw them running (a chime claim's bound, #1688). */
@@ -300,7 +302,7 @@ function PiWebTitle() {
 }
 const EMPTY_SESSION_ID_SET: ReadonlySet<string> = new Set();
 
-export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onSessionsChange }: Props) {
+export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onFileEntryMoved, onFileEntryDeleted, onSessionsChange }: Props) {
   const { t } = useI18n();
   const isMobile = useIsMobile();
   const {
@@ -1089,6 +1091,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             <>
               <TeamSidebarSection
                 teams={teams}
+                sessions={visibleSessions}
                 selectedSessionId={selectedSessionId}
                 runningSessionIds={runningSessionIds}
                 awaitingInputSessionIds={awaitingInputSessionIds}
@@ -1111,6 +1114,10 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                     .catch(() => undefined);
                 }}
                 onOpenBoard={(teamId, teamName) => onOpenTeamBoard?.(teamId, teamName)}
+                onSessionsDeleted={(sessionIds) => {
+                  for (const id of sessionIds) onSessionDeleted?.(id);
+                  if (sessionIds.length > 0) removeSessions(sessionIds);
+                }}
                 onTeamsChanged={(openSession) => {
                   void loadTeams();
                   void loadSessions(false);
@@ -1235,7 +1242,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             )}
             {explorerOpen && (
               <ToolbarIconButton
-                onClick={() => fileExplorerRef.current?.openUploadPicker()}
+                onClick={() => fileExplorerRef.current?.openUploadPicker("files")}
                 disabled={explorerUploadBusy}
                 title={t("sidebar.uploadFilesTitle")}
                 color="var(--text-dim)"
@@ -1288,6 +1295,8 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                 refreshKey={explorerKey}
                 onAtMention={onAtMention}
                 onAtMentions={onAtMentions}
+                onEntryMoved={onFileEntryMoved}
+                onEntryDeleted={onFileEntryDeleted}
                 onUploadBusyChange={setExplorerUploadBusy}
                 changesCollapsed={changesCollapsed}
                 onChangesCountChange={setChangesCount}

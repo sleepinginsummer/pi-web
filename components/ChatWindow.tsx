@@ -5,15 +5,18 @@ import Image from "next/image";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AgentMessage, AssistantContentBlock, AssistantMessage, BashExecutionMessage, ExtensionUiRequest, SessionInfo, SessionTreeNode, ToolResultMessage, WorktreeInfo, WorktreeState } from "@/lib/types";
-import { normalizeCustomPanelLines, parseAnsiLine } from "@/lib/ansi";
-import { stripAnsi } from "@/lib/ansi";
+import type { FileLinkTarget } from "@/lib/file-links";
+import { normalizeCustomPanelLines, parseAnsiLine, stripAnsi } from "@/lib/ansi";
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
+import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
 import { collapsesProcessDetails, countToolCallBlocks, hasAssistantAnswer, hasAssistantFinalAnswer, getDisplayableAssistantBlocks, isAssistantBodyBlock, isHiddenCustomMessage, getTurnAnchors, hasTurnRef, LIVE_OUTPUT_PREVIEW_LINES, liveOutputPreview } from "@/lib/message-display";
 import { EXTENSION_DIALOG_BASE_WIDTH, fitExtensionDialogWidth } from "@/lib/extension-dialog-fit";
 import { windowOffsetForGroup } from "@/lib/render-window-offset";
 import { getTurnDurationMs } from "@/lib/turn-duration";
 import { compactNotificationText, getAssistantNotificationPreview, NOTIFICATION_TITLE_CHARS } from "@/lib/notification-text";
-import { splitDroppedItems, uploadFiles, type DroppedItem } from "@/lib/file-upload-client";
+import { collectDroppedItems, splitDroppedItems, uploadFiles, type DroppedItem } from "@/lib/file-upload-client";
+import type { SessionReferenceTarget } from "@/lib/session-reference-target";
+import { useSkipOffscreenRows } from "@/hooks/useSkipOffscreenRows";
 import { buildAtMentionText } from "@/lib/file-fuzzy";
 import { resolveUploadTarget } from "@/lib/upload-target-client";
 import { MessageView } from "./MessageView";
@@ -22,9 +25,11 @@ import { selectHasStreamingContent, selectIsStreaming, selectStreamingProcessBlo
 import { MarkdownBody } from "./MarkdownBody";
 import { AskInputFlyout } from "./AskInputFlyout";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
+import { DirectoryPicker } from "./DirectoryPicker";
 import { ChatMinimap, useMessageRefs } from "./ChatMinimap";
 import { ChatScrollFollowButton } from "./ChatScrollFollowButton";
 import { ExtensionStatusBar } from "./ExtensionStatusBar";
+import { TerminalExtraKeys, useTerminalExtraKeysVisible, useTerminalModifiers } from "./TerminalExtraKeys";
 import { DevServersShelf } from "./DevServersShelf";
 import { ComposerContextPill } from "./ComposerContextPill";
 import { WorkspaceHud, type WorkspaceHudSubagentItem } from "./WorkspaceHud";
@@ -75,6 +80,7 @@ import { SessionObserverPanel } from "./SessionObserverPanel";
 import { SESSION_OBSERVER_FEATURE_ENABLED } from "@/lib/session-observer-protocol";
 import { buildQuotedSelection } from "@/lib/quoted-selection";
 import { phaseHint, phaseLabel } from "@/lib/chat-phase-label";
+import { errorMessage } from "@/lib/errors";
 
 const MAX_MOUNTED_HISTORY_GROUPS = 160;
 
@@ -101,7 +107,7 @@ interface Props {
   onSessionCreated?: (session: SessionInfo, options?: { preserveDraft?: boolean }) => void;
   onSessionCreatedInBackground?: (session: SessionInfo) => void;
   onSessionListRefresh?: (request: SessionListRefreshRequest) => void;
-  onSessionForked?: (newSessionId: string) => void;
+  onSessionForked?: (newSessionId: string, session?: SessionInfo) => void;
   /** A subagent's or side chat's tab beside the main chat: the page's global shortcuts stay with the main chat. */
   panel?: boolean;
   modelsRefreshKey?: number;
@@ -118,7 +124,7 @@ interface Props {
   /** Opens Settings on a section: a bare `/mcp` that pi's built-in MCP extension owns opens Settings › MCP. */
   onOpenSettings?: (section: SettingsSection) => void;
   onContextUsageChange?: (usage: { percent: number | null; contextWindow: number; tokens: number | null } | null) => void;
-  onOpenFile?: (filePath: string, page?: number) => void;
+  onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void;
   onNewSessionCwdChange?: (cwd: string) => void;
   onFilesUploaded?: () => void;
   onOpenSubagent?: (sessionId: string, label: string) => void;
@@ -141,6 +147,8 @@ interface Props {
   /** 当前会话家族的子代理与侧聊，用于工作区浮卡展示。 */
   hudSubagents?: WorkspaceHudSubagentItem[];
   onGitBranchChanged?: () => void;
+  /** 团队普通成员等会话完成后不发 pi-web 通知/提示音。 */
+  suppressCompletionNotifications?: boolean;
 }
 
 const CHAT_MINIMAP_WIDTH = 36;
@@ -234,7 +242,6 @@ function getUserInputText(message: AgentMessage): string | null {
   return text.length > 0 ? text : null;
 }
 
-
 const LIVE_PROCESS_ITEM_LIMIT = 3;
 
 function LiveProcessDetailsGroup({ hiddenCount, renderAll, renderRecent, t }: { hiddenCount: number; renderAll: () => ReactNode; renderRecent: () => ReactNode; t: (key: string, params?: Record<string, string | number>) => string }) {
@@ -296,7 +303,7 @@ function LiveProcessDetailsGroup({ hiddenCount, renderAll, renderRecent, t }: { 
   );
 }
 
-export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSession, onDebugSnapshotReaderChange, navigationKey, isNavigationActive, session, observerPanel, mobileOutline, mobileWorkspaceTarget, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, newSessionCwd, newSessionWorktrees, pendingNewSessionControl, onPendingNewSessionEvent, notificationController, onAgentEnd, onSessionEnded, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onShadowMindControlChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onFilesUploaded, onOpenSubagent, onOpenServerPreview, onToolEnd, onNewSessionCwdChange, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, worktreeState, onCreateWorktree, onOpenNewSessionInWorktree, onOpenFileDiff, hudSubagents, onGitBranchChanged }: Props) {
+export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSession, onDebugSnapshotReaderChange, navigationKey, isNavigationActive, session, observerPanel, mobileOutline, mobileWorkspaceTarget, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, newSessionCwd, newSessionWorktrees, pendingNewSessionControl, onPendingNewSessionEvent, notificationController, onAgentEnd, onSessionEnded, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onShadowMindControlChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onFilesUploaded, onOpenSubagent, onOpenServerPreview, onToolEnd, onNewSessionCwdChange, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, worktreeState, onCreateWorktree, onOpenNewSessionInWorktree, onOpenFileDiff, hudSubagents, onGitBranchChanged, suppressCompletionNotifications = false }: Props) {
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
   const [hiddenArtifactIds, setHiddenArtifactIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingWorktreeConfirm, setPendingWorktreeConfirm] = useState<WorktreeInfo | null>(null);
@@ -325,8 +332,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
 
 
   const {
-    loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, historyCursor, streamingStore, hasEarlierMessages, loadingEarlierMessages, earlierPageFailed, earlierTurnCount,
-    agentRunning, bashRunning, pendingBash, modelState, modelActions, missingCwd, isModelScopeActive, allModelList, loadAllModels, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending, refreshTools,
+    loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, liveUserEntryIds, historyCursor, streamingStore, hasEarlierMessages, loadingEarlierMessages, earlierPageFailed, earlierTurnCount,
+    agentRunning, bashRunning, pendingBash, modelState, modelActions, missingCwd, canForkMissingCwd, isModelScopeActive, allModelList, loadAllModels, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending, refreshTools,
     retryInfo, contextUsage, shadowMindEnabled, shadowMindAvailable, shadowMindTogglePending, forkingEntryId,
     isCompacting, compactError, compactResult, sessionStats,
     slashCommands, slashCommandsLoading, queuedMessages,
@@ -335,12 +342,12 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     isNew, creationSettingsLocked, scrollPositionRequest,
     activeToolResults, toolClocks, editEntryId, handleEditContent, cancelEdit, addNotice,
     sessionIdRef,
-    handleSend, handleAbort, startSideChat, handleFork, handleNavigate, loadEarlierMessages, retryEarlierMessages, loadUntilEntryId,
+    handleSend, handleAbort, startSideChat, handleFork, forkIntoCwd, handleNavigate, loadEarlierMessages, retryEarlierMessages, loadUntilEntryId,
     handleCompact, handleQueuedSubmit, handleAbortCompaction, dismissCompactError,
     handleRecallQueue, blockedRecall, handleRecallBlockedQueue,
     externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad,
     handleBuiltinSlashCommand,
-    handleShadowMindToggle, handleToolPresetChange, loadSlashCommands,
+    handleShadowMindToggle, handleToolPresetChange, loadSlashCommands, requestArgumentCompletions,
   } = useAgentSession({
     navigationKey, isNavigationActive, session, newSessionCwd, pendingNewSessionControl, onPendingNewSessionEvent, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, onSessionEnded, onToolEnd: handleChatToolEnd,
     onSideSession, onDebugSnapshotReaderChange, t, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onSessionStatsPanelOpen, onOpenSettings,
@@ -388,8 +395,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     NOTIFICATION_TITLE_CHARS,
   );
   const notificationPreview = getAssistantNotificationPreview(messages);
-  // Subagent runs and side chats finish silently: they owe no sound or notification.
-  const completionNotificationsEnabled = !isHiddenRelation(session?.relation);
+  // Subagent runs, side chats, and non-leader team members finish silently: they owe no sound or notification.
+  const completionNotificationsEnabled = !isHiddenRelation(session?.relation) && !suppressCompletionNotifications;
   useCompletionEffects({
     completion,
     soundEnabled,
@@ -407,6 +414,23 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     if (!agentRunning) return;
     return holdAudio();
   }, [agentRunning, holdAudio]);
+  // The folder picker of the missing-folder banner's Fork, and its refusal.
+  const [forkPickerOpen, setForkPickerOpen] = useState(false);
+  const [forkPickerBusy, setForkPickerBusy] = useState(false);
+  const [forkPickerError, setForkPickerError] = useState<string | null>(null);
+  const openForkPicker = useCallback(() => {
+    setForkPickerError(null);
+    setForkPickerOpen(true);
+  }, []);
+  const handleForkPick = useCallback(async (cwd: string) => {
+    setForkPickerError(null);
+    setForkPickerBusy(true);
+    const error = await forkIntoCwd(cwd);
+    setForkPickerBusy(false);
+    if (error) setForkPickerError(error);
+    else setForkPickerOpen(false);
+  }, [forkIntoCwd]);
+
   const [quotedSelection, setQuotedSelection] = useState<{
     text: string;
     top: number;
@@ -460,8 +484,6 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     });
   }, [quoteInputOpen, quoteSelectionEnabled]);
 
-  // 拖选常在内容列之外起手或松手（行尾空白、滚动条、输入框），移动端长按还会触发 pointercancel；
-  // 去掉起点守卫，统一在抬手时按选区与消息列的交集判定，并在选区清空时收起浮层。
   useEffect(() => {
     if (!quoteSelectionEnabled) return;
     const onPointerUp = (event: PointerEvent) => {
@@ -536,10 +558,6 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const quoteSelectionHere = useCallback(() => {
     if (!quotedSelection) return;
     chatInputRef?.current?.insertQuote(buildQuotedSelection(quotedSelection.text));
-    // No `removeAllRanges()` here: inserting focuses the composer, and that
-    // focus already collapses the page's selection. Calling it afterwards also
-    // clears the composer's own selection and drops its caret to offset 0
-    // (#1319), so the quote would be typed in front of instead of after.
     closeQuotedSelection();
   }, [chatInputRef, closeQuotedSelection, quotedSelection]);
 
@@ -558,7 +576,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       setQuoteError(refusal);
     } catch (error) {
       quoteChatInputRef.current?.prependDraft({ value: prompt, images: [] });
-      setQuoteError(error instanceof Error ? error.message : String(error));
+      setQuoteError(errorMessage(error));
     } finally {
       setQuoteSubmitting(false);
     }
@@ -570,7 +588,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     try {
       refusal = await startSideChat(message);
     } catch (error) {
-      refusal = error instanceof Error ? error.message : String(error);
+      refusal = errorMessage(error);
     }
     if (!refusal) return;
     chatInputRef?.current?.prependDraft({ value: message, images: [] });
@@ -628,6 +646,10 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const endSentinelRef = useRef<HTMLDivElement>(null);
   const historyGroupWindowRef = useRef({ start: 0, end: 0, total: 0, entryGroups: new Map<string, number>() });
   const messageContentRef = useRef<HTMLDivElement | null>(null);
+  // The transcript's rows, each a direct child: the scroll position is kept by
+  // one of them, and rows far off screen skip layout (useSkipOffscreenRows).
+  const transcriptRowsRef = useRef<HTMLElement | null>(null);
+  const attachTranscriptRows = useSkipOffscreenRows(transcriptRowsRef);
   const prevScrollDistanceRef = useRef<number | null>(null);
   const [searchLoading, setSearchLoading] = useState(false);
   const searchTargetRef = useRef(searchTarget);
@@ -649,7 +671,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     const sessionId = sessionIdRef.current;
     const onScrollPositionChange = onScrollPositionChangeRef.current;
     const container = scrollContainerRef.current;
-    const content = messageContentRef.current;
+    // 消息行位于独立的离屏渲染容器内，外层 content 还包含分页哨兵，不能按它的直接子节点取锚点。
+    const content = transcriptRowsRef.current;
     if (!sessionId || !onScrollPositionChange || !container || !content || pendingScrollRestoreRef.current) return;
     // 旧历史虚拟窗口的 DOM 底部不等于整段会话末尾，不能覆盖阅读锚点。
     const renderWindowAtTail = historyGroupWindowRef.current.end >= historyGroupWindowRef.current.total;
@@ -743,7 +766,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
 
   useLayoutEffect(() => {
     const position = pendingScrollRestore;
-    const content = messageContentRef.current;
+    const content = transcriptRowsRef.current;
     if (!position || !content || searchTarget || restoreAnchorReadyFor !== position) return;
     // 一条消息可能拆成多个并列正文节点，entryId 相同但折叠后的片段位置不同。
     const element = findChatScrollRestoreTarget(Array.from(content.children).flatMap((candidate) => (
@@ -915,11 +938,16 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   // @mention the agent can read from disk. The composer's attach button takes
   // the same path, and it no longer needs a session cwd, so it works on phones
   // and before the first project is chosen.
-  const uploadDroppedFiles = useCallback(async (files: File[]) => {
-    addNotice({ type: "info", message: t("chat.dropUploading", { count: files.length }) });
+  const uploadDroppedItems = useCallback(async (dropped: readonly DroppedItem[]) => {
+    const { items, failed } = await collectDroppedItems(dropped);
+    for (const failure of failed) {
+      addNotice({ type: "error", message: t("chat.dropFailed", { message: `${failure.name}: ${failure.error}` }) });
+    }
+    if (items.length === 0) return;
+    addNotice({ type: "info", message: t("chat.dropUploading", { count: items.length }) });
     try {
       const directory = await resolveUploadTarget();
-      const { status, data } = await uploadFiles(directory, files, "rename");
+      const { status, data } = await uploadFiles(directory, items, "rename");
       if (status !== 200 && status !== 207) throw new Error(data.error ?? `HTTP ${status}`);
       const paths = data.paths ?? [];
       // 服务端给了绝对路径（重名时名字可能已经变成 "x (1).pdf"），带空格的加引号。
@@ -933,18 +961,26 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
         addNotice({ type: "error", message: t("chat.dropFailed", { message: `${failure.name}: ${failure.error}` }) });
       }
     } catch (uploadError) {
-      addNotice({ type: "error", message: t("chat.dropFailed", { message: uploadError instanceof Error ? uploadError.message : String(uploadError) }) });
+      addNotice({ type: "error", message: t("chat.dropFailed", { message: errorMessage(uploadError) }) });
     }
   }, [addNotice, chatInputRef, onFilesUploaded, t]);
 
-  const onDrop = useCallback((items: DroppedItem[]) => {
-    const { images, files, folders } = splitDroppedItems(items);
-    if (images.length > 0) chatInputRef?.current?.addImages(images);
-    if (folders.length > 0) {
-      addNotice({ type: "warning", message: t("chat.dropFoldersUnsupported", { names: folders.join(", ") }) });
+  const onDrop = useCallback((items: DroppedItem[], session?: SessionReferenceTarget, mention?: string) => {
+    // A dragged session row quotes it: it joins the composer as a chip and its
+    // token is written when the message is sent (#1716).
+    if (session) {
+      chatInputRef?.current?.addSessionReference(session);
+      return;
     }
-    if (files.length > 0) void uploadDroppedFiles(files);
-  }, [addNotice, chatInputRef, t, uploadDroppedFiles]);
+    // A dragged explorer row: its @ mention, as the row's Mention button inserts it.
+    if (mention) {
+      chatInputRef?.current?.insertText(mention);
+      return;
+    }
+    const { images, uploads } = splitDroppedItems(items);
+    if (images.length > 0) chatInputRef?.current?.addImages(images);
+    if (uploads.length > 0) void uploadDroppedItems(uploads);
+  }, [chatInputRef, uploadDroppedItems]);
 
   const onAttachFiles = useCallback((files: File[]) => {
     onDrop(files.map((file) => ({ kind: "file", file })));
@@ -1286,6 +1322,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       modelState={modelState}
       modelActions={modelActions}
       missingCwd={missingCwd}
+      onForkMissingCwd={canForkMissingCwd ? openForkPicker : undefined}
       allModelList={allModelList}
       onLoadAllModels={isModelScopeActive ? loadAllModels : undefined}
       contextUsage={contextUsage}
@@ -1311,6 +1348,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       slashCommands={slashCommands}
       slashCommandsLoading={slashCommandsLoading}
       onLoadSlashCommands={loadSlashCommands}
+      onGetArgumentCompletions={requestArgumentCompletions}
       extensionUiOpen={Boolean(extensionDialog || extensionCustomUi)}
       onBuiltinCommand={handleBuiltinSlashCommand}
       soundEnabled={soundEnabled}
@@ -1609,7 +1647,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 const msg = options.messageOverride ?? messages[idx];
                 if (msg.role === "custom" && msg.customType === SIDE_BOUNDARY_MESSAGE_TYPE) return <SideChatDivider key="side-chat-divider" />;
                 if (isHiddenCustomMessage(msg)) return null;
-                // pi's showCacheMissNotices (#1265): read from the stored message, not a turn view's copy.
+                // pi's notices.* (#1265): read from the stored message, not a turn view's copy.
                 const notices = options.withNotices === false ? [] : getTranscriptNotices(messages[idx]);
                 const isVisible = hasTurnRef(msg, turnAnchors[idx]);
                 const currentRefIdx = visibleRefIndexByMessage.get(idx);
@@ -1622,6 +1660,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   showTimestamp = false;
                 }
                 if (options.showTimestamp !== undefined) showTimestamp = options.showTimestamp;
+                // A prompt sent during the run: its entry id, for New session only (#1746).
+                const liveEntryId = entryIds[idx] === undefined ? liveUserEntryIds.get(messages[idx]) : undefined;
                 const view = (
                   <MessageView
                     key={`${keyPrefix}-view-${messageKey}`}
@@ -1636,8 +1676,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     searchBlockIndex={pendingSearchScroll && entryIds[idx] === pendingSearchScroll.entryId
                       ? pendingSearchScroll.blockIndex
                       : undefined}
-                    onFork={isNew || !entryIds[idx] || bashRunning ? undefined : handleFork}
-                    forking={forkingEntryId === entryIds[idx]}
+                    onFork={isNew || !(entryIds[idx] ?? liveEntryId) || bashRunning ? undefined : handleFork}
+                    forkEntryId={liveEntryId}
+                    forking={forkingEntryId === (entryIds[idx] ?? liveEntryId)}
                     onEditContent={sessionBusy ? undefined : handleEditContent}
                     onCancelEdit={cancelEdit}
                     isEditing={editEntryId === entryIds[idx]}
@@ -2065,7 +2106,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                            : t("chat.loadEarlier", { count: boundedStartIndex })}
                     </div>
                   )}
-                  {groups.slice(boundedStartIndex, endIndex).map(renderGroup)}
+                  <div ref={attachTranscriptRows} className="transcript-rows">
+                    {groups.slice(boundedStartIndex, endIndex).map(renderGroup)}
+                  </div>
                   {endIndex < groups.length && <div ref={endSentinelRef} className="py-3 text-center text-xs text-text-muted">{t("chat.jumpToLatest")}</div>}
                   {liveTailStartIndex === null && endIndex === groups.length && renderStreamingMessage()}
                 </>
@@ -2257,6 +2300,17 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       />
       </>
       )}
+      {forkPickerOpen && (
+        <DirectoryPicker
+          busy={forkPickerBusy}
+          error={forkPickerError}
+          onCancel={() => {
+            setForkPickerOpen(false);
+            setForkPickerError(null);
+          }}
+          onSelect={(path) => void handleForkPick(path)}
+        />
+      )}
     </div>
   );
 });
@@ -2264,7 +2318,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
 function SideChatDivider() {
   const { t } = useI18n();
   return (
-    <div role="separator" className="my-4 flex items-center gap-3 text-xs" style={{ color: "var(--text-dim)" }}>
+    // Bottom margin only: the row above keeps its own gap (useSkipOffscreenRows).
+    <div role="separator" className="mb-4 flex items-center gap-3 text-xs" style={{ color: "var(--text-dim)" }}>
       <span className="h-px flex-1" style={{ background: "var(--border)" }} />
       <span>{t("sideChat.divider")}</span>
       <span className="h-px flex-1" style={{ background: "var(--border)" }} />
@@ -2661,6 +2716,14 @@ function ExtensionCustomPanel({
   const [collapsed, setCollapsed] = useState(false);
   const displayLines = normalizeCustomPanelLines(request.lines);
   const summary = displayLines.map(stripAnsi).find((line) => line.trim())?.trim();
+  // A phone's soft keyboard has no arrows or Esc, which most panels navigate with.
+  // The panel is keyed by its request, so a pending CTRL or ALT ends with it.
+  const showExtraKeys = useTerminalExtraKeysVisible();
+  const { modifiers, consumeModifiers, toggleModifier } = useTerminalModifiers();
+  const sendTyped = (data: string) => onInput(request, applyTerminalModifiers(data, consumeModifiers()));
+  // pi's TUI never turns on application cursor mode, so the terminal it runs in sends
+  // CSI arrows (`ESC [ A`), as a hardware arrow key does here (toTerminalKeyData).
+  const sendExtraKey = (key: TerminalExtraKey) => onInput(request, terminalExtraKeySequence(key, consumeModifiers(), false));
 
   useEffect(() => {
     if (!collapsed) inputRef.current?.focus();
@@ -2720,6 +2783,7 @@ function ExtensionCustomPanel({
       ) : (
       <div
         role="dialog"
+        className="extension-custom-panel"
         onClick={(event) => {
           if (!(event.target as HTMLElement).closest("button")) inputRef.current?.focus();
         }}
@@ -2755,13 +2819,13 @@ function ExtensionCustomPanel({
             if (!data) return;
             event.preventDefault();
             event.stopPropagation();
-            onInput(request, data);
+            sendTyped(data);
           }}
           onInput={(event) => {
             if (composingRef.current || event.nativeEvent.isComposing) return;
             const text = event.currentTarget.value;
             event.currentTarget.value = "";
-            if (text) onInput(request, text);
+            if (text) sendTyped(text);
           }}
           onCompositionStart={() => {
             composingRef.current = true;
@@ -2772,13 +2836,13 @@ function ExtensionCustomPanel({
             queueMicrotask(() => {
               const text = input.value;
               input.value = "";
-              if (text) onInput(request, text);
+              if (text) sendTyped(text);
             });
           }}
           onPaste={(event) => {
             event.preventDefault();
             const text = event.clipboardData.getData("text");
-            if (text) onInput(request, asBracketedPaste(text));
+            if (text) sendTyped(asBracketedPaste(text));
           }}
           style={{
             position: "absolute",
@@ -2854,6 +2918,7 @@ function ExtensionCustomPanel({
             </Fragment>
           ))}
         </pre>
+        {showExtraKeys && <TerminalExtraKeys modifiers={modifiers} onKey={sendExtraKey} onToggleModifier={toggleModifier} />}
       </div>
       )}
     </div>

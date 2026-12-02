@@ -6,6 +6,7 @@ import type { ToolClocks } from "@/lib/tool-clock";
 import { selectStreamingMessage, useStreamingSelector } from "@/hooks/useStreamingSelector";
 import type { StreamingStore } from "@/lib/streaming-message";
 import type { ToolResultMessage } from "@/lib/types";
+import type { FileLinkTarget } from "@/lib/file-links";
 
 /** 只让当前回复订阅正文；滚动跟随仍由 fork 的 useChatScrollFollow 管理。 */
 export const StreamingReply = memo(function StreamingReply({
@@ -18,7 +19,7 @@ export const StreamingReply = memo(function StreamingReply({
   modelNames: Record<string, string>;
   cwd?: string;
   sessionId?: string;
-  onOpenFile?: (filePath: string, page?: number) => void;
+  onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void;
   onOpenSubagent?: (sessionId: string, label: string) => void;
   hiddenProcessBlockCount?: number;
 }) {

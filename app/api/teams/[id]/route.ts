@@ -82,12 +82,23 @@ export async function POST(req: Request, context: { params: Promise<{ id: string
   }
 }
 
-export async function DELETE(_req: Request, context: { params: Promise<{ id: string }> }) {
+export async function DELETE(req: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const { id } = await context.params;
-    const removed = await disbandTeamWithCleanup(id);
-    if (!removed) return NextResponse.json({ error: "团队不存在" }, { status: 404 });
-    return NextResponse.json({ deleted: true, id });
+    const mode = new URL(req.url).searchParams.get("mode") ?? "keep";
+    if (mode !== "keep" && mode !== "archive" && mode !== "permanent") {
+      return NextResponse.json({ error: `无效的解散模式: ${mode}` }, { status: 400 });
+    }
+    const result = await disbandTeamWithCleanup(id, { sessionAction: mode });
+    if (!result) return NextResponse.json({ error: "团队不存在" }, { status: 404 });
+    return NextResponse.json({
+      deleted: true,
+      id,
+      mode,
+      sessionIds: result.succeededSessionIds,
+      failedSessions: result.failedSessions,
+      ...(result.failedSessions.length > 0 ? { partialFailure: true } : {}),
+    });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : String(error) },

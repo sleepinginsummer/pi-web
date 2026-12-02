@@ -1,8 +1,13 @@
-import { configureHttpDispatcher, readHttpIdleTimeoutMs } from "@/lib/http-dispatcher";
+import { configureHttpDispatcherFromSettings } from "@/lib/http-dispatcher";
 import { closeAllAgentEventStreams } from "@/lib/agent-event-stream";
 import { applyCodemodeWorkerDefault } from "@/lib/codemode-workers";
+import { exitWithLauncher, ignoreClosedOutput } from "@/lib/server-process";
 
 export async function registerNodeInstrumentation(): Promise<void> {
+  // Before anything else: a dead stdout or stderr must not become an
+  // uncaughtException loop, and a server whose launcher is gone shuts down.
+  ignoreClosedOutput();
+  exitWithLauncher();
   // Before any session can run a codemode script (lib/codemode-workers.ts).
   applyCodemodeWorkerDefault();
 
@@ -10,7 +15,7 @@ export async function registerNodeInstrumentation(): Promise<void> {
   // body/header timeouts, so a Web UI session gets the timeout the user
   // configured. Without it the built-in five minutes aborts a provider stream
   // that stays quiet for longer, which a CLI session tolerates.
-  configureHttpDispatcher(readHttpIdleTimeoutMs());
+  configureHttpDispatcherFromSettings();
 
   try {
     const { recoverTeamRebuildCommits } = await import("@/lib/teams");

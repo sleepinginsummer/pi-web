@@ -5,6 +5,7 @@ import { getFileIcon } from "./FileIcons";
 import { useHorizontalStrip } from "@/hooks/useHorizontalStrip";
 import { useI18n } from "@/hooks/useI18n";
 import type { FileTab } from "@/lib/file-panel-model";
+import type { FileLineRange } from "@/lib/file-links";
 import type { FileViewerDisplayMode, FileViewerState } from "@/lib/file-viewer-state";
 
 export type Tab = FileTab & {
@@ -14,6 +15,8 @@ export type Tab = FileTab & {
   initialDisplayMode?: FileViewerDisplayMode;
   /** PDF 页码由链接的 #page=N 指定。 */
   page?: number;
+  /** Lines requested by the link that opened this tab (`:42`, `:10-20`); dropped once its viewer reports. */
+  lines?: FileLineRange;
   viewerState?: FileViewerState;
   viewerRevision?: number;
 };

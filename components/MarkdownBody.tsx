@@ -4,13 +4,15 @@ import { Children, cloneElement, createContext, isValidElement, memo, useCallbac
 import ReactMarkdown, { type Components, type ExtraProps, type Options as ReactMarkdownOptions } from "react-markdown";
 import { useI18n } from "@/hooks/useI18n";
 import { copyText } from "@/lib/clipboard";
-import { parsePdfPageFragment, resolveLocalFileHref, shouldOpenLocalFileInApp } from "@/lib/file-links";
+import { resolveLocalFileHref, resolveLocalFileLink, shouldOpenLocalFileInApp, type FileLinkTarget } from "@/lib/file-links";
 import { encodeFilePathForApi } from "@/lib/file-paths";
 import { isAudioPath, isVideoPath } from "@/lib/file-types";
 import { markdownTextLayoutRemarkPlugins, isExternalMarkdownHref, jumpToMarkdownFragment, markdownAppUrlTransform, markdownDocumentRehypePlugins, markdownRehypePlugins, markdownRemarkPlugins, markdownUrlTransform, markdownUserRemarkPlugins, normalizeDisplayMath, remarkAnswerHeadingMarkers } from "@/lib/markdown";
 import { splitStreamingMarkdown } from "@/lib/streaming-markdown-blocks";
+import { isPlantUmlLang } from "@/lib/plantuml";
 import { ImagePreview } from "./ImagePreview";
 import { MermaidBlock, CodeBlock } from "./MermaidBlock";
+import { PlantUmlBlock } from "./PlantUmlBlock";
 import { SvgBlock } from "./SvgBlock";
 
 const MarkdownLinkContext = createContext(false);
@@ -22,6 +24,7 @@ function renderCodeBlock(raw: string, lang: string, isStreaming?: boolean) {
   const code = raw.replace(/\n$/, "");
   if (lang === "mermaid") return <MermaidBlock code={code} isStreaming={isStreaming} defaultPreview />;
   if (lang === "svg") return <SvgBlock code={code} isStreaming={isStreaming} />;
+  if (isPlantUmlLang(lang)) return <PlantUmlBlock code={code} lang={lang} isStreaming={isStreaming} />;
   return <CodeBlock code={code} lang={lang} isStreaming={isStreaming} />;
 }
 
@@ -48,7 +51,7 @@ interface MarkdownBodyProps {
   isStreaming?: boolean;
   cwd?: string;
   sessionId?: string;
-  onOpenFile?: (filePath: string, page?: number) => void;
+  onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void;
   /** A document reader's own links: relative paths and `#headings` stay in the reader. */
   onNavigateLink?: (href: string) => void;
   /** Text the user typed: every line ending is a line break and raw HTML shows as text, as in pi's TUI. */
@@ -157,8 +160,8 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
   const onOpenFileRef = useRef(onOpenFile);
   onOpenFileRef.current = onOpenFile;
   const hasOnOpenFile = Boolean(onOpenFile);
-  const openFile = useCallback((filePath: string, page?: number) => {
-    onOpenFileRef.current?.(filePath, page);
+  const openFile = useCallback((filePath: string, target?: FileLinkTarget | number) => {
+    onOpenFileRef.current?.(filePath, target);
   }, []);
   const onNavigateLinkRef = useRef(onNavigateLink);
   onNavigateLinkRef.current = onNavigateLink;
@@ -224,8 +227,8 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
           </MarkdownLinkContext.Provider>
         );
       }
-      const filePath = hasOnOpenFile ? resolveLocalFileHref(href, cwd) : null;
-      if (!filePath || !hasOnOpenFile) {
+      const fileLink = hasOnOpenFile ? resolveLocalFileLink(href, cwd) : null;
+      if (!fileLink || !hasOnOpenFile) {
         return (
           <MarkdownLinkContext.Provider value={true}>
             <a href={href} {...props} target="_blank" rel="noopener noreferrer">
@@ -240,7 +243,7 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
         const target = event.currentTarget.getAttribute("target");
         if (target && target !== "_self") return;
         event.preventDefault();
-        openFile(filePath, parsePdfPageFragment(href) ?? undefined);
+        openFile(fileLink.path, fileLink.target);
       };
 
       return (

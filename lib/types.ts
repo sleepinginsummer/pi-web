@@ -132,6 +132,8 @@ export interface BashExecutionMessage {
   fullOutputPath?: string;
   deferredOutputUrl?: string;
   originalOutputBytes?: number;
+  /** Why a truncated output could not be saved to a temp file (pi 1.6.1). */
+  fullOutputError?: string;
   excludeFromContext?: boolean;
   timestamp?: number;
   toolTiming?: ToolTimingInfo;

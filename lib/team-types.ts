@@ -38,6 +38,12 @@ export interface TeamMember {
   cwd: string;
   createdAt: number;
   lastActivity?: TeamMemberActivity;
+  /** 被 Leader 暂停时为 true；暂停期间拦截团队自动唤醒，需 Leader 恢复。 */
+  paused?: boolean;
+  /** 暂停时间（毫秒）。 */
+  pausedAt?: number;
+  /** 可选暂停原因，用于提示 Leader 与队友。 */
+  pausedReason?: string;
 }
 
 export const TEAM_CARD_STATUSES = ["todo", "doing", "review", "done", "blocked"] as const;

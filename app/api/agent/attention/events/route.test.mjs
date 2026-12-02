@@ -20,5 +20,6 @@ test("global attention stream forwards normalized attention events from every RP
 
 test("attention notification hook subscribes independently of the selected session", () => {
   assert.match(hookSource, /createStreamSource\("\/api\/agent\/attention\/events"\)/);
-  assert.match(hookSource, /notifySessionRef\.current\(title, body, event\.sessionId\)/);
+  assert.ok(/notifySessionRef\.current\(\s*title,\s*body,\s*event\.sessionId,/.test(hookSource), "全局关注通知应保留标题、正文和来源会话");
+  assert.ok(/event\.kind === "notify" \? \{ showWhenActive: true \} : undefined/.test(hookSource), "Leader 主动通知应允许在当前会话显示");
 });

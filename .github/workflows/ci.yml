@@ -17,8 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22.19.0
           cache: npm
@@ -31,23 +31,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22.19.0
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: node --experimental-strip-types --test e2e/html-preview-auth.test.mjs
-      - name: 验证移动端布局与工具计时
-        run: node --experimental-strip-types --test e2e/mobile-controls-menu.test.mjs e2e/team-role-presets.test.mjs e2e/tool-timing-layout.test.mjs
+      - name: 验证移动端布局、终端回放与工具计时
+        run: node --experimental-strip-types --test e2e/mobile-controls-menu.test.mjs e2e/team-role-presets.test.mjs e2e/tool-timing-layout.test.mjs e2e/terminal-replay.test.mjs
         env:
           NODE_ENV: development
       - run: npm run build
       - run: npm run test:e2e
         env:
           E2E_SERVER_MODE: start
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: e2e-failure

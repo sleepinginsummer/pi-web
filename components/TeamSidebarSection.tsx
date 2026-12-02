@@ -1,11 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { DEFAULT_TEAM_LEADER_PROMPT, type Team, type TeamMember } from "@/lib/team-types";
 import type { TeamRolePreset } from "@/lib/team-role-presets";
 import { THINKING_LEVELS } from "@/lib/thinking-levels";
+import type { SessionInfo } from "@/lib/types";
 import { DirectoryPicker } from "./DirectoryPicker";
+import { lookupModelDisplayName, ModelBrandIcon, useResolvedModelBrandIcon } from "./ModelBrandIcon";
+import { AwaitingInputSessionIndicator, RunningSessionIndicator, UnreadSessionIndicator } from "./SessionItem";
 import { TeamDirectoryLabel } from "./TeamDirectoryLabel";
 
 interface ModelOption {
@@ -17,6 +20,7 @@ interface ModelOption {
 
 interface Props {
   teams: Team[];
+  sessions?: readonly SessionInfo[];
   selectedSessionId: string | null;
   runningSessionIds: ReadonlySet<string>;
   awaitingInputSessionIds: ReadonlySet<string>;
@@ -25,6 +29,7 @@ interface Props {
   onSelectMemberSession: (sessionId: string, cwd: string) => void;
   onOpenBoard: (teamId: string, teamName: string) => void;
   onTeamsChanged: (openSession?: { sessionId: string; cwd: string }) => void;
+  onSessionsDeleted?: (sessionIds: string[]) => void;
 }
 
 const INPUT_STYLE: React.CSSProperties = {
@@ -93,8 +98,136 @@ function useAvailableModels(enabled: boolean, cwd: string, refreshNonce = 0): Mo
   return models;
 }
 
+function TeamMemberRow({
+  member,
+  sessionModel,
+  active,
+  awaiting,
+  running,
+  unread,
+  archiveLabel,
+  onSelect,
+  onArchive,
+}: {
+  member: TeamMember;
+  sessionModel?: SessionInfo["model"];
+  active: boolean;
+  awaiting: boolean;
+  running: boolean;
+  unread: boolean;
+  archiveLabel: string;
+  onSelect: () => void;
+  onArchive: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const modelBrandIcon = useResolvedModelBrandIcon(sessionModel);
+  const modelTooltip = sessionModel
+    ? (() => {
+        const displayName = lookupModelDisplayName(sessionModel.provider, sessionModel.modelId);
+        const label = displayName ?? `${sessionModel.provider} / ${sessionModel.modelId}`;
+        return modelBrandIcon?.vendor ? `${modelBrandIcon.vendor} · ${label}` : label;
+      })()
+    : undefined;
+
+  return (
+    <div
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      style={{
+        display: "flex",
+        alignItems: "center",
+        borderRadius: 6,
+        background: active ? "var(--bg-active, rgba(128,128,128,0.16))" : "transparent",
+      }}
+    >
+      <button
+        type="button"
+        onClick={onSelect}
+        title={member.cwd}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 6,
+          flex: 1,
+          minWidth: 0,
+          padding: "5px 6px 5px 8px",
+          borderRadius: 6,
+          border: "none",
+          background: "transparent",
+          color: active ? "var(--text)" : "var(--text-muted)",
+          cursor: "pointer",
+          textAlign: "left",
+          fontSize: 12,
+        }}
+      >
+        {modelBrandIcon && <ModelBrandIcon resolved={modelBrandIcon} size={14} title={modelTooltip} />}
+        {member.role === "leader" && (
+          <span style={{ width: 12, textAlign: "center", flexShrink: 0, fontSize: 11, color: "#eab308" }} aria-hidden="true">
+            ★
+          </span>
+        )}
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: active ? 500 : 400 }}>
+          {member.name}
+        </span>
+        {member.title && (
+          <span style={{ fontSize: 10, color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
+            {member.title}
+          </span>
+        )}
+        {!member.title && <span style={{ flex: 1 }} />}
+        {member.paused ? (
+          <span
+            title={member.pausedReason ? `已暂停：${member.pausedReason}` : "已暂停"}
+            style={{ fontSize: 10, color: "var(--text-dim)", flexShrink: 0 }}
+          >
+            ⏸
+          </span>
+        ) : awaiting ? (
+          <AwaitingInputSessionIndicator />
+        ) : running ? (
+          <RunningSessionIndicator />
+        ) : unread ? (
+          <UnreadSessionIndicator />
+        ) : null}
+      </button>
+      <button
+        type="button"
+        aria-label={`${archiveLabel} ${member.name}`}
+        title={archiveLabel}
+        onClick={(e) => {
+          e.stopPropagation();
+          onArchive();
+        }}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          width: 22,
+          height: 22,
+          marginRight: 2,
+          borderRadius: 4,
+          border: "none",
+          background: "transparent",
+          color: "var(--text-dim)",
+          cursor: "pointer",
+          flexShrink: 0,
+          opacity: hovered || active ? 0.85 : 0,
+          transition: "opacity 0.12s",
+        }}
+      >
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="3" rx="0.8" />
+          <path d="M3.2 5.5v7.2a1 1 0 0 0 1 1h7.6a1 1 0 0 0 1-1V5.5" />
+          <path d="M6.5 9h3" />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
 export function TeamSidebarSection({
   teams,
+  sessions,
   selectedSessionId,
   runningSessionIds,
   awaitingInputSessionIds,
@@ -103,8 +236,17 @@ export function TeamSidebarSection({
   onSelectMemberSession,
   onOpenBoard,
   onTeamsChanged,
+  onSessionsDeleted,
 }: Props) {
   const { t } = useI18n();
+  const sessionModelById = useMemo(() => {
+    const map = new Map<string, SessionInfo["model"]>();
+    if (!sessions) return map;
+    for (const session of sessions) {
+      if (session.model) map.set(session.id, session.model);
+    }
+    return map;
+  }, [sessions]);
   const [collapsedTeamIds, setCollapsedTeamIds] = useState<Set<string>>(new Set());
   const [createOpen, setCreateOpen] = useState(false);
   const [editTeam, setEditTeam] = useState<Team | null>(null);
@@ -113,6 +255,14 @@ export function TeamSidebarSection({
   const [addMemberTeam, setAddMemberTeam] = useState<Team | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Team | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [disbandFailures, setDisbandFailures] = useState<{
+    mode: "archive" | "permanent";
+    items: Array<{ sessionId: string; memberId: string; memberName: string; error: string }>;
+  } | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<{ team: Team; member: TeamMember } | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
 
   const toggleTeamCollapsed = useCallback((teamId: string) => {
     setCollapsedTeamIds((prev) => {
@@ -123,19 +273,114 @@ export function TeamSidebarSection({
     });
   }, []);
 
-  const handleConfirmDelete = useCallback(async () => {
+  const handleConfirmDelete = useCallback(async (mode: "archive" | "permanent") => {
     if (!deleteTarget || deleteBusy) return;
     setDeleteBusy(true);
+    setDeleteError(null);
     try {
-      const res = await fetch(`/api/teams/${encodeURIComponent(deleteTarget.id)}`, { method: "DELETE" });
-      if (res.ok) {
+      const res = await fetch(
+        `/api/teams/${encodeURIComponent(deleteTarget.id)}?mode=${encodeURIComponent(mode)}`,
+        { method: "DELETE" },
+      );
+      const data = await res.json().catch(() => ({})) as {
+        error?: string;
+        sessionIds?: string[];
+        failedSessions?: Array<{ sessionId: string; memberId: string; memberName: string; error: string }>;
+      };
+      if (!res.ok) {
+        setDeleteError(data.error ?? `HTTP ${res.status}`);
+        return;
+      }
+      const succeededIds = Array.isArray(data.sessionIds) ? data.sessionIds : [];
+      const failed = Array.isArray(data.failedSessions) ? data.failedSessions : [];
+      if (succeededIds.length > 0) onSessionsDeleted?.(succeededIds);
+      onTeamsChanged();
+      if (failed.length > 0) {
+        setDisbandFailures({ mode, items: failed });
+      } else {
         setDeleteTarget(null);
+        setDisbandFailures(null);
+      }
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeleteBusy(false);
+    }
+  }, [deleteBusy, deleteTarget, onSessionsDeleted, onTeamsChanged]);
+
+  const handleRetryDisbandFailures = useCallback(async () => {
+    if (!disbandFailures || deleteBusy) return;
+    setDeleteBusy(true);
+    setDeleteError(null);
+    const { mode, items } = disbandFailures;
+    const succeeded: string[] = [];
+    const remaining: typeof items = [];
+    try {
+      for (const item of items) {
+        try {
+          const res = await fetch(
+            `/api/sessions/${encodeURIComponent(item.sessionId)}?mode=${encodeURIComponent(mode)}`,
+            { method: "DELETE" },
+          );
+          if (res.ok || res.status === 404) {
+            succeeded.push(item.sessionId);
+          } else {
+            const data = await res.json().catch(() => ({})) as { error?: string };
+            remaining.push({ ...item, error: data.error ?? `HTTP ${res.status}` });
+          }
+        } catch (error) {
+          remaining.push({ ...item, error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      if (succeeded.length > 0) {
+        onSessionsDeleted?.(succeeded);
         onTeamsChanged();
+      }
+      if (remaining.length === 0) {
+        setDisbandFailures(null);
+        setDeleteTarget(null);
+      } else {
+        setDisbandFailures({ mode, items: remaining });
       }
     } finally {
       setDeleteBusy(false);
     }
-  }, [deleteBusy, deleteTarget, onTeamsChanged]);
+  }, [deleteBusy, disbandFailures, onSessionsDeleted, onTeamsChanged]);
+
+  const handleConfirmArchiveMember = useCallback(async () => {
+    if (!archiveTarget || archiveBusy) return;
+    setArchiveBusy(true);
+    setArchiveError(null);
+    try {
+      const { team, member } = archiveTarget;
+      const res = await fetch(
+        `/api/teams/${encodeURIComponent(team.id)}/members/${encodeURIComponent(member.id)}?mode=archive`,
+        { method: "DELETE" },
+      );
+      const data = await res.json().catch(() => ({})) as {
+        error?: string;
+        archivedSessionId?: string;
+        replacementMember?: TeamMember;
+      };
+      if (!res.ok) {
+        setArchiveError(data.error ?? `HTTP ${res.status}`);
+        return;
+      }
+      const archivedId = data.archivedSessionId ?? member.sessionId;
+      const wasSelected = selectedSessionId === archivedId;
+      setArchiveTarget(null);
+      onSessionsDeleted?.([archivedId]);
+      if (data.replacementMember && wasSelected) {
+        onTeamsChanged({ sessionId: data.replacementMember.sessionId, cwd: data.replacementMember.cwd });
+      } else {
+        onTeamsChanged();
+      }
+    } catch (error) {
+      setArchiveError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setArchiveBusy(false);
+    }
+  }, [archiveBusy, archiveTarget, onSessionsDeleted, onTeamsChanged, selectedSessionId]);
 
   return (
     <section data-teams-section style={{ padding: "6px 6px 8px", borderBottom: "1px solid var(--border)" }}>
@@ -256,7 +501,7 @@ export function TeamSidebarSection({
                     <button type="button" aria-label={t("teams.addMember")} title={t("teams.addMember")} onClick={() => setAddMemberTeam(team)} style={{ border: "none", background: "transparent", color: "var(--text-muted)", cursor: "pointer", padding: "2px 4px", fontSize: 11, whiteSpace: "nowrap" }}>
                       {t("teams.addMember")}
                     </button>
-                    <button type="button" aria-label={t("teams.delete")} title={t("teams.delete")} onClick={() => setDeleteTarget(team)} style={{ border: "none", background: "transparent", color: "var(--text-dim)", cursor: "pointer", padding: "2px 4px", fontSize: 11, whiteSpace: "nowrap" }}>
+                    <button type="button" aria-label={t("teams.delete")} title={t("teams.delete")} onClick={() => { setDeleteError(null); setDisbandFailures(null); setDeleteTarget(team); }} style={{ border: "none", background: "transparent", color: "var(--text-dim)", cursor: "pointer", padding: "2px 4px", fontSize: 11, whiteSpace: "nowrap" }}>
                       {t("teams.delete")}
                     </button>
                   </div>
@@ -264,58 +509,23 @@ export function TeamSidebarSection({
 
                 {!collapsed && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 1, paddingLeft: 14 }}>
-                    {sortedMembers.map((member) => {
-                      const active = member.sessionId === selectedSessionId;
-                      const awaiting = awaitingInputSessionIds.has(member.sessionId);
-                      const running = runningSessionIds.has(member.sessionId);
-                      const unread = unreadSessionIds.has(member.sessionId);
-                      return (
-                        <button
-                          key={member.id}
-                          type="button"
-                          onClick={() => onSelectMemberSession(member.sessionId, member.cwd)}
-                          title={member.cwd}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 6,
-                            width: "100%",
-                            padding: "5px 8px",
-                            borderRadius: 6,
-                            border: "none",
-                            background: active ? "var(--bg-active, rgba(128,128,128,0.16))" : "transparent",
-                            color: active ? "var(--text)" : "var(--text-muted)",
-                            cursor: "pointer",
-                            textAlign: "left",
-                            fontSize: 12,
-                          }}
-                        >
-                          <span style={{ width: 12, textAlign: "center", flexShrink: 0, fontSize: 11, color: member.role === "leader" ? "#eab308" : "var(--text-dim)" }}>
-                            {member.role === "leader" ? "★" : "·"}
-                          </span>
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: active ? 500 : 400 }}>
-                            {member.name}
-                          </span>
-                          {member.title && (
-                            <span style={{ fontSize: 10, color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
-                              {member.title}
-                            </span>
-                          )}
-                          {!member.title && <span style={{ flex: 1 }} />}
-                          {(awaiting || running || unread) && (
-                            <span
-                              style={{
-                                width: 7,
-                                height: 7,
-                                borderRadius: "50%",
-                                flexShrink: 0,
-                                background: awaiting ? "#f59e0b" : running ? "#22c55e" : "var(--accent, #3b82f6)",
-                              }}
-                            />
-                          )}
-                        </button>
-                      );
-                    })}
+                    {sortedMembers.map((member) => (
+                      <TeamMemberRow
+                        key={member.id}
+                        member={member}
+                        sessionModel={sessionModelById.get(member.sessionId)}
+                        active={member.sessionId === selectedSessionId}
+                        awaiting={awaitingInputSessionIds.has(member.sessionId)}
+                        running={runningSessionIds.has(member.sessionId)}
+                        unread={unreadSessionIds.has(member.sessionId)}
+                        archiveLabel={t("teams.archiveMember")}
+                        onSelect={() => onSelectMemberSession(member.sessionId, member.cwd)}
+                        onArchive={() => {
+                          setArchiveError(null);
+                          setArchiveTarget({ team, member });
+                        }}
+                      />
+                    ))}
                   </div>
                 )}
               </div>
@@ -374,19 +584,94 @@ export function TeamSidebarSection({
           role="dialog"
           aria-modal="true"
           style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16, background: "rgba(0,0,0,0.42)" }}
-          onClick={(e) => { if (e.target === e.currentTarget && !deleteBusy) setDeleteTarget(null); }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !deleteBusy) {
+              setDeleteTarget(null);
+              setDisbandFailures(null);
+            }
+          }}
         >
-          <div style={{ width: 360, maxWidth: "100%", padding: 18, border: "1px solid var(--border)", borderRadius: 8, background: "var(--bg)", boxShadow: "0 16px 48px rgba(0,0,0,0.28)" }}>
+          <div style={{ width: 410, maxWidth: "100%", padding: 18, border: "1px solid var(--border)", borderRadius: 8, background: "var(--bg)", boxShadow: "0 16px 48px rgba(0,0,0,0.28)" }}>
             <h3 style={{ margin: "0 0 8px", fontSize: 14, color: "var(--text)" }}>{t("teams.delete")}</h3>
-            <p style={{ margin: "0 0 16px", fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
-              {t("teams.deleteConfirm", { name: deleteTarget.name })}
+            {disbandFailures ? (
+              <>
+                <p style={{ margin: "0 0 10px", fontSize: 12, color: "#ef4444", lineHeight: 1.5 }}>
+                  {t("teams.disbandPartialFailure")}
+                </p>
+                <ul style={{ margin: "0 0 14px", paddingLeft: 18, fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  {disbandFailures.items.map((item) => (
+                    <li key={item.sessionId}>
+                      <strong style={{ color: "var(--text)" }}>{item.memberName}</strong>：{item.error}
+                    </li>
+                  ))}
+                </ul>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button
+                    type="button"
+                    disabled={deleteBusy}
+                    onClick={() => { setDisbandFailures(null); setDeleteTarget(null); }}
+                    style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "1px solid var(--border)", background: "transparent", color: "var(--text)", cursor: "pointer" }}
+                  >
+                    {t("common.close")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deleteBusy}
+                    onClick={() => void handleRetryDisbandFailures()}
+                    style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "none", background: "#ef4444", color: "#fff", cursor: "pointer" }}
+                  >
+                    {t("teams.disbandRetryFailed")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p style={{ margin: "0 0 12px", fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+                  {t("teams.deleteConfirm", { name: deleteTarget.name })}
+                </p>
+                {deleteError && (
+                  <p style={{ margin: "0 0 12px", fontSize: 12, color: "#ef4444" }}>{deleteError}</p>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap", gap: 8 }}>
+                  <button type="button" disabled={deleteBusy} onClick={() => setDeleteTarget(null)} style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "1px solid var(--border)", background: "transparent", color: "var(--text)", cursor: "pointer" }}>
+                    {t("common.cancel")}
+                  </button>
+                  <button type="button" disabled={deleteBusy} onClick={() => void handleConfirmDelete("archive")} style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "1px solid var(--border)", background: "var(--bg-subtle, rgba(128,128,128,0.14))", color: "var(--text)", cursor: "pointer" }}>
+                    {t("teams.disbandArchive")}
+                  </button>
+                  <button type="button" disabled={deleteBusy} onClick={() => void handleConfirmDelete("permanent")} style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "none", background: "#ef4444", color: "#fff", cursor: "pointer" }}>
+                    {t("teams.disbandDelete")}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {archiveTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          style={{ position: "fixed", inset: 0, zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16, background: "rgba(0,0,0,0.42)" }}
+          onClick={(e) => { if (e.target === e.currentTarget && !archiveBusy) setArchiveTarget(null); }}
+        >
+          <div style={{ width: 380, maxWidth: "100%", padding: 18, border: "1px solid var(--border)", borderRadius: 8, background: "var(--bg)", boxShadow: "0 16px 48px rgba(0,0,0,0.28)" }}>
+            <h3 style={{ margin: "0 0 8px", fontSize: 14, color: "var(--text)" }}>{t("teams.archiveMember")}</h3>
+            <p style={{ margin: "0 0 12px", fontSize: 12, color: "var(--text-muted)", lineHeight: 1.5 }}>
+              {archiveTarget.member.role === "leader"
+                ? t("teams.archiveLeaderConfirm", { name: archiveTarget.member.name })
+                : t("teams.archiveMemberConfirm", { name: archiveTarget.member.name })}
             </p>
+            {archiveError && (
+              <p style={{ margin: "0 0 12px", fontSize: 12, color: "#ef4444" }}>{archiveError}</p>
+            )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" disabled={deleteBusy} onClick={() => setDeleteTarget(null)} style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "1px solid var(--border)", background: "transparent", color: "var(--text)", cursor: "pointer" }}>
+              <button type="button" disabled={archiveBusy} onClick={() => setArchiveTarget(null)} style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "1px solid var(--border)", background: "transparent", color: "var(--text)", cursor: "pointer" }}>
                 {t("common.cancel")}
               </button>
-              <button type="button" disabled={deleteBusy} onClick={() => void handleConfirmDelete()} style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "none", background: "#ef4444", color: "#fff", cursor: "pointer" }}>
-                {t("common.ok")}
+              <button type="button" disabled={archiveBusy} onClick={() => void handleConfirmArchiveMember()} style={{ padding: "5px 12px", fontSize: 12, borderRadius: 6, border: "none", background: "var(--accent, #2563eb)", color: "#fff", cursor: "pointer" }}>
+                {t("teams.archiveMember")}
               </button>
             </div>
           </div>

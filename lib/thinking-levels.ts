@@ -13,6 +13,8 @@ export const THINKING_LEVELS = [
   "max",
 ] as const satisfies readonly ThinkingLevel[];
 
+const THINKING_LEVEL_SET: ReadonlySet<string> = new Set(THINKING_LEVELS);
+
 // SDK 扩展 ThinkingLevel union 时强制此处同步，避免合法等级在 UI/API 中缺失。
 type MissingThinkingLevel = Exclude<ThinkingLevel, (typeof THINKING_LEVELS)[number]>;
 const allThinkingLevelsCovered: MissingThinkingLevel extends never ? true : never = true;
@@ -27,8 +29,7 @@ export const THINKING_LEVEL_OPTIONS = [
 ] as const satisfies readonly ThinkingLevelOption[];
 
 export function isThinkingLevel(value: unknown): value is ThinkingLevel {
-  return typeof value === "string"
-    && (THINKING_LEVELS as readonly string[]).includes(value);
+  return typeof value === "string" && THINKING_LEVEL_SET.has(value);
 }
 
 export function isThinkingLevelOption(value: unknown): value is ThinkingLevelOption {

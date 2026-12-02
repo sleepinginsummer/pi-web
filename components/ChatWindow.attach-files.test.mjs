@@ -6,7 +6,7 @@ import { createJiti } from "jiti";
 import ts from "typescript";
 
 const jiti = createJiti(import.meta.url);
-const { splitDroppedItems } = await jiti.import("../lib/file-upload-client.ts");
+const { collectDroppedItems, splitDroppedItems } = await jiti.import("../lib/file-upload-client.ts");
 const { buildAtMentionText: buildMention } = await jiti.import("../lib/file-fuzzy.ts");
 
 const sourceText = readFileSync(new URL("./ChatWindow.tsx", import.meta.url), "utf8");
@@ -46,16 +46,18 @@ async function attach(files, { cwd = "/project", response, target = "/Users/them
     onFilesUploaded: () => { calls.refreshed += 1; },
     splitDroppedItems,
     buildAtMentionText: buildMention,
+    errorMessage: (error) => (error && typeof error === "object" && "message" in error ? String(error.message) : String(error)),
     resolveUploadTarget: async () => {
       if (targetError) throw targetError;
       return target;
     },
     uploadFiles: async (directory, uploads, strategy) => {
-      calls.uploads.push([directory, uploads.map((file) => file.name), strategy]);
+      calls.uploads.push([directory, uploads.map((item) => item.file?.name ?? item.name), strategy]);
       return response;
     },
   };
-  scope.uploadDroppedFiles = chatWindowCallback("uploadDroppedFiles", scope);
+  scope.collectDroppedItems = collectDroppedItems;
+  scope.uploadDroppedItems = chatWindowCallback("uploadDroppedItems", scope);
   scope.onDrop = chatWindowCallback("onDrop", scope);
   chatWindowCallback("onAttachFiles", scope)(files);
   await new Promise((resolve) => setImmediate(resolve));
@@ -112,9 +114,8 @@ test("a failed upload reports one error and still keeps the picked images", asyn
   assert.deepEqual(failed.mentions, []);
   assert.deepEqual(failed.notices.at(-1), ["error", 'chat.dropFailed {"message":"too big"}']);
 
-  // 跨 realm 的 Error 不满足 instanceof，按字符串落进提示（真实浏览器里是同一个 realm）。
   const noTarget = await attach([report], { targetError: new Error("offline") });
-  assert.deepEqual(noTarget.notices.at(-1), ["error", 'chat.dropFailed {"message":"Error: offline"}']);
+  assert.deepEqual(noTarget.notices.at(-1), ["error", 'chat.dropFailed {"message":"offline"}']);
   assert.deepEqual(noTarget.uploads, []);
 });
 

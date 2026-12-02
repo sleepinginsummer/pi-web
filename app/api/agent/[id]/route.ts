@@ -16,6 +16,7 @@ import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
 import { readObserverEnabled, readObserverHistory, readObserverState } from "@/lib/session-observer-protocol";
 import { EXTENSION_REPORTED_CODE } from "@/lib/agent-client";
 import { readSessionMcpSnapshot } from "@/lib/session-mcp";
+import { errorMessage } from "@/lib/errors";
 
 /**
  * 会话列表只依赖会话文件中的持久化数据。查询类命令不需要淘汰缓存，
@@ -192,7 +193,7 @@ export async function POST(
     const missingCwd = missingCwdFromBody(error);
     const status = (error as { status?: number })?.status;
     return NextResponse.json({
-      error: error instanceof Error ? error.message : String(error),
+      error: errorMessage(error),
       ...(missingCwd ? cwdMissingBody(missingCwd) : {}),
       ...((error as { code?: unknown } | null)?.code === EXTENSION_REPORTED_CODE ? { code: EXTENSION_REPORTED_CODE } : {}),
       // 提示形态的提交（含 steer / follow_up）没被接收时都要明确「没有发出」，客户端据此保留草稿。

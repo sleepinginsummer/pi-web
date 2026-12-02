@@ -1,18 +1,26 @@
 import { Type } from "typebox";
 import { getCurrentSystemMessage, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 import { defineTool, type InlineExtension } from "@earendil-works/pi-coding-agent";
+import { publishUserNotificationEvent } from "./attention-events";
 import {
   appendSystemPromptAddon,
   ensureTeamMemberRolePromptAddonLocked,
   readSessionSystemPromptAddon,
 } from "./system-prompt-addon";
 import {
+  archiveTeamMemberSession,
   getMemberRuntimeStatus,
+  listAvailableModelsForCwd,
   notifyCardReviewer,
+  pauseTeamMember,
   provisionTeamMember,
+  readSessionModelConfig,
   removeTeamMemberWithCleanup,
+  resumeTeamMember,
   sendTeamMessage,
+  updateTeamMemberSessionConfig,
   updateTeamMemberWithPrompt,
+  type InheritedSessionConfig,
 } from "./team-runtime";
 import {
   createTeamRolePreset,
@@ -46,7 +54,12 @@ export const TEAM_MEMBER_TOOL_NAMES = ["team_list", "team_send", "board_list", "
 export const TEAM_LEADER_TOOL_NAMES = [
   "team_member_create",
   "team_member_update",
+  "team_member_pause",
+  "team_member_resume",
+  "team_member_archive",
   "team_member_remove",
+  "team_model_list",
+  "team_notify_user",
   "team_role_preset_list",
   "team_role_preset_create",
   "team_role_preset_update",
@@ -77,13 +90,25 @@ function memberNameById(team: Team, id?: string): string {
   return team.members.find((member) => member.id === id)?.name ?? id;
 }
 
-export function formatTeamRoster(team: Team, selfId?: string): string {
+export function formatTeamRoster(
+  team: Team,
+  selfId?: string,
+  memberConfigs?: ReadonlyMap<string, Partial<InheritedSessionConfig>>,
+): string {
   return team.members.map((member) => {
     const roleTag = member.role === "leader" ? "Leader" : (member.title || "成员");
     const selfTag = member.id === selfId ? "（你）" : "";
-    const status = getMemberRuntimeStatus(member.sessionId) === "running" ? "运行中" : "空闲";
+    const runtimeStatus = getMemberRuntimeStatus(member.sessionId, member.paused);
+    const status = runtimeStatus === "paused"
+      ? `已暂停${member.pausedReason ? `：${member.pausedReason}` : ""}`
+      : runtimeStatus === "running"
+        ? "运行中"
+        : "空闲";
+    const config = memberConfigs?.get(member.sessionId);
+    const modelPart = config?.model ? ` · 模型：${config.model.provider}/${config.model.modelId}` : "";
+    const thinkingPart = config?.thinkingLevel ? ` · 思考：${config.thinkingLevel}` : "";
     const last = member.lastActivity?.summary ? ` · 最近：${member.lastActivity.summary}` : "";
-    return `- ${member.name}${selfTag} [${roleTag}] · ${status} · 目录：${member.cwd}${last}`;
+    return `- ${member.name}${selfTag} [${roleTag}] · ${status}${modelPart}${thinkingPart} · 目录：${member.cwd}${last}`;
   }).join("\n");
 }
 
@@ -135,7 +160,8 @@ export function buildTeamPromptSection(
   const roster = team.members.map((item) => {
     const roleTag = item.role === "leader" ? "Leader" : (item.title || "成员");
     const selfTag = item.id === member.id ? "（你）" : "";
-    return `- ${item.name}${selfTag} [${roleTag}] · cwd: ${item.cwd}`;
+    const pausedTag = item.paused ? ` · 已暂停${item.pausedReason ? `（${item.pausedReason}）` : ""}` : "";
+    return `- ${item.name}${selfTag} [${roleTag}]${pausedTag} · cwd: ${item.cwd}`;
   }).join("\n");
   parts.push(`\n### 当前团队成员\n${roster}`);
   const rules = [
@@ -144,12 +170,12 @@ export function buildTeamPromptSection(
     "2. 开始、推进、提交审核或遇到阻塞时，务必用 board_update 及时更新看板进度；将卡片状态设为 review 且已指定审核人时，系统会自动通知审核人。",
     ...(member.role === "leader"
       ? [
-        "3. 作为 Leader，你可以使用 team_member_create / team_member_update / team_member_remove 管理成员（添加成员时可传 preset 套用预设角色，或自定义新角色），使用 team_role_preset_list / team_role_preset_create / team_role_preset_update / team_role_preset_delete 管理全局预设角色，并使用 board_create / board_update / board_delete 维护看板。",
+        "3. 作为 Leader，你可以使用 team_member_create / team_member_update / team_member_pause / team_member_resume / team_member_archive / team_member_remove 管理成员（支持过程中修改成员模型与思考强度、暂停/恢复、停止并归档成员会话；调用 team_model_list 可查看可用模型），使用 team_notify_user 在需要用户验收、拍板或处理阻塞时主动触发 pi-web 通知，使用 team_role_preset_* 管理全局预设角色，并使用 board_create / board_update / board_delete 维护看板。",
         ...(options?.rolePresets && options.rolePresets.length > 0
           ? [`4. 当前可用角色预设：${options.rolePresets.map((p) => p.name).join("、")}（调用 team_role_preset_list 可查看各预设完整提示词）。`]
           : []),
       ]
-      : ["3. 你可以用 team_list 查看队友、用 board_list 查看看板、用 board_update 更新自己负责或审核的卡片。"]),
+      : ["3. 你可以用 team_list 查看队友、用 board_list 查看看板、用 board_update 更新自己负责或审核的卡片。完成任务后请用 team_send 通知 Leader 或相关成员，无需直接向用户发通知。"]),
   ];
   parts.push(`\n${rules.join("\n")}`);
   return parts.join("\n");
@@ -306,12 +332,17 @@ export function createTeamExtension(options: {
       pi.registerTool(defineTool({
         name: "team_list",
         label: "Team roster",
-        description: "List all members of your team, their roles, working directories, live status, and recent activity.",
+        description: "List all members of your team, their roles, working directories, live status (running/idle/paused), current model/thinking level, and recent activity.",
         parameters: Type.Object({}),
         async execute(_id, _params, _signal, _onUpdate, ctx) {
           try {
             const { team, member } = requireMembership(ctx.sessionManager.getSessionId());
-            return text(`团队「${team.name}」（共 ${team.members.length} 人）\n${formatTeamRoster(team, member.id)}`);
+            const configs = new Map<string, Partial<InheritedSessionConfig>>();
+            await Promise.all(team.members.map(async (item) => {
+              const config = await readSessionModelConfig(item.sessionId, item.cwd).catch(() => undefined);
+              if (config) configs.set(item.sessionId, config);
+            }));
+            return text(`团队「${team.name}」（共 ${team.members.length} 人）\n${formatTeamRoster(team, member.id, configs)}`);
           } catch (error) {
             return text(error instanceof Error ? error.message : String(error), true);
           }
@@ -470,24 +501,198 @@ export function createTeamExtension(options: {
       pi.registerTool(defineTool({
         name: "team_member_update",
         label: "Update team member",
-        description: "Leader only: update a team member's name, role title, or definition prompt.",
+        description: "Leader only: update a team member's name, role title, definition prompt, model, or thinking level. Model and thinking level changes take effect on the member's next model call / turn.",
         parameters: Type.Object({
           member: Type.String({ description: "Current member name or id." }),
           name: Type.Optional(Type.String({ description: "New unique name." })),
           title: Type.Optional(Type.String({ description: "New role title." })),
           prompt: Type.Optional(Type.String({ description: "New member definition prompt." })),
+          provider: Type.Optional(Type.String({ description: "New model provider id (must be passed together with model_id; call team_model_list to inspect available models)." })),
+          model_id: Type.Optional(Type.String({ description: "New model id (must be passed together with provider)." })),
+          thinking_level: Type.Optional(Type.String({ description: "New thinking level: off, minimal, low, medium, high, xhigh, max." })),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           try {
             const { team } = requireLeader(ctx.sessionManager.getSessionId());
             const target = resolveMember(team, params.member);
             if (!target) return text(`找不到成员 "${params.member}"`, true);
-            const updated = await updateTeamMemberWithPrompt(team.id, target.id, {
-              name: params.name,
-              title: params.title,
-              prompt: params.prompt,
+            if ((params.provider && !params.model_id) || (!params.provider && params.model_id)) {
+              return text("provider 和 model_id 必须同时提供。", true);
+            }
+            if (params.thinking_level !== undefined && !isThinkingLevel(params.thinking_level)) {
+              return text(`无效的 thinking_level: ${params.thinking_level}`, true);
+            }
+            const hasProfilePatch = params.name !== undefined || params.title !== undefined || params.prompt !== undefined;
+            const hasModelPatch = Boolean((params.provider && params.model_id) || params.thinking_level !== undefined);
+            if (!hasProfilePatch && !hasModelPatch) {
+              return text("请至少提供一个要更新的字段（name / title / prompt / provider+model_id / thinking_level）。", true);
+            }
+            let updated = target;
+            if (hasProfilePatch) {
+              updated = await updateTeamMemberWithPrompt(team.id, target.id, {
+                name: params.name,
+                title: params.title,
+                prompt: params.prompt,
+              });
+            }
+            const details: string[] = [];
+            if (hasModelPatch) {
+              const applied = await updateTeamMemberSessionConfig(updated.sessionId, {
+                ...(params.provider && params.model_id ? { model: { provider: params.provider, modelId: params.model_id } } : {}),
+                ...(params.thinking_level ? { thinkingLevel: params.thinking_level } : {}),
+              });
+              if (applied.model) details.push(`模型：${applied.model.provider}/${applied.model.modelId}`);
+              if (applied.thinkingLevel) details.push(`思考强度：${applied.thinkingLevel}`);
+              if (applied.wasRunning) {
+                details.push("成员当前运行中，新配置将在下一次模型调用/下一轮生效（如需立刻按新配置重跑，可先暂停再恢复）");
+              }
+            }
+            const suffix = details.length > 0 ? `（${details.join("；")}）` : "";
+            return text(`已更新成员 ${updated.name}（${updated.title || updated.role}）${suffix}。`);
+          } catch (error) {
+            return text(error instanceof Error ? error.message : String(error), true);
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "team_member_pause",
+        label: "Pause team member",
+        description: "Leader only: pause a non-leader member. Aborts their current running turn (preserving conversation history) and blocks incoming team messages until resumed. Cannot pause the leader.",
+        parameters: Type.Object({
+          member: Type.String({ description: "Member name or id to pause." }),
+          reason: Type.Optional(Type.String({ description: "Optional short reason shown when teammates try to reach this member." })),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          try {
+            const { team } = requireLeader(ctx.sessionManager.getSessionId());
+            const target = resolveMember(team, params.member);
+            if (!target) return text(`找不到成员 "${params.member}"`, true);
+            const result = await pauseTeamMember(team.id, target.id, { reason: params.reason });
+            const parts: string[] = [];
+            if (result.aborted) parts.push("已中断当前正在执行的轮次（历史上下文已保留）");
+            if (result.alreadyPaused && !result.aborted) parts.push("该成员此前已处于暂停状态");
+            if (result.member.pausedReason) parts.push(`原因：${result.member.pausedReason}`);
+            const suffix = parts.length > 0 ? `（${parts.join("；")}）` : "";
+            return text(`已暂停成员 ${result.member.name}${suffix}。暂停期间队友发往该成员的消息会被拦截并通知你决定。`);
+          } catch (error) {
+            return text(error instanceof Error ? error.message : String(error), true);
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "team_member_resume",
+        label: "Resume team member",
+        description: "Leader only: resume a paused member. If `message` is provided, immediately wakes the member with that instruction; if omitted, only clears the paused state without waking them.",
+        parameters: Type.Object({
+          member: Type.String({ description: "Member name or id to resume." }),
+          message: Type.Optional(Type.String({ description: "Optional instruction to wake the member immediately after resuming." })),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          try {
+            const { team, member: leader } = requireLeader(ctx.sessionManager.getSessionId());
+            const target = resolveMember(team, params.member);
+            if (!target) return text(`找不到成员 "${params.member}"`, true);
+            const hop = readCurrentTurnHop(ctx.sessionManager.getBranch());
+            const result = await resumeTeamMember(team.id, target.id, {
+              message: params.message,
+              fromLeader: leader,
+              currentHop: hop,
             });
-            return text(`已更新成员 ${updated.name}（${updated.title || updated.role}）。`);
+            if (result.woke) {
+              return text(`已恢复成员 ${result.member.name}，并已发送继续指令唤醒。`);
+            }
+            if (!result.wasPaused) {
+              return text(`成员 ${result.member.name} 当前未处于暂停状态。`);
+            }
+            return text(`已恢复成员 ${result.member.name}（当前空闲待命，未自动发送消息）。`);
+          } catch (error) {
+            return text(error instanceof Error ? error.message : String(error), true);
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "team_model_list",
+        label: "List available models",
+        description: "Leader only: list available models (provider, model_id, supported thinking levels) so you can choose a valid model when creating or updating a member.",
+        parameters: Type.Object({
+          cwd: Type.Optional(Type.String({ description: "Optional working directory. Defaults to leader's cwd." })),
+          query: Type.Optional(Type.String({ description: "Optional case-insensitive substring filter on provider, model_id, or name." })),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          try {
+            const { member: leader } = requireLeader(ctx.sessionManager.getSessionId());
+            const cwd = params.cwd?.trim() || leader.cwd;
+            const models = await listAvailableModelsForCwd(cwd);
+            const filter = params.query?.trim().toLowerCase() ?? "";
+            const matched = filter
+              ? models.filter((item) =>
+                  item.provider.toLowerCase().includes(filter)
+                  || item.modelId.toLowerCase().includes(filter)
+                  || item.name.toLowerCase().includes(filter))
+              : models;
+            if (matched.length === 0) {
+              return text(filter ? `没有匹配 "${params.query}" 的可用模型。` : "当前目录下没有可用模型。");
+            }
+            const limit = 50;
+            const shown = matched.slice(0, limit);
+            const lines = shown.map((item) => {
+              const levels = item.thinkingLevels.length > 0 ? ` · 思考档位：${item.thinkingLevels.join("/")}` : "";
+              const displayName = item.name && item.name !== item.modelId ? ` (${item.name})` : "";
+              return `- provider: ${item.provider}, model_id: ${item.modelId}${displayName}${levels}`;
+            });
+            const truncated = matched.length > limit
+              ? `\n（共 ${matched.length} 个模型，仅显示前 ${limit} 个，可传 query 过滤）`
+              : "";
+            return text(`可用模型（共 ${matched.length} 个）：\n${lines.join("\n")}${truncated}`);
+          } catch (error) {
+            return text(error instanceof Error ? error.message : String(error), true);
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "team_member_archive",
+        label: "Archive team member session",
+        description: "Leader only: stop a non-leader member's running turn (if any), remove them from the team, and archive their session to trash (recoverable). Cannot archive the leader.",
+        parameters: Type.Object({
+          member: Type.String({ description: "Member name or id to archive." }),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          try {
+            const { team } = requireLeader(ctx.sessionManager.getSessionId());
+            const target = resolveMember(team, params.member);
+            if (!target) return text(`找不到成员 "${params.member}"`, true);
+            const result = await archiveTeamMemberSession(team.id, target.id);
+            return text(
+              result.archived
+                ? `已停止并归档成员 ${result.archivedMember.name} 的会话（已移出团队并移入回收站，可恢复）。`
+                : `已将成员 ${result.archivedMember.name} 移出团队（会话文件已不存在）。`,
+            );
+          } catch (error) {
+            return text(error instanceof Error ? error.message : String(error), true);
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "team_notify_user",
+        label: "Notify user via pi-web",
+        description: "Leader only: proactively send a pi-web browser/floating notification to the user when deliverables are ready for review, a decision is needed, or the team is blocked.",
+        parameters: Type.Object({
+          message: Type.String({ description: "Notification body shown to the user." }),
+          title: Type.Optional(Type.String({ description: "Optional short notification title. Defaults to the team name." })),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          try {
+            const { team, member: leader } = requireLeader(ctx.sessionManager.getSessionId());
+            const body = params.message.trim();
+            if (!body) return text("通知内容不能为空。", true);
+            const title = params.title?.trim() || `团队「${team.name}」`;
+            publishUserNotificationEvent(leader.sessionId, { title, body });
+            return text(`已触发 pi-web 通知：${title} — ${body}`);
           } catch (error) {
             return text(error instanceof Error ? error.message : String(error), true);
           }

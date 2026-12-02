@@ -5,6 +5,7 @@ import {
   type AgentEventLike,
 } from "./agent-event-wire";
 import type { DebugEventStream } from "./debug-types";
+import { errorMessage } from "./errors";
 
 export interface AgentEventStreamSession {
   readonly isStreaming: boolean;
@@ -171,10 +172,6 @@ export function countAgentEventStreams(): number {
   return activeStreamClosers.size;
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 // 必要回放自身超限时，自动重连不能修复同一份载荷。
 class ReplayBudgetExceededError extends Error {}
 
@@ -183,7 +180,6 @@ interface PreparedClientEvent {
   data: Uint8Array;
   bytes: number;
 }
-
 /**
  * Open the SSE transport immediately, then publish the session snapshot only
  * after the agent is ready and its event listener has been installed.

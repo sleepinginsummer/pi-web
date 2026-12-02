@@ -3,13 +3,14 @@
 import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useGlobalKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
+import { OpenSessionContext } from "./open-session-context";
 import { SessionSidebar } from "./SessionSidebar";
 import { ChatWindow } from "./ChatWindow";
 import type { ChatReadingPosition } from "@/lib/chat-scroll-position";
 import { FileViewer } from "./FileViewer";
 import { TabBar, type Tab } from "./TabBar";
 import { movePanelTab, orderPanelTabs } from "@/lib/panel-tab-order";
-import { openFileTab, saveFileViewerState, saveParkedFileViewerState, switchFileWorkspace, type ParkedFileWorkspace } from "./file-tab-state";
+import { dropDeletedFileTabs, openFileTab, retargetFileTabId, retargetFileTabs, saveFileViewerState, saveParkedFileViewerState, switchFileWorkspace, type ParkedFileWorkspace } from "./file-tab-state";
 import { SettingsPanel, SettingsSectionIcon } from "./SettingsPanel";
 import { ProjectTrustDialog } from "./ProjectTrustDialog";
 import { AppTopBar } from "./AppTopBar";
@@ -47,9 +48,12 @@ import { useGlobalAttentionNotifications } from "@/hooks/useGlobalAttentionNotif
 import { openNotificationTarget } from "@/lib/notification-navigation";
 import { sendAgentCommand } from "@/lib/agent-client";
 import { getFileName } from "@/lib/file-paths";
-import { buildAtMentionText, buildFileAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
+import { buildAtMentionText, buildAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
+import { errorMessage } from "@/lib/errors";
+import type { FileLinkTarget } from "@/lib/file-links";
 import { getInitialNavigation, linkedSessionId, withTabOpen } from "@/lib/initial-navigation";
 import { getTabOpen } from "@/lib/tab-session";
+import { clearDraft } from "@/lib/draft-store";
 import {
   getDefaultRightPanelWidth,
   getRightPanelMaxWidth,
@@ -164,9 +168,11 @@ export function AppShell() {
     clear: clearFileTabs,
     close: closeFilePanel,
     closeTab: closeFileTab,
+    dropEntry: dropFileEntry,
     isOpen: rightPanelOpen,
     open: openFilePanel,
     openFile: openFileTab,
+    retargetEntry: retargetFileEntry,
     saveViewerState: saveFileViewerStateForTab,
     selectTab: selectFileTab,
     switchWorkspace: switchFileWorkspaceTabs,
@@ -177,15 +183,19 @@ export function AppShell() {
   const handleOpenFile = useCallback((
     filePath: string,
     fileName: string,
-    options?: { sourceSessionId?: string | null; modeHint?: "diff"; page?: number },
+    options?: { sourceSessionId?: string | null; modeHint?: "diff"; page?: number; target?: FileLinkTarget | number },
   ) => {
     setActiveTerminalTabId(null);
     setActiveOverlayTabId(null);
     openFileTab(filePath, fileName, options);
   }, [openFileTab]);
   const toggleFilePanel = useCallback(() => {
-    if (fileTabs.length > 0 || terminalTabs.length > 0 || overlayTabs.length > 0) toggleFilePanelState();
-  }, [overlayTabs.length, fileTabs.length, terminalTabs.length, toggleFilePanelState]);
+    if (rightPanelOpen) {
+      closeFilePanel();
+      return;
+    }
+    if (fileTabs.length > 0 || terminalTabs.length > 0 || overlayTabs.length > 0) openFilePanel();
+  }, [closeFilePanel, fileTabs.length, openFilePanel, overlayTabs.length, rightPanelOpen, terminalTabs.length]);
   const [panelTabOrder, setPanelTabOrder] = useState<string[]>([]);
   const panelTabs: Tab[] = orderPanelTabs([...fileTabs, ...terminalTabs.map((tab) => ({
     id: tab.id,
@@ -517,7 +527,7 @@ export function AppShell() {
   const handleSearchTargetHandled = useCallback((target: { sessionId: string; entryId: string }) => {
     setSearchTarget((current) => current === target ? null : current);
   }, []);
-  const { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime } = useRunningSessions();
+  const { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime } = useRunningSessions();
   const hudSubagents = useMemo(() => (
     activeSessionFamily?.subagents.map((sub) => ({
       session: sub,
@@ -548,6 +558,7 @@ export function AppShell() {
     translate("chat.notificationDoneBody"),
     getNotificationFolderName,
     getCompletionSummary,
+    suppressedCompletionSessionIds,
   );
 
   const {
@@ -593,12 +604,19 @@ export function AppShell() {
     revealChatAfterMention();
   }, [revealChatAfterMention]);
 
-  const handleAtMentions = useCallback((relativePaths: string[]) => {
-    const mentions = buildFileAtMentionsText(relativePaths);
+  const handleAtMentions = useCallback((entries: Array<{ path: string; isDir: boolean }>) => {
+    const mentions = buildAtMentionsText(entries);
     if (!mentions) return;
     chatInputRef.current?.insertText(mentions);
     revealChatAfterMention();
   }, [revealChatAfterMention]);
+
+  const openSessionInPage = useCallback((sessionId: string) => {
+    const target = sessionCatalog.find((session) => session.id === sessionId);
+    if (!target) return false;
+    handleSelectSession(target);
+    return true;
+  }, [sessionCatalog, handleSelectSession]);
 
   const handleFileLineMention = useCallback((relativePath: string, startLine: number, endLine: number) => {
     chatInputRef.current?.insertText(buildFileLineMentionText(relativePath, startLine, endLine));
@@ -638,7 +656,7 @@ export function AppShell() {
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
-        setInitialCwdError(error instanceof Error ? error.message : String(error));
+        setInitialCwdError(errorMessage(error));
         setInitialCwdStatus("error");
       });
 
@@ -683,13 +701,15 @@ export function AppShell() {
     // 保持项目隔离，但暂存离开项目的文件标签，切回时恢复（d69b33e）。
     // 子代理标签属于旧项目的会话，直接丢弃；终端跨项目保留，激活中的终端继续占用面板。
     const keepPanelForTerminal = activeTerminalTabId !== null && rightPanelOpen;
+    const keepPanelForBoard = Boolean(activeOverlayTabId?.startsWith("board:") && rightPanelOpen);
     switchFileWorkspaceTabs(currentProject, newProject);
     setOverlayTabs((prev) => prev.filter((tab) => tab.kind === "board"));
     setActiveOverlayTabId((current) => (current?.startsWith("board:") ? current : null));
     if (keepPanelForTerminal) activatePanelTab(activeTerminalTabId);
+    else if (keepPanelForBoard) openFilePanel();
     if (!skipWorkspaceRestore) restoreWorkspaceContext(newProject);
     router.replace(typeof window !== "undefined" ? window.location.pathname : "/", { scroll: false });
-  }, [activatePanelTab, activeTerminalTabId, consumeCwdSyncSuppression, leaveWorkspace, newSessionCwd, restoreWorkspaceContext, rightPanelOpen, router, selectedSession, switchFileWorkspaceTabs, syncWorkspaceKey]);
+  }, [activatePanelTab, activeOverlayTabId, activeTerminalTabId, consumeCwdSyncSuppression, leaveWorkspace, newSessionCwd, openFilePanel, restoreWorkspaceContext, rightPanelOpen, router, selectedSession, switchFileWorkspaceTabs, syncWorkspaceKey]);
 
   // Global keyboard shortcuts (handles Esc, Ctrl+Alt+N etc.)
   useGlobalKeyboardShortcuts({
@@ -745,7 +765,6 @@ export function AppShell() {
     if (toolEndRefreshTimerRef.current) clearTimeout(toolEndRefreshTimerRef.current);
   }, []);
 
-
   // 侧栏在初始会话不在列表中时调用。只有该 id 来自 URL（而非本标签页的记忆）时才跳过工作区恢复。
   const skipWorkspaceRestoreRef = useRef(false);
   const initialLinkedSessionId = linkedSessionId(initialNavigation);
@@ -756,9 +775,19 @@ export function AppShell() {
 
 
 
+  // The explorer moved, renamed or deleted an entry: open tabs of it (or of
+  // anything below a folder) follow it or close, parked workspaces included.
+  const handleFileEntryMoved = useCallback((from: string, to: string) => {
+    retargetFileEntry(from, to);
+    setPanelTabOrder((order) => order.map((id) => retargetFileTabId(id, from, to)));
+  }, [retargetFileEntry]);
 
-  const handleOpenLinkedFile = useCallback((filePath: string, page?: number) => {
-    handleOpenFile(filePath, getFileName(filePath), { sourceSessionId: selectedSession?.id ?? null, page });
+  const handleFileEntryDeleted = useCallback((deleted: string) => {
+    dropFileEntry(deleted, terminalTabs.length > 0 || overlayTabs.length > 0);
+  }, [dropFileEntry, overlayTabs.length, terminalTabs.length]);
+
+  const handleOpenLinkedFile = useCallback((filePath: string, target?: FileLinkTarget | number) => {
+    handleOpenFile(filePath, getFileName(filePath), { sourceSessionId: selectedSession?.id ?? null, target });
   }, [handleOpenFile, selectedSession?.id]);
 
   const handleOpenTerminal = useCallback((cwd: string) => {
@@ -969,6 +998,7 @@ export function AppShell() {
   const handleDeleteSideChat = useCallback(async (sessionId: string, root: SessionInfo): Promise<string | null> => {
     const result = await deleteSideChat(sessionId);
     if (result) return result.error;
+    clearDraft(sessionId);
     handleClosePanelTab(agentOverlayTabId(sessionId));
     if (selectedSession?.id === sessionId) {
       handleSelectSession(root);
@@ -1003,10 +1033,17 @@ export function AppShell() {
         restored = restoreSideTabs(window.sessionStorage.getItem(sideTabsKey(sideTabOwner)), sideTabOwner, sessionCatalog);
       } catch { /* storage is optional */ }
     }
+    const activeNonSideOverlay = activeOverlayTabId
+      ? overlayTabs.some((tab) => tab.id === activeOverlayTabId && !(tab.kind === "agent" && tab.side))
+      : false;
     setOverlayTabs((tabs) => [
       ...tabs.filter((tab) => !(tab.kind === "agent" && tab.side)),
       ...restored.tabs.map((tab) => ({ id: agentOverlayTabId(tab.sessionId), kind: "agent" as const, sessionId: tab.sessionId, label: tab.label, side: true })),
     ]);
+    if (activeNonSideOverlay) {
+      // 团队看板、开发服务器、子代理等非侧聊标签在切换会话时保持激活，不被新会话的侧聊状态覆盖。
+      return;
+    }
     const restoredActive = restored.activeId === agentOverlayTabId(selectedSession?.id ?? "") ? null : restored.activeId;
     setActiveOverlayTabId(restoredActive);
     if (restoredActive) {
@@ -1110,6 +1147,8 @@ export function AppShell() {
         onCwdChange={handleCwdChange}
         worktreeState={worktreeState}
         onOpenFile={handleOpenFile}
+        onFileEntryMoved={handleFileEntryMoved}
+        onFileEntryDeleted={handleFileEntryDeleted}
         onOpenTerminal={handleOpenTerminal}
         onOpenTeamBoard={handleOpenTeamBoard}
         explorerRefreshKey={explorerRefreshKey}
@@ -1174,7 +1213,7 @@ export function AppShell() {
   );
 
   return (
-    <>
+    <OpenSessionContext.Provider value={openSessionInPage}>
     <style>{`
       @keyframes session-info-pop {
         0% {
@@ -1433,6 +1472,7 @@ export function AppShell() {
                   pendingNewSessionControl={pendingNewSessionControl}
                   onPendingNewSessionEvent={dispatchPendingNewSession}
                   notificationController={notificationController}
+                  suppressCompletionNotifications={Boolean(selectedSession && suppressedCompletionSessionIds.has(selectedSession.id))}
                   onNewSessionCwdChange={updateDraftCwd}
                   onAgentEnd={handleAgentEnd}
                   onSessionEnded={handleSessionEnded}
@@ -1603,6 +1643,7 @@ export function AppShell() {
               gitRefreshKey={explorerRefreshKey}
               initialDisplayMode={activeFileTab.initialDisplayMode}
               initialPage={activeFileTab.page}
+              initialLines={activeFileTab.lines}
               initialState={activeFileTab.viewerState}
               onStateChange={(viewerState) => handleFileViewerStateChange(
                 fileWorkspaceGeneration,
@@ -1613,10 +1654,10 @@ export function AppShell() {
               watchEnabled={rightPanelOpen}
               onMentionLines={rightPanelOpen ? handleFileLineMention : undefined}
               onAtMention={handleAtMention}
-              onOpenFile={(filePath, page) => handleOpenFile(
+              onOpenFile={(filePath, target) => handleOpenFile(
                 filePath,
                 getFileName(filePath),
-                { sourceSessionId: activeFileTab.sourceSessionId, page },
+                { sourceSessionId: activeFileTab.sourceSessionId, target },
               )}
             />
           ) : !activeTerminalTabId && !activeOverlayTab ? (
@@ -1669,7 +1710,10 @@ export function AppShell() {
               notificationController={notificationController}
               onOpenFile={handleOpenLinkedFile}
               onOpenSubagent={handleOpenSubagentTab}
-              onSessionForked={handleSessionForked}
+              onSessionForked={(newSessionId, session) => {
+                if (isMobile) closeFilePanel();
+                handleSessionForked(newSessionId, session);
+              }}
               onOpenSettings={openSettingsSection}
               onToolEnd={handleToolEnd}
               onFilesUploaded={handleExplorerRefresh}
@@ -1732,6 +1776,6 @@ export function AppShell() {
         onStatus={(status) => handleProjectTrustChanged(projectTrustCwd, status)}
       />
     )}
-    </>
+    </OpenSessionContext.Provider>
   );
 }

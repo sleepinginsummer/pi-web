@@ -860,6 +860,19 @@ html[data-keyboard-open] .terminal-extra-keys {
   color: var(--terminal-accent);
 }
 
+/* The same keys as an extension custom panel's last row (ExtensionCustomPanel in
+   ChatWindow.tsx). The panel follows the app theme, not the terminal's, and sits
+   above the composer, away from the screen's bottom edge. */
+.extension-custom-panel .terminal-extra-keys {
+  --terminal-border: var(--border);
+  --terminal-header-bg: var(--bg);
+  --terminal-hover-bg: var(--bg-hover);
+  --terminal-key: var(--text);
+  --terminal-accent: var(--accent);
+  flex-shrink: 0;
+  padding-bottom: 0;
+}
+
 .terminal-xterm-host {
   width: 100%;
   height: 100%;
@@ -1239,22 +1252,39 @@ button.extension-widget-trigger:focus-visible {
 
 /* The chat's top bar, the sidebar's toolbar row and the file panel's tab bar
    share one height, so they read as one bar. A phone or touch screen gets a
-   finger's 44px; its icon buttons stay square. The file tree's rows
-   (FileExplorer) grow to 36px there, their row buttons with them. */
+   finger's 44px; its icon buttons stay square.
+
+   The sidebar's lists have two row sizes, each a row height and the button
+   drawn in it. Regular: session rows, every header of the session list, the
+   files section's header row. Compact: the file tree, the changes list,
+   "show more". A row button's hit box is its drawn size plus 2px on every
+   side (the whole row on a desktop); on touch the buttons are a finger's
+   32px in either size, only the rows differ. The session list's heights
+   are these numbers in JS too (ROW_SIZES, lib/session-tree.ts), switched
+   by the same query (useTouchRows, hooks/useIsMobile.ts). */
 :root {
   --top-bar-height: 42px;
   --file-row-height: 24px;
+  --row-height: 28px;
+  --row-button: 24px;
+  --row-height-compact: 24px;
+  --row-button-compact: 20px;
 }
 @media (max-width: 640px), (pointer: coarse) {
   :root {
     --top-bar-height: 44px;
-    --file-row-height: 36px;
+    --row-height: 44px;
+    --row-button: 32px;
+    --row-height-compact: 36px;
+    --row-button-compact: 32px;
   }
 }
 
 :root {
   --font-ui-default: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --font-mono-default: var(--font-noto-mono), 'JetBrains Mono', 'Fira Code', 'Consolas', ui-monospace, 'PingFang SC', 'Microsoft YaHei', monospace;
+  /* The drawing faces come before the web font: its generated fallback is
+     Arial, which would otherwise take the box drawing it lacks. */
+  --font-mono-default: "Terminal Drawing", "Terminal Drawing Windows", var(--font-noto-mono), 'JetBrains Mono', 'Fira Code', 'Consolas', ui-monospace, 'PingFang SC', 'Microsoft YaHei', monospace;
   --font-ui: var(--font-ui-default);
   --font-mono: var(--font-mono-default);
   --font-ui-weight: 400;
@@ -1269,6 +1299,16 @@ pre, code {
 /* Inline code inside a heading or emphasis keeps that surrounding emphasis. */
 .markdown-body :is(h1, h2, h3, h4, h5, h6, strong, b) code {
   font-weight: inherit;
+}
+
+/* Each transcript row is its own block formatting context, so its children's
+   margins stay inside it whether hooks/useSkipOffscreenRows.ts skips it or not
+   (#1808). In a layer under the utilities and with no specificity: a row's own
+   display (inline `flex`, a `flex` or `hidden` class) wins. */
+@layer components {
+  :where(.transcript-rows) > :where(*) {
+    display: flow-root;
+  }
 }
 
 /* react-markdown output styles */
@@ -1731,6 +1771,12 @@ pre, code {
   cursor: zoom-in;
   text-align: left;
 }
+/* A user's text already scrolls inside its own cap (USER_TEXT_MAX_HEIGHT in
+   components/MessageView.tsx); a diagram scrolling inside it would be a second
+   scrollbar. */
+.markdown-user-message .mermaid-preview-button {
+  max-height: none;
+}
 .mermaid-preview-button:hover {
   opacity: 0.85;
 }
@@ -2051,6 +2097,16 @@ pre, code {
 
 .file-viewer-mode-button:hover {
   filter: brightness(1.08);
+}
+
+/* The lines a file link pointed at (`app.ts:42`, `:10-20`). The gutter's own
+   background is inline, so its mark is a bar, not a tint. */
+.file-source-line.is-link-target {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.file-source-line.is-link-target > :first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .file-viewer-load-more {

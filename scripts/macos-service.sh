@@ -69,7 +69,7 @@ preflight_start() {
   # launchctl submit 的作业只有 /usr/bin:/bin:/usr/sbin:/sbin，裸赋值在 `set -e` 下会静默退出 1，
   # 调用方（更新脚本、回滚）只看到"启动失败"却没有任何原因。
   NODE_BINARY=$(command -v node) || {
-    echo "PATH 中找不到 node（当前 PATH：$PATH）。" >&2
+    echo "PATH 中找不到 node（当前 PATH：${PATH}）。" >&2
     echo "请从带 node 的环境执行，或把 node 所在目录加入 PATH。" >&2
     return 1
   }
