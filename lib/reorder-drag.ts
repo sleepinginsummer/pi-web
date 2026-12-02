@@ -5,11 +5,20 @@ export interface ReorderItemRect {
   id: string;
   top: number;
   height: number;
+  /** 可选：单独指定指针命中区域（如展开项目的标题栏），排挤位移仍使用整块 top/height。 */
+  hitTop?: number;
+  hitHeight?: number;
+}
+
+function itemHitMidY(rect: ReorderItemRect): number {
+  const top = rect.hitTop ?? rect.top;
+  const height = rect.hitHeight ?? rect.height;
+  return top + height / 2;
 }
 
 /**
  * 根据拖拽开始时的静态快照与当前指针纵坐标，计算应该排挤到的目标索引。
- * 越过上方项中点时向上占位，越过下方项中点时向下占位；留在自身区间内返回 sourceIndex。
+ * 越过上方项命中区中点时向上占位，越过下方项命中区中点时向下占位；留在自身区间内返回 sourceIndex。
  */
 export function computeReorderTargetIndex(
   rects: readonly ReorderItemRect[],
@@ -18,13 +27,13 @@ export function computeReorderTargetIndex(
 ): number {
   if (rects.length <= 1 || sourceIndex < 0 || sourceIndex >= rects.length) return sourceIndex;
   for (let index = 0; index < sourceIndex; index += 1) {
-    const mid = rects[index].top + rects[index].height / 2;
-    if (pointerY < mid) return index;
+    const mid = itemHitMidY(rects[index]);
+    if (pointerY <= mid) return index;
   }
   let target = sourceIndex;
   for (let index = sourceIndex + 1; index < rects.length; index += 1) {
-    const mid = rects[index].top + rects[index].height / 2;
-    if (pointerY > mid) target = index;
+    const mid = itemHitMidY(rects[index]);
+    if (pointerY >= mid) target = index;
     else break;
   }
   return target;

@@ -17,10 +17,12 @@ import {
   readSessionModelConfig,
   removeTeamMemberWithCleanup,
   resumeTeamMember,
+  sanitizeTeamPairHops,
   sendTeamMessage,
   updateTeamMemberSessionConfig,
   updateTeamMemberWithPrompt,
   type InheritedSessionConfig,
+  type TeamRelayChainState,
 } from "./team-runtime";
 import {
   createTeamRolePreset,
@@ -202,23 +204,33 @@ export function extractTurnSummary(messages: readonly unknown[]): string {
   return "";
 }
 
-/** 从当前分支尾部找出触发本轮的消息跳数；人类用户发起归零。 */
-export function readCurrentTurnHop(branch: readonly unknown[]): number {
+/** 从当前分支尾部找出触发本轮的消息链状态（总跳数 + 同对成员往返计数）；人类用户发起归零。 */
+export function readCurrentTurnRelayState(branch: readonly unknown[]): TeamRelayChainState {
   for (let i = branch.length - 1; i >= 0; i -= 1) {
     const entry = branch[i] as {
       type?: string;
       customType?: string;
-      details?: { hop?: unknown };
+      details?: { hop?: unknown; pairHops?: unknown };
       message?: { role?: string };
     } | undefined;
     if (!entry) continue;
-    if (entry.type === "message" && entry.message?.role === "user") return 0;
+    if (entry.type === "message" && entry.message?.role === "user") {
+      return { hop: 0, pairHops: {} };
+    }
     if (entry.type === "custom_message" && entry.customType === TEAM_MESSAGE_TYPE) {
       const hop = Number(entry.details?.hop);
-      return Number.isFinite(hop) && hop > 0 ? hop : 1;
+      return {
+        hop: Number.isFinite(hop) && hop > 0 ? hop : 1,
+        pairHops: sanitizeTeamPairHops(entry.details?.pairHops),
+      };
     }
   }
-  return 0;
+  return { hop: 0, pairHops: {} };
+}
+
+/** 从当前分支尾部找出触发本轮的消息跳数；人类用户发起归零。 */
+export function readCurrentTurnHop(branch: readonly unknown[]): number {
+  return readCurrentTurnRelayState(branch).hop;
 }
 
 const cardStatusSchema = Type.Union([
@@ -363,14 +375,15 @@ export function createTeamExtension(options: {
         async execute(_id, params, _signal, _onUpdate, ctx) {
           try {
             const { team, member } = requireMembership(ctx.sessionManager.getSessionId());
-            const hop = readCurrentTurnHop(ctx.sessionManager.getBranch());
+            const relay = readCurrentTurnRelayState(ctx.sessionManager.getBranch());
             const { to } = await sendTeamMessage({
               team,
               from: member,
               toNameOrId: params.to,
               message: params.message,
               delivery: params.delivery,
-              currentHop: hop,
+              currentHop: relay.hop,
+              currentPairHops: relay.pairHops,
             });
             return text(`已发送给 ${to.name}（${to.title || to.role}）。`);
           } catch (error) {
@@ -424,14 +437,15 @@ export function createTeamExtension(options: {
             let notifySuffix = "";
             if (card.status === "review" && previousStatus !== "review") {
               const latestTeam = getTeam(team.id) ?? team;
-              const hop = readCurrentTurnHop(ctx.sessionManager.getBranch());
+              const relay = readCurrentTurnRelayState(ctx.sessionManager.getBranch());
               const notified = await notifyCardReviewer({
                 team: latestTeam,
                 card,
                 actorName: member.name,
                 actorId: member.id,
                 note: params.note,
-                currentHop: hop,
+                currentHop: relay.hop,
+                currentPairHops: relay.pairHops,
               });
               if (notified.notified && notified.reviewerName) {
                 notifySuffix = `，已自动通知审核人 ${notified.reviewerName}`;
@@ -594,11 +608,12 @@ export function createTeamExtension(options: {
             const { team, member: leader } = requireLeader(ctx.sessionManager.getSessionId());
             const target = resolveMember(team, params.member);
             if (!target) return text(`找不到成员 "${params.member}"`, true);
-            const hop = readCurrentTurnHop(ctx.sessionManager.getBranch());
+            const relay = readCurrentTurnRelayState(ctx.sessionManager.getBranch());
             const result = await resumeTeamMember(team.id, target.id, {
               message: params.message,
               fromLeader: leader,
-              currentHop: hop,
+              currentHop: relay.hop,
+              currentPairHops: relay.pairHops,
             });
             if (result.woke) {
               return text(`已恢复成员 ${result.member.name}，并已发送继续指令唤醒。`);
@@ -833,13 +848,14 @@ export function createTeamExtension(options: {
             let notifySuffix = "";
             if (card.status === "review" && card.reviewerId) {
               const latestTeam = getTeam(team.id) ?? team;
-              const hop = readCurrentTurnHop(ctx.sessionManager.getBranch());
+              const relay = readCurrentTurnRelayState(ctx.sessionManager.getBranch());
               const notified = await notifyCardReviewer({
                 team: latestTeam,
                 card,
                 actorName: member.name,
                 actorId: member.id,
-                currentHop: hop,
+                currentHop: relay.hop,
+                currentPairHops: relay.pairHops,
               });
               if (notified.notified && notified.reviewerName) {
                 notifySuffix = `，已自动通知审核人 ${notified.reviewerName}`;

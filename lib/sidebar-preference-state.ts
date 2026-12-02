@@ -38,12 +38,12 @@ export type SidebarPreferenceAction =
   | { type: "move_session"; source: string; target: string; visibleIds: string[] }
   | { type: "set_session_pinned"; sessionId: string; pinned: boolean }
   | { type: "set_session_pin_color"; sessionId: string; color: SessionPinColor }
-  | { type: "set_session_top_pinned"; sessionId: string; topPinned: boolean; projectId?: string }
+  | { type: "set_session_top_pinned"; sessionId: string; topPinned: boolean; projectId?: string; removeProjectId?: string }
   | { type: "move_top_pinned_session"; source: string; target: string; visibleIds: string[] }
   | { type: "move_top_pinned_project"; source: string; target: string; visibleIds: string[] }
   | { type: "sync_top_pinned_projects"; projectIds: string[] }
   | { type: "remove_projects"; ids: string[] }
-  | { type: "remove_sessions"; ids: string[] }
+  | { type: "remove_sessions"; ids: string[]; removedTopPinnedProjectIds?: string[] }
   | { type: "merge_legacy"; sessionOrder: string[]; pinnedSessionIds: string[] };
 
 export function uniquePreferenceIds(value: unknown): string[] {
@@ -189,12 +189,25 @@ export function reduceSidebarPreferences(
     const sessionOrder = removeIds(current.sessionOrder, action.ids);
     const pinnedSessionIds = removeIds(current.pinnedSessionIds, action.ids);
     const topPinnedSessionIds = removeIds(current.topPinnedSessionIds, action.ids);
+    const removedProjectIdentities = uniqueNormalizedProjectIds(action.removedTopPinnedProjectIds ?? []);
+    const topPinnedProjectOrder = removedProjectIdentities.length > 0
+      ? removeIds(current.topPinnedProjectOrder, removedProjectIdentities)
+      : current.topPinnedProjectOrder;
     if (
       sameIds(sessionOrder, current.sessionOrder)
       && sameIds(pinnedSessionIds, current.pinnedSessionIds)
       && sameIds(topPinnedSessionIds, current.topPinnedSessionIds)
+      && sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)
     ) return current;
-    return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), sessionOrder, pinnedSessionIds, topPinnedSessionIds, sessionPinColors: withoutPinColors(current.sessionPinColors, action.ids) };
+    return {
+      ...current,
+      revision: current.revision + (incrementRevision ? 1 : 0),
+      sessionOrder,
+      pinnedSessionIds,
+      topPinnedSessionIds,
+      topPinnedProjectOrder,
+      sessionPinColors: withoutPinColors(current.sessionPinColors, action.ids),
+    };
   }
   if (action.type === "set_session_pin_color") {
     const previous = Object.hasOwn(current.sessionPinColors, action.sessionId) ? current.sessionPinColors[action.sessionId] : DEFAULT_SESSION_PIN_COLOR;
@@ -220,9 +233,16 @@ export function reduceSidebarPreferences(
     return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), topPinnedProjectOrder };
   }
   if (action.type === "sync_top_pinned_projects") {
-    const topPinnedProjectOrder = orderTopPinnedProjects(action.projectIds, current.topPinnedProjectOrder);
-    if (sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)) return current;
-    return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), topPinnedProjectOrder };
+    // 初始化同步只补齐服务端尚未记录的项目，绝不因客户端会话列表较旧而删除服务端已有组序。
+    const incoming = uniqueNormalizedProjectIds(action.projectIds);
+    const existingSet = new Set(current.topPinnedProjectOrder);
+    const missing = incoming.filter((id) => !existingSet.has(id));
+    if (missing.length === 0) return current;
+    return {
+      ...current,
+      revision: current.revision + (incrementRevision ? 1 : 0),
+      topPinnedProjectOrder: [...missing, ...current.topPinnedProjectOrder],
+    };
   }
   const next = { ...current, revision: current.revision + (incrementRevision ? 1 : 0) };
   switch (action.type) {
@@ -244,6 +264,11 @@ export function reduceSidebarPreferences(
         // 已有项目保持原组序，避免再置顶同项目会话时顶乱已排好的置顶项目顺序；新项目置顶到最前面。
         if (projectIdentity && !current.topPinnedProjectOrder.includes(projectIdentity)) {
           next.topPinnedProjectOrder = [projectIdentity, ...current.topPinnedProjectOrder];
+        }
+      } else if (!action.topPinned && action.removeProjectId) {
+        const projectIdentity = normalizeProjectOrderId(action.removeProjectId);
+        if (projectIdentity) {
+          next.topPinnedProjectOrder = removeIds(current.topPinnedProjectOrder, [projectIdentity]);
         }
       }
       break;
@@ -282,6 +307,22 @@ export function rebaseSidebarPreferenceAction(
   }
   if (action.type === "move_top_pinned_project") {
     return { ...action, visibleIds: orderTopPinnedProjects(action.visibleIds, current.topPinnedProjectOrder) };
+  }
+  if (action.type === "sync_top_pinned_projects") {
+    // 冲突后放弃基于旧快照推导的同步集合，等待客户端拿到最新服务端快照后再按需补齐。
+    return { type: "sync_top_pinned_projects", projectIds: [] };
+  }
+  if (action.type === "set_session_top_pinned" && action.removeProjectId) {
+    // 冲突说明其他窗口可能已改动同项目的置顶会话，重放时不再附带基于旧快照推断的项目清理。
+    return {
+      type: action.type,
+      sessionId: action.sessionId,
+      topPinned: action.topPinned,
+      ...(action.projectId ? { projectId: action.projectId } : {}),
+    };
+  }
+  if (action.type === "remove_sessions" && action.removedTopPinnedProjectIds) {
+    return { type: action.type, ids: action.ids };
   }
   return action;
 }

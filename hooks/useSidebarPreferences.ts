@@ -5,6 +5,7 @@ import {
   orderProjectsByPreference,
   orderTopPinnedProjects,
   reconcileSessionPreferenceOrder,
+  rebaseSidebarPreferenceAction,
   reduceSidebarPreferences,
   type SessionPinColor,
   type SidebarPreferenceAction,
@@ -27,13 +28,16 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
   const [initialized, setInitialized] = useState(false);
   const preferencesRef = useRef(preferences);
   const revisionRef = useRef(preferences.revision);
+  const confirmedTopPinnedIdsRef = useRef(preferences.topPinnedSessionIds);
   const operationChainRef = useRef(Promise.resolve());
   const latestOperationRef = useRef(0);
   const previousSessionIdsRef = useRef<Set<string> | null>(null);
+  const previousSessionProjectsRef = useRef<Map<string, string>>(new Map());
 
   const commitSnapshot = useCallback((snapshot: SidebarPreferences) => {
     preferencesRef.current = snapshot;
     revisionRef.current = snapshot.revision;
+    confirmedTopPinnedIdsRef.current = snapshot.topPinnedSessionIds;
     setPreferences(snapshot);
   }, []);
 
@@ -89,6 +93,7 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
   }, [refresh]);
 
   const enqueue = useCallback((action: SidebarPreferenceAction) => {
+    const topPinnedBaseline = preferencesRef.current.topPinnedSessionIds;
     const optimistic = reduceSidebarPreferences(preferencesRef.current, action, false);
     if (optimistic === preferencesRef.current) return;
     const sequence = latestOperationRef.current + 1;
@@ -98,8 +103,19 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
 
     operationChainRef.current = operationChainRef.current.then(async () => {
       try {
-        const result = await patchSidebarPreferencesWithRetry(revisionRef.current, action);
+        // 乐观状态含有后续排队操作，不能用于验证清理条件；这里只比较服务端已确认的置顶列表。
+        // 前序请求可能已通过冲突重试读到远端新增项，后续请求即使用最新 revision，也不能沿用旧清理判断。
+        const confirmedIds = confirmedTopPinnedIdsRef.current;
+        const hasProjectCleanup = (action.type === "set_session_top_pinned" && action.removeProjectId)
+          || (action.type === "remove_sessions" && action.removedTopPinnedProjectIds);
+        const baselineChanged = topPinnedBaseline.length !== confirmedIds.length
+          || topPinnedBaseline.some((id, index) => id !== confirmedIds[index]);
+        const pendingAction = hasProjectCleanup && baselineChanged
+          ? rebaseSidebarPreferenceAction(preferencesRef.current, action)
+          : action;
+        const result = await patchSidebarPreferencesWithRetry(revisionRef.current, pendingAction);
         revisionRef.current = result.preferences.revision;
+        confirmedTopPinnedIdsRef.current = result.preferences.topPinnedSessionIds;
         if (result.conflict || sequence === latestOperationRef.current) {
           commitSnapshot(result.preferences);
         } else {
@@ -115,11 +131,42 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
   useEffect(() => {
     if (!initialized || !sessionsReady) return;
     const current = new Set(sessions.map((session) => session.id));
+    const currentProjects = new Map<string, string>();
+    for (const session of sessions) {
+      const identity = pinnedProjectIdentity(session);
+      if (identity) currentProjects.set(session.id, identity);
+    }
     const previous = previousSessionIdsRef.current;
+    const previousProjects = previousSessionProjectsRef.current;
     previousSessionIdsRef.current = current;
+    previousSessionProjectsRef.current = currentProjects;
     if (!previous) return;
     const removed = [...previous].filter((id) => !current.has(id));
-    if (removed.length > 0) enqueue({ type: "remove_sessions", ids: removed });
+    if (removed.length === 0) return;
+
+    const removedSet = new Set(removed);
+    const affectedProjects = new Set<string>();
+    const remainingTopPinnedIds: string[] = [];
+    for (const id of preferencesRef.current.topPinnedSessionIds) {
+      if (removedSet.has(id)) {
+        const projectId = previousProjects.get(id);
+        if (projectId) affectedProjects.add(projectId);
+      } else {
+        remainingTopPinnedIds.push(id);
+      }
+    }
+    let removedTopPinnedProjectIds: string[] | undefined;
+    // 只有当所有剩余置顶会话都能在本页会话列表里解析到项目时，才可安全确认某项目已被删空。
+    if (affectedProjects.size > 0 && remainingTopPinnedIds.every((id) => currentProjects.has(id))) {
+      const remainingProjects = new Set(remainingTopPinnedIds.map((id) => currentProjects.get(id)!));
+      const emptied = [...affectedProjects].filter((projectId) => !remainingProjects.has(projectId));
+      if (emptied.length > 0) removedTopPinnedProjectIds = emptied;
+    }
+    enqueue({
+      type: "remove_sessions",
+      ids: removed,
+      ...(removedTopPinnedProjectIds ? { removedTopPinnedProjectIds } : {}),
+    });
   }, [enqueue, initialized, sessions, sessionsReady]);
 
   const sessionOrder = useMemo(
@@ -172,18 +219,46 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
     enqueue({ type: "set_session_pinned", sessionId, pinned: !pinnedSessionIds.has(sessionId) });
   }, [enqueue, pinnedSessionIds]);
 
+  /** 仅当所有剩余置顶会话在本页均可解析且都不属于目标项目时，才随取消置顶一并清理项目组序。 */
+  const resolveEmptiedTopPinnedProject = useCallback((unpinnedSessionId: string): string | undefined => {
+    const session = sessionById.get(unpinnedSessionId);
+    const projectId = session ? pinnedProjectIdentity(session) : "";
+    if (!projectId) return undefined;
+    const remainingIds = preferencesRef.current.topPinnedSessionIds.filter((id) => id !== unpinnedSessionId);
+    for (const id of remainingIds) {
+      const other = sessionById.get(id);
+      if (!other) return undefined;
+      if (pinnedProjectIdentity(other) === projectId) return undefined;
+    }
+    return projectId;
+  }, [sessionById]);
+
   const toggleSessionTopPinned = useCallback((sessionId: string) => {
     const isTopPinned = preferencesRef.current.topPinnedSessionIds.includes(sessionId);
     const session = sessionById.get(sessionId);
     const projectId = !isTopPinned && session ? pinnedProjectIdentity(session) || undefined : undefined;
-    enqueue({ type: "set_session_top_pinned", sessionId, topPinned: !isTopPinned, ...(projectId ? { projectId } : {}) });
-  }, [enqueue, sessionById]);
+    const removeProjectId = isTopPinned ? resolveEmptiedTopPinnedProject(sessionId) : undefined;
+    enqueue({
+      type: "set_session_top_pinned",
+      sessionId,
+      topPinned: !isTopPinned,
+      ...(projectId ? { projectId } : {}),
+      ...(removeProjectId ? { removeProjectId } : {}),
+    });
+  }, [enqueue, resolveEmptiedTopPinnedProject, sessionById]);
 
   const setSessionTopPinned = useCallback((sessionId: string, topPinned: boolean) => {
     const session = sessionById.get(sessionId);
     const projectId = topPinned && session ? pinnedProjectIdentity(session) || undefined : undefined;
-    enqueue({ type: "set_session_top_pinned", sessionId, topPinned, ...(projectId ? { projectId } : {}) });
-  }, [enqueue, sessionById]);
+    const removeProjectId = !topPinned ? resolveEmptiedTopPinnedProject(sessionId) : undefined;
+    enqueue({
+      type: "set_session_top_pinned",
+      sessionId,
+      topPinned,
+      ...(projectId ? { projectId } : {}),
+      ...(removeProjectId ? { removeProjectId } : {}),
+    });
+  }, [enqueue, resolveEmptiedTopPinnedProject, sessionById]);
 
   const moveTopPinnedSession = useCallback((source: string, target: string) => {
     enqueue({ type: "move_top_pinned_session", source, target, visibleIds: topPinnedSessionIds });

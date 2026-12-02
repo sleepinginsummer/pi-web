@@ -314,6 +314,7 @@ function WorktreeProjectList({
     path: string,
     drag: {
       registerRef: (node: HTMLElement | null) => void;
+      registerHitRef?: (node: HTMLElement | null) => void;
       style?: React.CSSProperties;
       onDragStart: (path: string, event: React.DragEvent<HTMLDivElement>) => void;
       onDragEnd: () => void;
@@ -335,6 +336,7 @@ function WorktreeProjectList({
     >
       {worktrees.map((path) => renderItem(path, {
         registerRef: reorder.registerItem(path),
+        registerHitRef: reorder.registerHitArea(path),
         style: reorder.getItemStyle(path),
         onDragStart: reorder.startDrag,
         onDragEnd: reorder.endDrag,
@@ -1089,6 +1091,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             children?: ReactNode,
             drag?: {
               registerRef: (node: HTMLElement | null) => void;
+              registerHitRef?: (node: HTMLElement | null) => void;
               style?: React.CSSProperties;
               onDragStart: (path: string, event: React.DragEvent<HTMLDivElement>) => void;
               onDragEnd: () => void;
@@ -1227,6 +1230,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                   ) : undefined,
                   {
                     registerRef: projectReorder.registerItem(group.path),
+                    registerHitRef: projectReorder.registerHitArea(group.path),
                     style: projectReorder.getItemStyle(group.path),
                     onDragStart: projectReorder.startDrag,
                     onDragEnd: projectReorder.endDrag,

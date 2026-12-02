@@ -37,6 +37,7 @@ interface ProjectSectionProps {
   };
   drag?: {
     registerRef?: (node: HTMLElement | null) => void;
+    registerHitRef?: (node: HTMLElement | null) => void;
     style?: CSSProperties;
     onDragStart?: (path: string, event: DragEvent<HTMLDivElement>) => void;
     onDragEnd?: () => void;
@@ -146,6 +147,7 @@ function ProjectHeader({
 
   return (
     <div
+      ref={drag?.registerHitRef}
       draggable={!project.isMobile}
       onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
@@ -336,6 +338,7 @@ export function PinnedSessionsSection({
             })}
             drag={canDragGroups && group.identity !== "" ? {
               registerRef: groupReorder.registerItem(group.identity),
+              registerHitRef: groupReorder.registerHitArea(group.identity),
               style: groupReorder.getItemStyle(group.identity),
               isDragging: groupReorder.isDragging,
               onDragStart: (event) => groupReorder.startDrag(group.identity, event),
@@ -368,6 +371,7 @@ function PinnedProjectGroupSection({
   onToggleGroup: (identity: string) => void;
   drag?: {
     registerRef: (node: HTMLElement | null) => void;
+    registerHitRef?: (node: HTMLElement | null) => void;
     style?: CSSProperties;
     isDragging: boolean;
     onDragStart: (event: DragEvent<HTMLDivElement>) => void;
@@ -403,6 +407,7 @@ function PinnedProjectGroupSection({
     <div ref={drag?.registerRef} data-pinned-group={group.path || undefined} style={drag?.style}>
       {group.path !== "" && (
         <div
+          ref={drag?.registerHitRef}
           draggable={Boolean(drag)}
           onDragStart={drag ? (event) => {
             event.stopPropagation();

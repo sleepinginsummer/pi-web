@@ -19,7 +19,7 @@ test("共享 reducer 同时驱动乐观状态和服务端动作", () => {
 });
 
 test("普通更新通过 adapter 在冲突后有界重放", () => {
-  assert.match(source, /patchSidebarPreferencesWithRetry\(revisionRef\.current, action\)/);
+  assert.match(source, /patchSidebarPreferencesWithRetry\(revisionRef\.current, pendingAction\)/);
   assert.match(clientSource, /rebaseSidebarPreferenceAction\(first\.preferences, action\)/);
   assert.equal((clientSource.match(/if \(!first\.conflict\)/g) ?? []).length, 1);
 });
@@ -27,7 +27,7 @@ test("普通更新通过 adapter 在冲突后有界重放", () => {
 test("会话清理只提交首次完整列表之后明确消失的 ID", () => {
   assert.match(source, /previousSessionIdsRef/);
   assert.match(source, /const removed = \[\.\.\.previous\]\.filter/);
-  assert.match(source, /enqueue\(\{ type: "remove_sessions", ids: removed \}\)/);
+  assert.match(source, /type: "remove_sessions",\s*ids: removed/);
   assert.doesNotMatch(source, /prune_sessions|validIds/);
 });
 
@@ -39,6 +39,166 @@ test("旧浏览器偏好只在服务端迁移未完成时提交", () => {
 
 test("toggleSessionTopPinned 读取最新偏好 ref，未进列表的新置顶会话也可立即取消置顶", () => {
   assert.match(source, /const isTopPinned = preferencesRef\.current\.topPinnedSessionIds\.includes\(sessionId\);/);
-  assert.match(source, /enqueue\(\{ type: "set_session_top_pinned", sessionId, topPinned: !isTopPinned, \.\.\.\(projectId \? \{ projectId \} : \{\}\) \}\);/);
+  assert.match(source, /type: "set_session_top_pinned",\s*sessionId,\s*topPinned: !isTopPinned/);
   assert.doesNotMatch(source, /!topPinnedSessionIdSet\.has\(sessionId\)/);
 });
+
+test("较旧的会话列表不会改乱服务端置顶项目组序，仅在明确取消置顶或删除最后一个置顶会话时清理", async () => {
+  const { JSDOM } = await import("jsdom");
+  const { createJiti } = await import("jiti");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost" });
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevNavigator = globalThis.navigator;
+  const prevFetch = globalThis.fetch;
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: dom.window },
+    document: { configurable: true, value: dom.window.document },
+    navigator: { configurable: true, value: dom.window.navigator },
+  });
+  try {
+    const { act, cleanup, renderHook } = await import("@testing-library/react");
+    const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
+    const { useSidebarPreferences } = await jiti.import("./useSidebarPreferences.ts");
+    const { emptySidebarPreferences, reduceSidebarPreferences } = await jiti.import("../lib/sidebar-preference-state.ts");
+
+    const session = (id) => ({ id, cwd: `/repo-${id}`, created: "", modified: "" });
+    let server = {
+      ...emptySidebarPreferences(),
+      revision: 1,
+      legacyMigrationCompleted: true,
+      topPinnedSessionIds: ["a", "b", "c"],
+      topPinnedProjectOrder: ["/repo-a", "/repo-b", "/repo-c"],
+    };
+    const patches = [];
+    globalThis.fetch = async (_url, init) => {
+      if (init?.method === "PATCH") {
+        const { action, expectedRevision } = JSON.parse(init.body);
+        patches.push(action);
+        assert.equal(expectedRevision, server.revision);
+        server = reduceSidebarPreferences(server, action, true);
+      }
+      return { ok: true, status: 200, json: async () => ({ preferences: structuredClone(server) }) };
+    };
+
+    const hook = renderHook(({ sessions }) => useSidebarPreferences(sessions, true), {
+      initialProps: { sessions: [session("a"), session("c")] },
+    });
+    await act(async () => {});
+    // 会话列表暂时缺少 b 时，不发出清理请求，也不改乱服务端顺序。
+    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-a", "/repo-b", "/repo-c"]);
+    assert.equal(patches.length, 0);
+
+    // 列表补齐 b 后依然保持原顺序 A -> B -> C。
+    await act(async () => hook.rerender({ sessions: [session("a"), session("b"), session("c")] }));
+    await act(async () => {});
+    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-a", "/repo-b", "/repo-c"]);
+    assert.equal(patches.length, 0);
+
+    // 明确取消置顶 b 后，同步清理 /repo-b。
+    await act(async () => hook.result.current.toggleSessionTopPinned("b"));
+    await act(async () => {});
+    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-a", "/repo-c"]);
+
+    // 明确从完整列表移除 a 后，同步清理 /repo-a。
+    await act(async () => hook.rerender({ sessions: [session("b"), session("c")] }));
+    await act(async () => {});
+    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-c"]);
+
+    cleanup();
+  } finally {
+    Object.defineProperties(globalThis, {
+      window: { configurable: true, value: prevWindow },
+      document: { configurable: true, value: prevDocument },
+      navigator: { configurable: true, value: prevNavigator },
+    });
+    globalThis.fetch = prevFetch;
+  }
+});
+
+for (const operation of ["unpin", "remove"]) {
+  test(`前序请求冲突后，排队的${operation === "unpin" ? "取消置顶" : "删除会话"}不会清理仍有远端置顶会话的项目组序`, async () => {
+    const { JSDOM } = await import("jsdom");
+    const { createJiti } = await import("jiti");
+    const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost" });
+    const previousDescriptors = Object.fromEntries(
+      ["window", "document", "navigator", "fetch"].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+    );
+    Object.defineProperties(globalThis, {
+      window: { configurable: true, value: dom.window },
+      document: { configurable: true, value: dom.window.document },
+      navigator: { configurable: true, value: dom.window.navigator },
+    });
+    const { act, cleanup, renderHook } = await import("@testing-library/react");
+    try {
+      const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
+      const { useSidebarPreferences } = await jiti.import("./useSidebarPreferences.ts");
+      const { emptySidebarPreferences, reduceSidebarPreferences } = await jiti.import("../lib/sidebar-preference-state.ts");
+      let server = {
+        ...emptySidebarPreferences(),
+        revision: 1,
+        legacyMigrationCompleted: true,
+        topPinnedSessionIds: ["a1", "a2", "b", "c"],
+        topPinnedProjectOrder: ["/b", "/a", "/c"],
+      };
+      const acceptedActions = [];
+      let conflicts = 0;
+      let releaseConflict;
+      const conflictGate = new Promise((resolve) => { releaseConflict = resolve; });
+      globalThis.fetch = async (_url, init) => {
+        if (init?.method === "PATCH") {
+          const { action, expectedRevision } = JSON.parse(init.body);
+          if (expectedRevision !== server.revision) {
+            conflicts += 1;
+            const snapshot = structuredClone(server);
+            await conflictGate;
+            return { ok: false, status: 409, json: async () => ({ preferences: snapshot }) };
+          }
+          acceptedActions.push(action);
+          server = reduceSidebarPreferences(server, action, true);
+        }
+        const snapshot = structuredClone(server);
+        return { ok: true, status: 200, json: async () => ({ preferences: snapshot }) };
+      };
+      const sessions = ["a1", "a2", "a3", "b", "c"].map((id) => ({
+        id, cwd: id.startsWith("a") ? "/a" : `/${id}`, created: "", modified: "",
+      }));
+      const hook = renderHook(({ sessions }) => useSidebarPreferences(sessions, true), {
+        initialProps: { sessions },
+      });
+      await act(async () => {});
+
+      // 另一窗口新增同项目的置顶；本窗口尚未读到该偏好，连续提交两次清理。
+      server = reduceSidebarPreferences(server, {
+        type: "set_session_top_pinned", sessionId: "a3", topPinned: true, projectId: "/a",
+      }, true);
+      await act(async () => {
+        if (operation === "unpin") {
+          hook.result.current.toggleSessionTopPinned("a1");
+          hook.result.current.toggleSessionTopPinned("a2");
+        } else {
+          hook.rerender({ sessions: sessions.filter((session) => session.id !== "a1") });
+        }
+      });
+      if (operation === "remove") {
+        await act(async () => {
+          hook.rerender({ sessions: sessions.filter((session) => !["a1", "a2"].includes(session.id)) });
+        });
+      }
+      await act(async () => { releaseConflict(); });
+
+      assert.equal(conflicts, 1);
+      assert.deepEqual(server.topPinnedSessionIds, ["a3", "b", "c"]);
+      assert.deepEqual(server.topPinnedProjectOrder, ["/b", "/a", "/c"]);
+      assert.deepEqual(hook.result.current.topPinnedProjectOrder, server.topPinnedProjectOrder);
+      assert.ok(acceptedActions.every((action) => !action.removeProjectId && !action.removedTopPinnedProjectIds));
+    } finally {
+      cleanup();
+      dom.window.close();
+      for (const [key, descriptor] of Object.entries(previousDescriptors)) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else delete globalThis[key];
+      }
+    }
+  });
+}

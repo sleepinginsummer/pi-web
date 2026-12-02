@@ -51,12 +51,15 @@ function parseAction(value: unknown): SidebarPreferenceAction | null {
         : null;
     case "set_session_top_pinned": {
       if (!validString(body.sessionId, MAX_SESSION_ID_LENGTH) || typeof body.topPinned !== "boolean") return null;
-      if (body.projectId === undefined) {
-        return { type: body.type, sessionId: body.sessionId, topPinned: body.topPinned };
-      }
-      return validString(body.projectId, MAX_PROJECT_LENGTH)
-        ? { type: body.type, sessionId: body.sessionId, topPinned: body.topPinned, projectId: body.projectId }
-        : null;
+      if (body.projectId !== undefined && !validString(body.projectId, MAX_PROJECT_LENGTH)) return null;
+      if (body.removeProjectId !== undefined && !validString(body.removeProjectId, MAX_PROJECT_LENGTH)) return null;
+      return {
+        type: body.type,
+        sessionId: body.sessionId,
+        topPinned: body.topPinned,
+        ...(body.projectId !== undefined ? { projectId: body.projectId } : {}),
+        ...(body.removeProjectId !== undefined ? { removeProjectId: body.removeProjectId } : {}),
+      };
     }
     case "move_top_pinned_session": {
       const visibleIds = stringArray(body.visibleIds, MAX_SESSION_ID_LENGTH);
@@ -80,7 +83,10 @@ function parseAction(value: unknown): SidebarPreferenceAction | null {
     }
     case "remove_sessions": {
       const ids = stringArray(body.ids, MAX_SESSION_ID_LENGTH);
-      return ids ? { type: body.type, ids } : null;
+      if (!ids) return null;
+      if (body.removedTopPinnedProjectIds === undefined) return { type: body.type, ids };
+      const removedTopPinnedProjectIds = stringArray(body.removedTopPinnedProjectIds, MAX_PROJECT_LENGTH);
+      return removedTopPinnedProjectIds ? { type: body.type, ids, removedTopPinnedProjectIds } : null;
     }
     case "merge_legacy": {
       const sessionOrder = stringArray(body.sessionOrder, MAX_SESSION_ID_LENGTH);

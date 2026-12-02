@@ -41,6 +41,7 @@ export function useReorderDrag({
   const dragStateRef = useRef<ActiveDragState | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const itemNodesRef = useRef(new Map<string, HTMLElement>());
+  const hitNodesRef = useRef(new Map<string, HTMLElement>());
 
   const updateDragState = useCallback((next: ActiveDragState | null) => {
     dragStateRef.current = next;
@@ -50,6 +51,12 @@ export function useReorderDrag({
   const registerItem = useCallback((id: string) => (node: HTMLElement | null) => {
     if (node) itemNodesRef.current.set(id, node);
     else itemNodesRef.current.delete(id);
+  }, []);
+
+  /** 可选：为不等高容器（如展开后的项目块）单独注册命中区域（如标题栏），不影响整块排挤位移。 */
+  const registerHitArea = useCallback((id: string) => (node: HTMLElement | null) => {
+    if (node) hitNodesRef.current.set(id, node);
+    else hitNodesRef.current.delete(id);
   }, []);
 
   const measureRects = useCallback((): ReorderItemRect[] => {
@@ -67,10 +74,15 @@ export function useReorderDrag({
       const node = itemNodesRef.current.get(id);
       if (!node) continue;
       const rect = node.getBoundingClientRect();
+      const hitNode = hitNodesRef.current.get(id);
+      const hitRect = hitNode ? hitNode.getBoundingClientRect() : null;
       rects.push({
         id,
         top: rect.top - containerTop,
         height: rect.height,
+        ...(hitRect && hitRect.height > 0
+          ? { hitTop: hitRect.top - containerTop, hitHeight: hitRect.height }
+          : null),
       });
     }
     return rects;
@@ -148,6 +160,7 @@ export function useReorderDrag({
     isDragging: dragState !== null,
     draggingId: dragState?.sourceId ?? null,
     registerItem,
+    registerHitArea,
     startDrag,
     endDrag,
     handleContainerDragOver,
