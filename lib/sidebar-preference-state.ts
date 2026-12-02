@@ -27,6 +27,8 @@ export interface SidebarPreferences {
   pinnedSessionIds: string[];
   /** 顶部独立置顶区的有序会话 ID 列表，与项目内彩色标记（pinnedSessionIds）相互独立。 */
   topPinnedSessionIds: string[];
+  /** 顶部独立置顶区的有序项目分组标识列表，与下方项目列表顺序独立，删除单个会话时保持组序稳定。 */
+  topPinnedProjectOrder: string[];
   /** 只保存已 Pin 且非默认色的会话。 */
   sessionPinColors: Record<string, SessionPinColor>;
 }
@@ -36,8 +38,10 @@ export type SidebarPreferenceAction =
   | { type: "move_session"; source: string; target: string; visibleIds: string[] }
   | { type: "set_session_pinned"; sessionId: string; pinned: boolean }
   | { type: "set_session_pin_color"; sessionId: string; color: SessionPinColor }
-  | { type: "set_session_top_pinned"; sessionId: string; topPinned: boolean }
+  | { type: "set_session_top_pinned"; sessionId: string; topPinned: boolean; projectId?: string }
   | { type: "move_top_pinned_session"; source: string; target: string; visibleIds: string[] }
+  | { type: "move_top_pinned_project"; source: string; target: string; visibleIds: string[] }
+  | { type: "sync_top_pinned_projects"; projectIds: string[] }
   | { type: "remove_projects"; ids: string[] }
   | { type: "remove_sessions"; ids: string[] }
   | { type: "merge_legacy"; sessionOrder: string[]; pinnedSessionIds: string[] };
@@ -45,6 +49,29 @@ export type SidebarPreferenceAction =
 export function uniquePreferenceIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return [...new Set(value.filter((item): item is string => typeof item === "string" && item.length > 0))];
+}
+
+function normalizeProjectOrderId(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const windows = /^(?:[a-z]:[\\/]|[\\/]{2})/i.test(trimmed);
+  const slashed = windows ? trimmed.replace(/\\/g, "/") : trimmed;
+  const normalized = slashed.length > 1 ? slashed.replace(/\/+$/, "") : slashed;
+  return windows ? normalized.toLowerCase() : normalized;
+}
+
+function uniqueNormalizedProjectIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string" || item.length === 0) continue;
+    const identity = normalizeProjectOrderId(item);
+    if (!identity || seen.has(identity)) continue;
+    seen.add(identity);
+    normalized.push(identity);
+  }
+  return normalized;
 }
 
 export function emptySidebarPreferences(): SidebarPreferences {
@@ -56,6 +83,7 @@ export function emptySidebarPreferences(): SidebarPreferences {
     sessionOrder: [],
     pinnedSessionIds: [],
     topPinnedSessionIds: [],
+    topPinnedProjectOrder: [],
     sessionPinColors: {},
   };
 }
@@ -85,6 +113,7 @@ export function parseSidebarPreferences(value: unknown): SidebarPreferences {
     sessionOrder: uniquePreferenceIds(raw.sessionOrder),
     pinnedSessionIds,
     topPinnedSessionIds: uniquePreferenceIds(raw.topPinnedSessionIds),
+    topPinnedProjectOrder: uniqueNormalizedProjectIds(raw.topPinnedProjectOrder),
     sessionPinColors: parseSessionPinColors(raw.sessionPinColors, pinnedSessionIds),
   };
 }
@@ -151,8 +180,10 @@ export function reduceSidebarPreferences(
   if (action.type === "merge_legacy" && current.legacyMigrationCompleted) return current;
   if (action.type === "remove_projects") {
     const projectOrder = removeIds(current.projectOrder, action.ids);
-    if (sameIds(projectOrder, current.projectOrder)) return current;
-    return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), projectOrder };
+    const removedProjectIdentities = uniqueNormalizedProjectIds(action.ids);
+    const topPinnedProjectOrder = removeIds(current.topPinnedProjectOrder, removedProjectIdentities);
+    if (sameIds(projectOrder, current.projectOrder) && sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)) return current;
+    return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), projectOrder, topPinnedProjectOrder };
   }
   if (action.type === "remove_sessions") {
     const sessionOrder = removeIds(current.sessionOrder, action.ids);
@@ -180,6 +211,19 @@ export function reduceSidebarPreferences(
     if (sameIds(topPinnedSessionIds, current.topPinnedSessionIds)) return current;
     return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), topPinnedSessionIds };
   }
+  if (action.type === "move_top_pinned_project") {
+    const visible = uniqueNormalizedProjectIds(action.visibleIds);
+    const source = normalizeProjectOrderId(action.source);
+    const target = normalizeProjectOrderId(action.target);
+    const topPinnedProjectOrder = moveVisibleItem(current.topPinnedProjectOrder, visible, source, target);
+    if (sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)) return current;
+    return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), topPinnedProjectOrder };
+  }
+  if (action.type === "sync_top_pinned_projects") {
+    const topPinnedProjectOrder = orderTopPinnedProjects(action.projectIds, current.topPinnedProjectOrder);
+    if (sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)) return current;
+    return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), topPinnedProjectOrder };
+  }
   const next = { ...current, revision: current.revision + (incrementRevision ? 1 : 0) };
   switch (action.type) {
     case "move_project":
@@ -195,6 +239,13 @@ export function reduceSidebarPreferences(
       break;
     case "set_session_top_pinned":
       next.topPinnedSessionIds = setTopPinned(current.topPinnedSessionIds, action.sessionId, action.topPinned);
+      if (action.topPinned && action.projectId) {
+        const projectIdentity = normalizeProjectOrderId(action.projectId);
+        // 已有项目保持原组序，避免再置顶同项目会话时顶乱已排好的置顶项目顺序；新项目置顶到最前面。
+        if (projectIdentity && !current.topPinnedProjectOrder.includes(projectIdentity)) {
+          next.topPinnedProjectOrder = [projectIdentity, ...current.topPinnedProjectOrder];
+        }
+      }
       break;
     case "merge_legacy":
       next.sessionOrder = mergeOrder(current.sessionOrder, action.sessionOrder);
@@ -229,7 +280,20 @@ export function rebaseSidebarPreferenceAction(
     const visibleSet = new Set(uniquePreferenceIds(action.visibleIds));
     return { ...action, visibleIds: current.topPinnedSessionIds.filter((id) => visibleSet.has(id)) };
   }
+  if (action.type === "move_top_pinned_project") {
+    return { ...action, visibleIds: orderTopPinnedProjects(action.visibleIds, current.topPinnedProjectOrder) };
+  }
   return action;
+}
+
+/** 置顶区项目分组按独立偏好排序：已记录项目保留手排顺序，新出现的置顶项目排在最前面。 */
+export function orderTopPinnedProjects(visibleProjectIds: readonly string[], storedOrder: readonly string[]): string[] {
+  const visible = uniqueNormalizedProjectIds(visibleProjectIds);
+  const visibleSet = new Set(visible);
+  const retained = uniqueNormalizedProjectIds(storedOrder).filter((id) => visibleSet.has(id));
+  const retainedSet = new Set(retained);
+  const added = visible.filter((id) => !retainedSet.has(id));
+  return [...added, ...retained];
 }
 
 export function reconcileSessionPreferenceOrder(

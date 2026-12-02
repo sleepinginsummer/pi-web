@@ -3,12 +3,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   orderProjectsByPreference,
+  orderTopPinnedProjects,
   reconcileSessionPreferenceOrder,
   reduceSidebarPreferences,
   type SessionPinColor,
   type SidebarPreferenceAction,
   type SidebarPreferences,
 } from "@/lib/sidebar-preference-state";
+import { pinnedProjectIdentity } from "@/lib/project-groups";
 import {
   clearLegacySidebarPreferences,
   fetchSidebarPreferences,
@@ -134,6 +136,29 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
   }, [preferences.topPinnedSessionIds, sessions]);
   const topPinnedSessionIdSet = useMemo(() => new Set(topPinnedSessionIds), [topPinnedSessionIds]);
 
+  const sessionById = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
+
+  /** 按当前置顶会话首次出现顺序提取出的活跃项目组；用于在初始化或删空项目后锁定/清理 topPinnedProjectOrder。 */
+  const activeTopPinnedProjects = useMemo(() => {
+    const projectIds: string[] = [];
+    const seen = new Set<string>();
+    for (const sessionId of topPinnedSessionIds) {
+      const session = sessionById.get(sessionId);
+      if (!session) continue;
+      const identity = pinnedProjectIdentity(session);
+      if (!identity || seen.has(identity)) continue;
+      seen.add(identity);
+      projectIds.push(identity);
+    }
+    return projectIds;
+  }, [sessionById, topPinnedSessionIds]);
+
+  useEffect(() => {
+    if (!initialized || !sessionsReady) return;
+    // 只有当活跃置顶项目集合或旧数据缺失的组序需要补齐/清理时才会产生实际写入；幂等无多余请求。
+    enqueue({ type: "sync_top_pinned_projects", projectIds: activeTopPinnedProjects });
+  }, [activeTopPinnedProjects, enqueue, initialized, sessionsReady]);
+
   const sessionPinColors = useMemo(
     () => new Map(Object.entries(preferences.sessionPinColors)),
     [preferences.sessionPinColors],
@@ -149,16 +174,29 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
 
   const toggleSessionTopPinned = useCallback((sessionId: string) => {
     const isTopPinned = preferencesRef.current.topPinnedSessionIds.includes(sessionId);
-    enqueue({ type: "set_session_top_pinned", sessionId, topPinned: !isTopPinned });
-  }, [enqueue]);
+    const session = sessionById.get(sessionId);
+    const projectId = !isTopPinned && session ? pinnedProjectIdentity(session) || undefined : undefined;
+    enqueue({ type: "set_session_top_pinned", sessionId, topPinned: !isTopPinned, ...(projectId ? { projectId } : {}) });
+  }, [enqueue, sessionById]);
 
   const setSessionTopPinned = useCallback((sessionId: string, topPinned: boolean) => {
-    enqueue({ type: "set_session_top_pinned", sessionId, topPinned });
-  }, [enqueue]);
+    const session = sessionById.get(sessionId);
+    const projectId = topPinned && session ? pinnedProjectIdentity(session) || undefined : undefined;
+    enqueue({ type: "set_session_top_pinned", sessionId, topPinned, ...(projectId ? { projectId } : {}) });
+  }, [enqueue, sessionById]);
 
   const moveTopPinnedSession = useCallback((source: string, target: string) => {
     enqueue({ type: "move_top_pinned_session", source, target, visibleIds: topPinnedSessionIds });
   }, [enqueue, topPinnedSessionIds]);
+
+  const moveTopPinnedProject = useCallback((source: string, target: string, visibleProjects: string[]) => {
+    enqueue({
+      type: "move_top_pinned_project",
+      source,
+      target,
+      visibleIds: orderTopPinnedProjects(visibleProjects, preferencesRef.current.topPinnedProjectOrder),
+    });
+  }, [enqueue]);
 
   const setSessionPinColor = useCallback((sessionId: string, color: SessionPinColor) => {
     enqueue({ type: "set_session_pin_color", sessionId, color });
@@ -189,6 +227,7 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
     topPinnedSessionIds,
     rawTopPinnedSessionIds: preferences.topPinnedSessionIds,
     topPinnedSessionIdSet,
+    topPinnedProjectOrder: preferences.topPinnedProjectOrder,
     sessionPinColors,
     getProjectOrder,
     moveSession,
@@ -196,6 +235,7 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
     toggleSessionTopPinned,
     setSessionTopPinned,
     moveTopPinnedSession,
+    moveTopPinnedProject,
     setSessionPinColor,
     moveProject,
     removeProjects,

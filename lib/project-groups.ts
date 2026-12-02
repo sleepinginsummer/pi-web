@@ -16,6 +16,12 @@ export function sidebarProjectPath(session: Pick<SessionInfo, "cwd" | "isWorktre
   return session.isWorktree ? session.cwd : (session.projectRoot ?? session.cwd);
 }
 
+/** 会话在顶部置顶区所属项目分组的归一化路径标识（worktree 归入其主仓库项目组）。 */
+export function pinnedProjectIdentity(session: Pick<SessionInfo, "cwd" | "isWorktree" | "projectRoot">): string {
+  const path = session.isWorktree ? (session.projectRoot ?? session.cwd) : (session.projectRoot ?? session.cwd);
+  return path ? portablePathIdentity(path) : "";
+}
+
 /** 将当前 cwd 与 checkout 元数据解析为同一侧边栏项目身份。 */
 export function resolveSidebarProjectPath(
   sessions: readonly SessionInfo[],

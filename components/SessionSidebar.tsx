@@ -22,7 +22,8 @@ import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { DismissButton } from "./DismissButton";
 import { FileExplorer, type FileExplorerHandle } from "./FileExplorer";
-import { PinnedSessionsSection, ProjectSection, type SessionTreeSharedProps } from "./ProjectSection";
+import { PinnedSessionsSection, PROJECT_DRAG_TYPE, ProjectSection, type SessionTreeSharedProps } from "./ProjectSection";
+import { useReorderDrag } from "@/hooks/useReorderDrag";
 import { collectTopPinnedSessionIds } from "@/lib/session-tree";
 import { TrashPanel } from "./TrashPanel";
 import { SessionSearch } from "./SessionSearch";
@@ -302,6 +303,46 @@ function PiWebTitle() {
 }
 const EMPTY_SESSION_ID_SET: ReadonlySet<string> = new Set();
 
+function WorktreeProjectList({
+  worktrees,
+  onMove,
+  renderItem,
+}: {
+  worktrees: readonly string[];
+  onMove: (source: string, target: string) => void;
+  renderItem: (
+    path: string,
+    drag: {
+      registerRef: (node: HTMLElement | null) => void;
+      style?: React.CSSProperties;
+      onDragStart: (path: string, event: React.DragEvent<HTMLDivElement>) => void;
+      onDragEnd: () => void;
+    },
+  ) => ReactNode;
+}) {
+  const reorder = useReorderDrag({
+    dragType: PROJECT_DRAG_TYPE,
+    itemIds: worktrees,
+    onCommit: onMove,
+  });
+  return (
+    <div
+      ref={reorder.containerRef}
+      data-worktree-directories
+      onDragOver={reorder.handleContainerDragOver}
+      onDragLeave={reorder.handleContainerDragLeave}
+      onDrop={reorder.handleContainerDrop}
+    >
+      {worktrees.map((path) => renderItem(path, {
+        registerRef: reorder.registerItem(path),
+        style: reorder.getItemStyle(path),
+        onDragStart: reorder.startDrag,
+        onDragEnd: reorder.endDrag,
+      }))}
+    </div>
+  );
+}
+
 export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onFileEntryMoved, onFileEntryDeleted, onSessionsChange }: Props) {
   const { t } = useI18n();
   const isMobile = useIsMobile();
@@ -317,6 +358,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     sessionOrder,
     pinnedSessionIds: pinnedIds,
     rawTopPinnedSessionIds,
+    topPinnedProjectOrder,
     sessionPinColors,
     getProjectOrder,
     moveSession,
@@ -324,6 +366,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     toggleSessionTopPinned,
     setSessionTopPinned,
     moveTopPinnedSession,
+    moveTopPinnedProject,
     setSessionPinColor,
     moveProject,
     projects: knownProjects,
@@ -770,6 +813,16 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     () => groupSidebarProjects(visibleProjects, visibleSessions, worktreeState, getProjectOrder),
     [visibleProjects, visibleSessions, worktreeState, getProjectOrder],
   );
+  const projectGroupPaths = useMemo(() => projectGroups.map((group) => group.path), [projectGroups]);
+  const handleMoveSidebarProject = useCallback((source: string, target: string) => {
+    const move = resolveSidebarProjectMove(projectGroups, source, target);
+    if (move) moveProject(move.source, move.target, move.visibleIds);
+  }, [moveProject, projectGroups]);
+  const projectReorder = useReorderDrag({
+    dragType: PROJECT_DRAG_TYPE,
+    itemIds: projectGroupPaths,
+    onCommit: handleMoveSidebarProject,
+  });
   const selectedParentProject = projectGroups.find((group) => group.worktrees.some((path) => samePortablePath(path, selectedProject ?? "")))?.path;
   useEffect(() => {
     if (!selectedParentProject) return;
@@ -1031,7 +1084,16 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             const path = sidebarProjectPath(session);
             return { name: projectName(path), path };
           };
-          const renderProject = (project: string, children?: ReactNode) => {
+          const renderProject = (
+            project: string,
+            children?: ReactNode,
+            drag?: {
+              registerRef: (node: HTMLElement | null) => void;
+              style?: React.CSSProperties;
+              onDragStart: (path: string, event: React.DragEvent<HTMLDivElement>) => void;
+              onDragEnd: () => void;
+            },
+          ) => {
             const collapsed = collapsedProjects.has(project);
             const projectSessions = sessionsForProject(visibleSessions, project);
             const unpinnedProjectSessions = projectSessions.filter((session) => (
@@ -1071,16 +1133,14 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                       return next;
                     });
                   },
-                  onMove: (source, target) => {
-                    const move = resolveSidebarProjectMove(projectGroups, source, target);
-                    if (move) moveProject(move.source, move.target, move.visibleIds);
-                  },
+                  onMove: (source, target) => handleMoveSidebarProject(source, target),
                   onRemove: () => {
                     setProjectRemovalError(null);
                     setProjectPendingRemoval(project);
                   },
                   onNewSession: () => handleNewSession(project),
                 }}
+                drag={drag}
                 treeProps={sharedTreeProps}
               >
                 {children}
@@ -1136,6 +1196,8 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                 title={t("sidebar.pinned")}
                 sessions={topPinnedSessions}
                 sessionOrder={visibleTopPinnedSessionIds}
+                projectOrder={topPinnedProjectOrder}
+                onMoveProject={moveTopPinnedProject}
                 onNewSession={(path) => handleNewSession(path, { topPinOnCreate: true })}
                 formatNewSessionLabel={(name) => t("sidebar.newPinnedSessionInProject", { name })}
                 treeProps={{
@@ -1149,11 +1211,28 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                   {t("sidebar.projects")}
                 </div>
               )}
-              {projectGroups.map((group) => renderProject(group.path, group.worktrees.length > 0 ? (
-                <div data-worktree-directories>
-                  {group.worktrees.map((path) => renderProject(path))}
-                </div>
-              ) : undefined))}
+              <div
+                ref={projectReorder.containerRef}
+                onDragOver={projectReorder.handleContainerDragOver}
+                onDragLeave={projectReorder.handleContainerDragLeave}
+                onDrop={projectReorder.handleContainerDrop}
+              >
+                {projectGroups.map((group) => renderProject(group.path,
+                  group.worktrees.length > 0 ? (
+                    <WorktreeProjectList
+                      worktrees={group.worktrees}
+                      onMove={handleMoveSidebarProject}
+                      renderItem={(path, drag) => renderProject(path, undefined, drag)}
+                    />
+                  ) : undefined,
+                  {
+                    registerRef: projectReorder.registerItem(group.path),
+                    style: projectReorder.getItemStyle(group.path),
+                    onDragStart: projectReorder.startDrag,
+                    onDragEnd: projectReorder.endDrag,
+                  },
+                ))}
+              </div>
             </>
           );
         })()}

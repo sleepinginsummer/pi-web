@@ -2,14 +2,15 @@
 
 import { ChevronRight, Folder, FolderOpen } from "lucide-react";
 import type { BackgroundActivityMap } from "@/hooks/useRunningSessions";
-import { useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type ReactNode } from "react";
 import type { SessionInfo } from "@/lib/types";
 import { buildSessionTree, type SessionTreeNode } from "@/lib/session-tree";
 import { portablePathIdentity } from "@/lib/path-equality";
 import { sidebarProjectPath } from "@/lib/project-groups";
 import { SessionItem } from "./SessionItem";
 import { ProjectMark } from "./ProjectMark";
-import type { SessionPinColor } from "@/lib/sidebar-preference-state";
+import { orderTopPinnedProjects, type SessionPinColor } from "@/lib/sidebar-preference-state";
+import { useReorderDrag } from "@/hooks/useReorderDrag";
 
 interface ProjectSectionProps {
   project: {
@@ -34,19 +35,33 @@ interface ProjectSectionProps {
     onRemove: () => void;
     onNewSession: () => void;
   };
+  drag?: {
+    registerRef?: (node: HTMLElement | null) => void;
+    style?: CSSProperties;
+    onDragStart?: (path: string, event: DragEvent<HTMLDivElement>) => void;
+    onDragEnd?: () => void;
+  };
   children?: ReactNode;
   treeProps: SessionTreeSharedProps;
 }
 
-const PROJECT_DRAG_TYPE = "application/x-pi-project";
+export const PROJECT_DRAG_TYPE = "application/x-pi-project";
+export const PINNED_PROJECT_DRAG_TYPE = "application/x-pi-pinned-project";
+const SESSION_REORDER_DRAG_TYPE = "application/x-pi-session-reorder";
+
+function isProjectDragEvent(event: DragEvent): boolean {
+  const types = event.dataTransfer?.types;
+  if (!types) return false;
+  return Array.from(types).some((type) => type === PROJECT_DRAG_TYPE || type === PINNED_PROJECT_DRAG_TYPE);
+}
 
 /** 单个项目目录的条件编排；数据持久化由父层负责。 */
-export function ProjectSection({ project, labels, actions, treeProps, children }: ProjectSectionProps) {
+export function ProjectSection({ project, labels, actions, drag, treeProps, children }: ProjectSectionProps) {
   const tree = useMemo(() => buildSessionTree(project.sessions, project.sessionOrder), [project.sessionOrder, project.sessions]);
   const handledLocateRevisionRef = useRef(0);
   return (
-    <section style={{ padding: "2px 6px 6px" }}>
-      <ProjectHeader project={project} labels={labels} actions={actions} />
+    <section ref={drag?.registerRef} style={{ padding: "2px 6px 6px", ...drag?.style }}>
+      <ProjectHeader project={project} labels={labels} actions={actions} drag={drag} />
       {!project.collapsed && (
         <div style={{ paddingLeft: 16 }}>
           {tree.length > 0 ? (
@@ -99,15 +114,30 @@ function ProjectHeader({
   project,
   labels,
   actions,
-}: Pick<ProjectSectionProps, "project" | "labels" | "actions">) {
+  drag,
+}: Pick<ProjectSectionProps, "project" | "labels" | "actions" | "drag">) {
   const handleDragStart = (event: DragEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    if (drag?.onDragStart) {
+      drag.onDragStart(project.path, event);
+      return;
+    }
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData(PROJECT_DRAG_TYPE, project.path);
   };
+  const handleDragEnd = (event: DragEvent<HTMLDivElement>) => {
+    event.stopPropagation();
+    drag?.onDragEnd?.();
+  };
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (event.dataTransfer.types.includes(PROJECT_DRAG_TYPE)) event.preventDefault();
+    if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes(PROJECT_DRAG_TYPE)) {
+      event.preventDefault();
+    }
   };
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    // 若外层容器已通过 useReorderDrag 维护排挤状态，由容器按排挤目标统一提交；
+    // 否则（例如直接对项目头触发 drop）走点对点兜底。
+    if (drag?.onDragStart) return;
     const source = event.dataTransfer.getData(PROJECT_DRAG_TYPE);
     if (!source) return;
     event.preventDefault();
@@ -118,6 +148,7 @@ function ProjectHeader({
     <div
       draggable={!project.isMobile}
       onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
       style={{
@@ -188,10 +219,11 @@ interface PinnedProjectGroup {
   tree: SessionTreeNode[];
 }
 
-/** 先按置顶顺序构建会话树，再合并同项目的根节点，保留组序、组内顺序与子代理层级。 */
+/** 先按置顶顺序构建会话树，再合并同项目的根节点，并按独立项目组顺序排序（删除单会话不打乱组序）。 */
 function groupPinnedSessions(
   tree: SessionTreeNode[],
   resolveProject?: (session: SessionInfo) => { name: string; path: string },
+  pinnedProjectOrder?: readonly string[],
 ): PinnedProjectGroup[] {
   const groups = new Map<string, PinnedProjectGroup>();
   for (const node of tree) {
@@ -206,7 +238,13 @@ function groupPinnedSessions(
     }
     groups.set(identity, { identity, path, name: path && path !== project?.path ? path.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? path : project?.name ?? "", tree: [node] });
   }
-  return [...groups.values()];
+  const list = [...groups.values()];
+  if (!pinnedProjectOrder || pinnedProjectOrder.length === 0) return list;
+  const named = list.filter((group) => group.identity !== "");
+  const unnamed = list.filter((group) => group.identity === "");
+  const orderedIds = orderTopPinnedProjects(named.map((group) => group.identity), pinnedProjectOrder);
+  const byId = new Map(named.map((group) => [group.identity, group]));
+  return [...orderedIds.map((id) => byId.get(id)!).filter(Boolean), ...unnamed];
 }
 
 /** 顶部置顶会话按项目分组；不改变下方项目区的外观和折叠状态。 */
@@ -214,6 +252,8 @@ export function PinnedSessionsSection({
   title,
   sessions,
   sessionOrder,
+  projectOrder,
+  onMoveProject,
   treeProps,
   onNewSession,
   formatNewSessionLabel,
@@ -221,6 +261,8 @@ export function PinnedSessionsSection({
   title: string;
   sessions: SessionInfo[];
   sessionOrder: string[];
+  projectOrder?: readonly string[];
+  onMoveProject?: (source: string, target: string, visibleIds: string[]) => void;
   treeProps: SessionTreeSharedProps;
   onNewSession?: (path: string) => void;
   formatNewSessionLabel?: (name: string) => string;
@@ -231,9 +273,21 @@ export function PinnedSessionsSection({
     () => groupPinnedSessions(
       buildSessionTree(sessions, sessionOrder, { independentRootIds: treeProps.topPinnedSessionIds }),
       treeProps.resolveProject,
+      projectOrder,
     ),
-    [sessions, sessionOrder, treeProps.resolveProject, treeProps.topPinnedSessionIds],
+    [projectOrder, sessions, sessionOrder, treeProps.resolveProject, treeProps.topPinnedSessionIds],
   );
+  const groupIdentities = useMemo(
+    () => groups.map((group) => group.identity).filter(Boolean),
+    [groups],
+  );
+  const groupReorder = useReorderDrag({
+    dragType: PINNED_PROJECT_DRAG_TYPE,
+    itemIds: groupIdentities,
+    onCommit: (source, target) => {
+      onMoveProject?.(source, target, groupIdentities);
+    },
+  });
 
   useLayoutEffect(() => {
     const request = treeProps.locateSessionRequest;
@@ -253,28 +307,44 @@ export function PinnedSessionsSection({
   }, [groups, treeProps.locateSessionRequest]);
 
   if (groups.length === 0) return null;
+  const canDragGroups = !treeProps.isMobile && Boolean(onMoveProject);
   return (
     <section data-pinned-sessions-section style={{ padding: "6px 6px 8px" }}>
       <div style={{ padding: "4px 8px 4px 10px", fontSize: 11, fontWeight: 500, color: "var(--text-dim)", userSelect: "none" }}>
         {title}
       </div>
-      {groups.map((group) => (
-        <PinnedProjectGroupSection
-          key={group.identity}
-          group={group}
-          treeProps={treeProps}
-          onNewSession={onNewSession}
-          formatNewSessionLabel={formatNewSessionLabel}
-          layoutVersion={collapsedGroups}
-          collapsed={collapsedGroups.has(group.identity)}
-          onToggleGroup={(identity) => setCollapsedGroups((current) => {
-            const next = new Set(current);
-            if (next.has(identity)) next.delete(identity);
-            else next.add(identity);
-            return next;
-          })}
-        />
-      ))}
+      <div
+        ref={groupReorder.containerRef}
+        onDragOver={canDragGroups ? groupReorder.handleContainerDragOver : undefined}
+        onDragLeave={canDragGroups ? groupReorder.handleContainerDragLeave : undefined}
+        onDrop={canDragGroups ? groupReorder.handleContainerDrop : undefined}
+      >
+        {groups.map((group) => (
+          <PinnedProjectGroupSection
+            key={group.identity}
+            group={group}
+            treeProps={treeProps}
+            onNewSession={onNewSession}
+            formatNewSessionLabel={formatNewSessionLabel}
+            layoutVersion={collapsedGroups}
+            collapsed={collapsedGroups.has(group.identity)}
+            onToggleGroup={(identity) => setCollapsedGroups((current) => {
+              const next = new Set(current);
+              if (next.has(identity)) next.delete(identity);
+              else next.add(identity);
+              return next;
+            })}
+            drag={canDragGroups && group.identity !== "" ? {
+              registerRef: groupReorder.registerItem(group.identity),
+              style: groupReorder.getItemStyle(group.identity),
+              isDragging: groupReorder.isDragging,
+              onDragStart: (event) => groupReorder.startDrag(group.identity, event),
+              onDragEnd: groupReorder.endDrag,
+              onDirectDrop: (source) => onMoveProject?.(source, group.identity, groupIdentities),
+            } : undefined}
+          />
+        ))}
+      </div>
     </section>
   );
 }
@@ -287,6 +357,7 @@ function PinnedProjectGroupSection({
   layoutVersion,
   collapsed,
   onToggleGroup,
+  drag,
 }: {
   group: PinnedProjectGroup;
   treeProps: SessionTreeSharedProps;
@@ -295,6 +366,14 @@ function PinnedProjectGroupSection({
   layoutVersion: ReadonlySet<string>;
   collapsed: boolean;
   onToggleGroup: (identity: string) => void;
+  drag?: {
+    registerRef: (node: HTMLElement | null) => void;
+    style?: CSSProperties;
+    isDragging: boolean;
+    onDragStart: (event: DragEvent<HTMLDivElement>) => void;
+    onDragEnd: () => void;
+    onDirectDrop: (source: string) => void;
+  };
 }) {
   // 目录信息只在组头显示，行内继续保留时间、消息数和运行状态。
   const groupTreeProps = useMemo(() => ({ ...treeProps, resolveProject: undefined }), [treeProps]);
@@ -321,14 +400,37 @@ function PinnedProjectGroupSection({
     return { mainTree, worktreeGroups: [...worktrees.values()] };
   }, [group]);
   return (
-    <div data-pinned-group={group.path || undefined}>
+    <div ref={drag?.registerRef} data-pinned-group={group.path || undefined} style={drag?.style}>
       {group.path !== "" && (
         <div
+          draggable={Boolean(drag)}
+          onDragStart={drag ? (event) => {
+            event.stopPropagation();
+            drag.onDragStart(event);
+          } : undefined}
+          onDragEnd={drag ? (event) => {
+            event.stopPropagation();
+            drag.onDragEnd();
+          } : undefined}
+          onDragOver={drag ? (event) => {
+            if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes(PINNED_PROJECT_DRAG_TYPE)) {
+              event.preventDefault();
+            }
+          } : undefined}
+          onDrop={drag ? (event) => {
+            if (drag.isDragging) return;
+            const source = event.dataTransfer.getData(PINNED_PROJECT_DRAG_TYPE);
+            if (!source) return;
+            event.preventDefault();
+            event.stopPropagation();
+            drag.onDirectDrop(source);
+          } : undefined}
           style={{
             display: "flex",
             alignItems: "center",
             minHeight: 30,
             borderRadius: 6,
+            cursor: drag ? "grab" : "default",
           }}
         >
           <button
@@ -490,8 +592,21 @@ function VirtualizedSessionTree({
 }) {
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const rows = useMemo(() => flattenSessionTree(tree, collapsedIds), [collapsedIds, tree]);
+  const rowIds = useMemo(() => rows.map((row) => row.node.session.id), [rows]);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [range, setRange] = useState({ start: 0, end: Math.min(rows.length, 30) });
+  const rowReorder = useReorderDrag({
+    dragType: SESSION_REORDER_DRAG_TYPE,
+    itemIds: rowIds,
+    fixedItemHeight: SESSION_TREE_ROW_HEIGHT,
+    onCommit: (sourceId, targetId) => {
+      treeProps.onMoveSession(sourceId, targetId);
+    },
+  });
+  const setWrapperRef = (node: HTMLDivElement | null) => {
+    wrapperRef.current = node;
+    rowReorder.containerRef.current = node;
+  };
 
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
@@ -557,16 +672,34 @@ function VirtualizedSessionTree({
   }, [handledLocateRevisionRef, rows, tree, treeProps.locateSessionRequest]);
 
   return (
-    <div ref={wrapperRef} style={{ position: "relative", height: rows.length * SESSION_TREE_ROW_HEIGHT }}>
+    <div
+      ref={setWrapperRef}
+      onDragOver={rowReorder.handleContainerDragOver}
+      onDragLeave={rowReorder.handleContainerDragLeave}
+      onDrop={rowReorder.handleContainerDrop}
+      style={{ position: "relative", height: rows.length * SESSION_TREE_ROW_HEIGHT }}
+    >
       {mountedRows.map(({ row: { node, depth }, index }) => {
         const collapsed = collapsedIds.has(node.session.id);
+        const reorderStyle = rowReorder.getItemStyle(node.session.id);
         return (
-          <div key={node.session.id} style={{ position: "absolute", inset: `${index * SESSION_TREE_ROW_HEIGHT}px 0 auto`, height: SESSION_TREE_ROW_HEIGHT }}>
+          <div
+            key={node.session.id}
+            style={{
+              position: "absolute",
+              inset: `${index * SESSION_TREE_ROW_HEIGHT}px 0 auto`,
+              height: SESSION_TREE_ROW_HEIGHT,
+              ...reorderStyle,
+            }}
+          >
             <SessionTreeRow
               node={node}
               treeProps={treeProps}
               depth={depth}
               collapsed={collapsed}
+              isReorderDragging={rowReorder.isDragging}
+              onReorderDragStart={(event) => rowReorder.startDrag(node.session.id, event)}
+              onReorderDragEnd={rowReorder.endDrag}
               onToggleCollapse={() => setCollapsedIds((current) => {
                 const next = new Set(current);
                 if (next.has(node.session.id)) next.delete(node.session.id);
@@ -586,12 +719,18 @@ function SessionTreeRow({
   treeProps,
   depth,
   collapsed,
+  isReorderDragging,
+  onReorderDragStart,
+  onReorderDragEnd,
   onToggleCollapse,
 }: {
   node: SessionTreeNode;
   treeProps: SessionTreeSharedProps;
   depth: number;
   collapsed: boolean;
+  isReorderDragging: boolean;
+  onReorderDragStart: (event: DragEvent<HTMLDivElement>) => void;
+  onReorderDragEnd: () => void;
   onToggleCollapse: () => void;
 }) {
   const { selectedSessionId, runningSessionIds, awaitingInputSessionIds, backgroundActivity, startingSessions, unreadSessionIds, pinnedSessionIds, topPinnedSessionIds, sessionPinColors, resolveProject, isMobile, openSwipeSessionId, onOpenSwipeSessionChange, onSelectSession, onRenamed, onMoveSession, onToggleTopPinned, onTogglePinned, onSetPinColor, onSessionDeleted } = treeProps;
@@ -600,15 +739,24 @@ function SessionTreeRow({
   return (
     <div
       onDragStart={(event) => {
-        event.dataTransfer.effectAllowed = "move";
+        event.stopPropagation();
+        onReorderDragStart(event);
         event.dataTransfer.setData("text/plain", node.session.id);
       }}
-      onDragOver={(event) => {
-        event.preventDefault();
+      onDragEnd={(event) => {
         event.stopPropagation();
+        onReorderDragEnd();
+      }}
+      onDragOver={(event) => {
+        // 拖动项目头经过会话行时放行冒泡，让外层项目列表平滑排挤。
+        if (isProjectDragEvent(event)) return;
+        event.preventDefault();
+        if (!isReorderDragging) event.stopPropagation();
         event.dataTransfer.dropEffect = "move";
       }}
       onDrop={(event) => {
+        if (isProjectDragEvent(event)) return;
+        if (isReorderDragging) return;
         event.preventDefault();
         event.stopPropagation();
         const sourceId = event.dataTransfer.getData("text/plain");
