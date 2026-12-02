@@ -56,3 +56,10 @@ test("ask 顶部导航与折叠按钮使用同一布局行", () => {
   assert.match(globalStyles, /\.ask-questionnaire-tabs button\s*\{[\s\S]*?display: inline-flex;[\s\S]*?align-items: center;[\s\S]*?line-height: 18px/);
   assert.match(globalStyles, /\.ask-questionnaire-heading small\s*\{[\s\S]*?flex-shrink: 0/);
 });
+
+test("ask 浮层水平边距与内容宽度和输入框对齐", () => {
+  assert.match(flyoutSource, /style=\{\{\s*paddingLeft:\s*isMobile \? 16 : 52\s*\}\}/);
+  assert.match(globalStyles, /\.ask-input-flyout\s*\{[\s\S]*?padding-right: 16px;/);
+  assert.match(globalStyles, /\.ask-input-flyout-content\s*\{[\s\S]*?max-width: var\(--chat-content-max-width, 820px\);/);
+  assert.match(globalStyles, /@media \(max-width: 640px\)\s*\{[\s\S]*?\.ask-input-flyout\s*\{\s*padding-left: 16px !important;\s*\}/);
+});

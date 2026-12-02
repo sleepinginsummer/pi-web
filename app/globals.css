@@ -2802,7 +2802,7 @@ span.token.table {
   bottom: calc(100% + var(--ask-gap));
   left: 0;
   z-index: 60;
-  padding-left: 16px;
+  padding-right: 16px;
   pointer-events: none;
 }
 
@@ -2817,7 +2817,7 @@ span.token.table {
 
 .ask-input-flyout-content {
   width: 100%;
-  max-width: 820px;
+  max-width: var(--chat-content-max-width, 820px);
   margin: 0 auto;
   pointer-events: auto;
 }
@@ -3158,7 +3158,7 @@ span.token.table {
   }
 
   .ask-input-flyout {
-    padding-right: 16px !important;
+    padding-left: 16px !important;
   }
 
   .ask-questionnaire-body {

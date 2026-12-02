@@ -86,7 +86,8 @@ export function AskInputFlyout({ ask, actions, isMobile }: AskInputFlyoutProps) 
   };
 
   return (
-    <div ref={flyoutRef} className="ask-input-flyout" style={{ paddingRight: isMobile ? 16 : 52 }}>
+    // 桌面端左侧留 52px（16px 边距 + 36px 左侧 ChatMinimap 占位），与 ChatInput 保持水平对齐。
+    <div ref={flyoutRef} className="ask-input-flyout" style={{ paddingLeft: isMobile ? 16 : 52 }}>
       <div className={`ask-input-flyout-content${collapsed ? " is-collapsed" : ""}`}>
         {collapsed && (
           <button
