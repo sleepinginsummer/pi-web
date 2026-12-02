@@ -306,3 +306,13 @@ test("三个入口形式统一：图标在左、文字居中、折叠符在最�
   const trigger = html.slice(html.indexOf("extension-widget-trigger"), html.indexOf("</button>", html.indexOf("extension-widget-trigger")));
   assert.ok(trigger.lastIndexOf("extension-widget-placement") > trigger.lastIndexOf("extension-widget-key"));
 });
+
+test("仅有空 leading 时视觉隐藏但保留底栏占位高度，避免切换会话时顶起输入框", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+  const rule = css.match(/\.extension-status-bar\.has-only-leading:not\(:has\(\.dev-servers-shelf\)\)\s*\{([^}]*)\}/)?.[1] ?? "";
+
+  assert.ok(rule, "缺少空 leading 底栏的 CSS 占位规则");
+  assert.match(rule, /visibility:\s*hidden/);
+  assert.match(rule, /pointer-events:\s*none/);
+  assert.doesNotMatch(rule, /display:\s*none/);
+});

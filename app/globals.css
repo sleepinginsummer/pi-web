@@ -3608,7 +3608,11 @@ span.token.table {
 .extension-widget-panel-heading { padding: 5px 9px; border-bottom: 1px solid var(--border); color: var(--text-dim); font: 11px var(--font-mono); }
 .extension-widget-content { max-height: 260px; overflow: auto; margin: 0; padding: 8px 9px; color: var(--text-muted); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; word-break: break-word; }
 /* Dev servers: the bottom bar entry, its list, and the right-panel viewer. */
-.extension-status-bar.has-only-leading:not(:has(.dev-servers-shelf)) { display: none !important; }
+/* 无内容时仍保留底栏占位高度，避免切换会话加载状态或服务入口时将输入框突然顶起。 */
+.extension-status-bar.has-only-leading:not(:has(.dev-servers-shelf)) {
+  visibility: hidden;
+  pointer-events: none;
+}
 .dev-servers-shelf { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; }
 .dev-servers-trigger .dev-servers-count,
 .workspace-hud-sec-left .dev-servers-count {

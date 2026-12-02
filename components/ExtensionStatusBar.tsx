@@ -120,9 +120,8 @@ export function ExtensionStatusBar({
   onCommand?: (command: string) => void;
   commandsDisabled?: boolean;
   /**
-   * Pi Web's own entries before the extension widgets. It may render nothing,
-   * which an element cannot tell from outside, so a bar holding only it hides
-   * itself with CSS (:has) instead of returning null.
+   * Pi Web 自带的前置入口（如开发服务器/任务）。它可能返回空内容，外层无法预先得知，
+   * 因此仅含 leading 且无实际子项时通过 CSS (:has) 视觉隐藏并保留高度占位，避免切换会话时顶起输入框。
    */
   leading?: ReactNode;
   isMobile?: boolean;
