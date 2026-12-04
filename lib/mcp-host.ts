@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   CONFIG_DIR_NAME,
@@ -388,10 +388,99 @@ export interface McpHostServerStatus {
   conflict?: string;
 }
 
-/** 菜单同时展示启用配置与连接状态，未建立连接不代表没有启用。 */
+/** 菜单展示的 MCP 服务器状态（涵盖内置 MCP 与 pi-mcp-adapter 运行时状态）。 */
+export type McpMenuServerState =
+  | McpHostServerState
+  | "not-connected"
+  | "cached"
+  | "disabled"
+  | "blocked";
+
+/** 菜单同时展示启用配置、连接状态与工具名称列表，未建立连接不代表没有启用。 */
 export type McpMenuServerStatus = Pick<McpHostServerStatus, "name" | "scope"> & {
-  state: McpHostServerState | "not-connected";
+  state: McpMenuServerState;
+  enabled?: boolean;
+  tools?: string[];
+  toolCount?: number;
 };
+
+/** pi-mcp-adapter 通过共享事件总线发布的只读运行时快照通道。 */
+const MCP_ADAPTER_STATUS_EVENT = "pi-mcp-adapter/status/v1";
+
+interface AdapterServerStatusSnapshot {
+  name: string;
+  status: string;
+  toolCount: number;
+  disabled: boolean;
+}
+
+interface AdapterStatusSnapshot {
+  servers: AdapterServerStatusSnapshot[];
+  connectedCount: number;
+}
+
+const adapterToolsCacheByFile = new Map<string, { mtimeMs: number; toolsByServer: Map<string, string[]> }>();
+
+/**
+ * 只读读取 pi-mcp-adapter 的 mcp-cache.json 中的工具名称列表（按 mtime 缓存），
+ * 不触发任何连接，也不读取配置、参数 schema 或凭据。
+ */
+function readMcpAdapterCachedTools(agentDir: string): Map<string, string[]> {
+  const cachePath = join(agentDir, "mcp-cache.json");
+  try {
+    const stat = statSync(cachePath);
+    const cached = adapterToolsCacheByFile.get(cachePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs) return cached.toolsByServer;
+    const raw = JSON.parse(readFileSync(cachePath, "utf8")) as unknown;
+    const toolsByServer = new Map<string, string[]>();
+    if (isRecord(raw) && isRecord(raw.servers)) {
+      for (const [serverName, entry] of Object.entries(raw.servers)) {
+        if (!isRecord(entry) || !Array.isArray(entry.tools)) continue;
+        const names = new Set<string>();
+        for (const tool of entry.tools) {
+          if (isRecord(tool) && typeof tool.name === "string" && tool.name.trim()) {
+            names.add(tool.name.trim());
+          }
+        }
+        if (names.size > 0) {
+          toolsByServer.set(serverName, [...names].sort((a, b) => a.localeCompare(b)));
+        }
+      }
+    }
+    adapterToolsCacheByFile.set(cachePath, { mtimeMs: stat.mtimeMs, toolsByServer });
+    return toolsByServer;
+  } catch {
+    return new Map();
+  }
+}
+
+function parseAdapterStatusSnapshot(payload: unknown): AdapterStatusSnapshot | null {
+  if (!isRecord(payload) || !Array.isArray(payload.servers)) return null;
+  const servers: AdapterServerStatusSnapshot[] = [];
+  for (const item of payload.servers) {
+    if (!isRecord(item) || typeof item.name !== "string" || typeof item.status !== "string") continue;
+    servers.push({
+      name: item.name,
+      status: item.status,
+      toolCount: typeof item.toolCount === "number" && Number.isFinite(item.toolCount) ? item.toolCount : 0,
+      disabled: item.disabled === true,
+    });
+  }
+  const connectedCount = typeof payload.connectedCount === "number" && Number.isFinite(payload.connectedCount)
+    ? payload.connectedCount
+    : servers.filter((server) => server.status === "connected").length;
+  return { servers, connectedCount };
+}
+
+function mapAdapterServerState(status: string, disabled: boolean): McpMenuServerState {
+  if (disabled || status === "disabled") return "disabled";
+  if (status === "connected") return "ready";
+  if (status === "cached") return "cached";
+  if (status === "needs-auth") return "needs-auth";
+  if (status === "failed") return "failed";
+  if (status === "blocked") return "blocked";
+  return "not-connected";
+}
 
 /** Which entry a status is about (`lib/mcp-status.ts`), with the `mcpConfigKey()` of the entry as its file holds it. */
 type StatusTarget = McpStatusEntry & { configKey: string };
@@ -551,8 +640,16 @@ class HostInstance {
   private preparing = 0;
   /** Ends this host's `onMcpTestConnected()` subscription, held from its first session_start to dispose. */
   private stopListeningTestConnected: (() => void) | undefined;
+  /** 第三方 pi-mcp-adapter 通过 pi.events 发布的最新状态快照。 */
+  private adapterSnapshot: AdapterStatusSnapshot | undefined;
+  private stopListeningAdapterStatus: (() => void) | undefined;
 
   constructor(private readonly pi: ExtensionAPI, private readonly options: Required<McpHostOptions>) {
+    this.stopListeningAdapterStatus = pi.events?.on?.(MCP_ADAPTER_STATUS_EVENT, (payload) => {
+      if (this.disposed) return;
+      const parsed = parseAdapterStatusSnapshot(payload);
+      if (parsed) this.adapterSnapshot = parsed;
+    });
     pi.on("session_start", (_event, ctx) => {
       if (this.disposed) return;
       this.ctx = ctx;
@@ -765,21 +862,95 @@ class HostInstance {
     return states.sort((a, b) => a.name.localeCompare(b.name) || a.scope.localeCompare(b.scope));
   }
 
+  /** 收集当前已注册到会话里、归属指定 MCP 服务器的工具名称（去重排序）。 */
+  private registeredToolsOf(server: string): string[] {
+    try {
+      const names = new Set<string>();
+      const proxyName = `mcp__${server}`;
+      for (const tool of this.pi.getAllTools()) {
+        if (tool.name === proxyName) continue;
+        if (tool.namespace?.aliases?.includes(server) === true) {
+          names.add(tool.name);
+        }
+      }
+      return [...names].sort((a, b) => a.localeCompare(b));
+    } catch {
+      return [];
+    }
+  }
+
+  /** 第三方 pi-mcp-adapter 已发布结构化快照时直接返回精准计数。 */
+  adapterServerCounts(): { connected: number; total: number } | undefined {
+    if (this.disposed || this.active || !this.adapterSnapshot) return undefined;
+    const total = this.adapterSnapshot.servers.filter(
+      (server) => !server.disabled && server.status !== "disabled" && server.status !== "blocked",
+    ).length;
+    return {
+      connected: Math.min(this.adapterSnapshot.connectedCount, total),
+      total,
+    };
+  }
+
   /** 只读配置与现有状态：不调用 sync，也不注册、重连或重置空闲计时器。 */
   menuServerStates(): McpMenuServerStatus[] {
-    if (!this.ctx || !this.active || this.disposed) return [];
+    if (this.disposed) return [];
+    if (!this.active) {
+      if (!this.adapterSnapshot) return [];
+      const cachedTools = readMcpAdapterCachedTools(this.options.agentDir);
+      return this.adapterSnapshot.servers
+        .map((server): McpMenuServerStatus => {
+          const state = mapAdapterServerState(server.status, server.disabled);
+          const enabled = state !== "disabled" && state !== "blocked";
+          const mergedTools = new Set<string>([
+            ...(cachedTools.get(server.name) ?? []),
+            ...this.registeredToolsOf(server.name),
+          ]);
+          const tools = [...mergedTools].sort((a, b) => a.localeCompare(b));
+          const toolCount = tools.length > 0 ? tools.length : server.toolCount;
+          return {
+            name: server.name,
+            scope: "global",
+            state,
+            enabled,
+            ...(tools.length > 0 ? { tools } : {}),
+            ...(toolCount > 0 ? { toolCount } : {}),
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
+    }
+    if (!this.ctx) return [];
     const loaded = this.options.internals.loadMcpConfig({
       agentDir: this.options.agentDir,
       cwd: this.ctx.cwd,
       projectTrusted: this.options.mayReadProjectConfig(this.ctx.cwd),
     });
     const states = new Map<string, McpMenuServerStatus>();
-    for (const { name, scope, state } of this.serverStates()) states.set(`${scope}\0${name}`, { name, scope, state });
+    for (const { name, scope, state } of this.serverStates()) {
+      const tools = this.registeredToolsOf(name);
+      states.set(`${scope}\0${name}`, {
+        name,
+        scope,
+        state,
+        enabled: true,
+        ...(tools.length > 0 ? { tools, toolCount: tools.length } : {}),
+      });
+    }
     for (const entry of loaded.servers) {
-      if (entry.config.enabled === false) continue;
       const scope = entry.scope === "project" || entry.override !== undefined ? "project" : "global";
       const key = `${scope}\0${entry.name}`;
-      if (!states.has(key)) states.set(key, { name: entry.name, scope, state: "not-connected" });
+      if (states.has(key)) continue;
+      if (entry.config.enabled === false) {
+        states.set(key, { name: entry.name, scope, state: "disabled", enabled: false });
+      } else {
+        const tools = this.registeredToolsOf(entry.name);
+        states.set(key, {
+          name: entry.name,
+          scope,
+          state: "not-connected",
+          enabled: true,
+          ...(tools.length > 0 ? { tools, toolCount: tools.length } : {}),
+        });
+      }
     }
     return [...states.values()].sort((a, b) => a.name.localeCompare(b.name) || a.scope.localeCompare(b.scope));
   }
@@ -829,6 +1000,9 @@ class HostInstance {
     this.active = false;
     this.stopListeningTestConnected?.();
     this.stopListeningTestConnected = undefined;
+    this.stopListeningAdapterStatus?.();
+    this.stopListeningAdapterStatus = undefined;
+    this.adapterSnapshot = undefined;
     this.clearIdle();
     this.forgetLoadedTools();
     this.letGoOfAll();
@@ -1253,6 +1427,10 @@ export class McpHost {
 
   menuServerStates(): McpMenuServerStatus[] {
     return this.current?.menuServerStates() ?? [];
+  }
+
+  adapterServerCounts(): { connected: number; total: number } | undefined {
+    return this.current?.adapterServerCounts();
   }
 
   /** The current load's state for the debug panel; null before the extension factory ran. */

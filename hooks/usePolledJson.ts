@@ -12,10 +12,55 @@ import { useCallback, useEffect, useRef, useState } from "react";
  * - **不重复请求**：回到前台与定时器撞在一起时共用同一次 in-flight 请求。
  * - **旧响应不覆盖新状态**：每次请求带序号，慢响应晚到时丢弃。
  */
+const MAX_POLLED_CACHE_ENTRIES = 32;
+
+interface PolledCacheEntry {
+  data: object;
+  fetchedAt: number;
+  /** 跨实例单调递增的请求序号：旧请求的迟到响应绝不能覆盖新请求写入的缓存。 */
+  seq: number;
+}
+
+const polledJsonCache = new Map<string, PolledCacheEntry>();
+const polledUrlSeq = new Map<string, number>();
+
+function nextPolledUrlSeq(url: string): number {
+  const next = (polledUrlSeq.get(url) ?? 0) + 1;
+  polledUrlSeq.set(url, next);
+  return next;
+}
+
+function readPolledCache<T extends object>(url: string | null): { data: T; fetchedAt: number } | null {
+  if (!url) return null;
+  const entry = polledJsonCache.get(url);
+  return entry ? { data: entry.data as T, fetchedAt: entry.fetchedAt } : null;
+}
+
+function writePolledCache(url: string, data: object, seq: number): void {
+  const existing = polledJsonCache.get(url);
+  if (existing && seq < existing.seq) return;
+  const stableData = existing && sameJson(existing.data, data) ? existing.data : data;
+  polledJsonCache.delete(url);
+  polledJsonCache.set(url, { data: stableData, fetchedAt: Date.now(), seq });
+  while (polledJsonCache.size > MAX_POLLED_CACHE_ENTRIES) {
+    const oldest = polledJsonCache.keys().next().value;
+    if (oldest === undefined) break;
+    polledJsonCache.delete(oldest);
+  }
+}
+
+/** 供测试清理跨用例残留的模块级轮询缓存。 */
+export function resetPolledJsonCacheForTests(): void {
+  polledJsonCache.clear();
+  polledUrlSeq.clear();
+}
+
 export function usePolledJson<T extends object>(url: string | null, intervalMs: number | (() => number)) {
-  const [data, setData] = useState<T | null>(null);
+  const [data, setData] = useState<T | null>(() => readPolledCache<T>(url)?.data ?? null);
   const [error, setError] = useState<string | null>(null);
   const requestRef = useRef(0);
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
   // 当前接口地址：换项目会换 URL，旧请求（含操作后的那次 refresh）回来时必须认得出。
   const urlRef = useRef(url);
   urlRef.current = url;
@@ -28,30 +73,54 @@ export function usePolledJson<T extends object>(url: string | null, intervalMs: 
     return typeof value === "function" ? value() : value;
   }, []);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
   const refresh = useCallback(async (): Promise<void> => {
-    // 已经换了项目/接口：旧项目那次操作收尾时发起的刷新直接丢掉，不发请求也不写数据。
-    if (!url || urlRef.current !== url) return;
+    // 已经换了项目/接口或组件已卸载：旧请求直接放弃，不发请求也不写缓存。
+    if (!url || urlRef.current !== url || !mountedRef.current) return;
     const requestedUrl = url;
     const request = ++requestRef.current;
-    const isCurrent = () => request === requestRef.current && urlRef.current === requestedUrl;
+    const urlSeq = nextPolledUrlSeq(requestedUrl);
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const isCurrent = () => (
+      mountedRef.current
+      && !controller.signal.aborted
+      && request === requestRef.current
+      && urlRef.current === requestedUrl
+    );
     try {
-      const response = await fetch(requestedUrl, { cache: "no-store" });
+      const response = await fetch(requestedUrl, { cache: "no-store", signal: controller.signal });
       const next = await response.json() as T & { error?: string };
       if (!isCurrent()) return;
       if (!response.ok || next.error) throw new Error(next.error ?? `HTTP ${response.status}`);
+      writePolledCache(requestedUrl, next, urlSeq);
       setData((current) => (sameJson(current, next) ? current : next));
       setError(null);
     } catch (cause) {
-      // 请求序号和当前 URL 都要对得上：序号挡同一接口的乱序，URL 挡换项目后的旧结果。
+      // 请求序号、挂载状态与当前 URL 都要对得上：已卸载或换 URL 的迟到异常一律忽略。
       if (isCurrent()) setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (abortControllerRef.current === controller) abortControllerRef.current = null;
     }
   }, [url]);
 
   useEffect(() => {
-    setData(null);
+    setData(readPolledCache<T>(url)?.data ?? null);
     setError(null);
-    // 换接口后，旧请求的结果已经没有意义。
+    // 换接口后，旧请求的结果已经没有意义，立即中止并推进序号。
     requestRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
   }, [url]);
 
   useEffect(() => {
@@ -70,7 +139,15 @@ export function usePolledJson<T extends object>(url: string | null, intervalMs: 
       if (document.visibilityState === "visible") await load();
       if (!stopped) timer = setTimeout(tick, nextDelay());
     };
-    void tick();
+    // 同项目切换会话重挂载时，若当前周期内刚拉取过则沿用缓存，等剩余间隔后再轮询，
+    // 避免切换瞬间与 /context 争抢连接。
+    const cached = readPolledCache<T>(url);
+    const initialDelay = cached ? Math.max(0, nextDelay() - (Date.now() - cached.fetchedAt)) : 0;
+    if (initialDelay > 0) {
+      timer = setTimeout(tick, initialDelay);
+    } else {
+      void tick();
+    }
     const onVisible = () => {
       if (document.visibilityState === "visible") void load();
     };

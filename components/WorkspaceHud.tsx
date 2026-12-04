@@ -13,6 +13,21 @@ import type { SessionArtifact } from "@/lib/session-artifacts";
 import type { ExtensionWidgetItem, SessionInfo, WorktreeInfo } from "@/lib/types";
 import { WorkspaceMcpSection } from "./WorkspaceMcpSection";
 
+/**
+ * 将本地产物全路径拆为「前段目录 + 末段（最后一层目录与文件名）」，
+ * 配合 CSS 弹性截断在空间不足时优先省略中间部分，始终保留开头路径与最后目录和文件名。
+ */
+export function splitArtifactDisplayPath(filePath: string): { head: string; tail: string } {
+  const lastSep = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
+  if (lastSep <= 0) return { head: "", tail: filePath };
+  const prevSep = Math.max(filePath.lastIndexOf("/", lastSep - 1), filePath.lastIndexOf("\\", lastSep - 1));
+  if (prevSep <= 0) return { head: "", tail: filePath };
+  return {
+    head: filePath.slice(0, prevSep),
+    tail: filePath.slice(prevSep),
+  };
+}
+
 export interface ParsedTodoLine {
   text: string;
   status: "completed" | "in_progress" | "pending";
@@ -989,7 +1004,9 @@ export const WorkspaceHud = memo(function WorkspaceHud({
                         {t("workspaceHud.noArtifacts")}
                       </div>
                     ) : (
-                      artifacts.map((item) => (
+                      artifacts.map((item) => {
+                        const displayPath = item.kind === "web" ? null : splitArtifactDisplayPath(item.path);
+                        return (
                         <div
                           key={item.id}
                           className="workspace-hud-row"
@@ -1018,7 +1035,16 @@ export const WorkspaceHud = memo(function WorkspaceHud({
                             <span aria-hidden="true" style={{ fontSize: 12, flexShrink: 0 }}>
                               {item.kind === "web" || item.kind === "html" ? "🌐" : item.kind === "image" ? "🖼" : item.kind === "json" ? "{}" : "📄"}
                             </span>
-                            <span className="workspace-hud-row-title">{item.name}</span>
+                            {displayPath ? (
+                              <span className="workspace-hud-artifact-path">
+                                {displayPath.head && (
+                                  <span className="workspace-hud-artifact-path-head">{displayPath.head}</span>
+                                )}
+                                <span className="workspace-hud-artifact-path-tail">{displayPath.tail}</span>
+                              </span>
+                            ) : (
+                              <span className="workspace-hud-row-title">{item.name}</span>
+                            )}
                           </div>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                             {item.timestamp && (
@@ -1045,7 +1071,8 @@ export const WorkspaceHud = memo(function WorkspaceHud({
                             </button>
                           </div>
                         </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 )}

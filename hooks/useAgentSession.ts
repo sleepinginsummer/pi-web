@@ -233,6 +233,8 @@ interface LastAssistantTextResponse {
 const CUSTOM_ANSWER_ARM_MS = 15_000;
 // 上游的会话存活改由页面续租维持（#1445）；SSE 不再保活，选中的会话必须定期续租。
 const SESSION_LEASE_RENEW_INTERVAL_MS = 30_000;
+/** 冷会话首屏加载完成后延迟预热 SSE，避免快速切换历史会话时在服务端反复冷启动 AgentSession。 */
+const COLD_SESSION_SSE_DELAY_MS = 800;
 type SessionLeaseOutcome = SessionLeaseReply | "unanswered" | null;
 
 /**
@@ -1713,6 +1715,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (sessionIdRef.current === sid) {
             // 这一份只应用一次：加载结束时再应用一遍，会把期间到达的 compaction_start 盖回去。
             applyRuntimeSnapshot(runtimeRead, snapshot.state);
+            // 服务端已有存活 runtime 时（热会话/运行中），不等 /context 返回即刻订阅 SSE，
+            // 避免首屏加载期间漏掉正在到达的新消息。
+            if (snapshot.alive) void ensureConnectedRef.current(sid).catch(() => undefined);
           }
           return snapshot;
         }).catch((error: unknown) => {
@@ -4881,6 +4886,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     applyRuntimeState(undefined);
     contextUsageAppliedIdRef.current = contextUsageRequestIdRef.current;
     setActiveToolResults(new Map());
+    let cancelled = false;
+    let deferredConnectTimer: ReturnType<typeof setTimeout> | null = null;
     if (session) {
       // 已有会话先清掉上一份工具状态：冷会话读不到名单，不能继承上一个会话的档位和差异标注。
       // 新会话不走这里，避免覆盖前面 effect 刚从浏览器偏好恢复的 customToolNames 与 toolSelectionKnown。
@@ -4889,11 +4896,46 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setCustomToolNames(null);
       setToolSelectionKnown(false);
       sessionIdRef.current = session.id;
-      void connectEvents(session.id);
       optimisticMountLoadSidRef.current = session.id;
-      // 先向服务端验证版本和活动 leaf，不能把旧窗口直接显示在另一个分支上。
+      // 首屏与订阅之间可能已有另一标签页完成一轮。冷、热会话都在握手后核对版本，
+      // 但补读期间收到实时消息时必须放弃旧快照，避免覆盖正在显示的回复。
+      const connectAndReconcile = () => {
+        if (cancelled || sessionIdRef.current !== session.id) return;
+        const liveSeqBeforeConnect = liveMessageSeqRef.current;
+        void connectEvents(session.id).then((result) => {
+          if (cancelled || sessionIdRef.current !== session.id || result.status !== "connected") return;
+          if (agentRunningRef.current || liveMessageSeqRef.current !== liveSeqBeforeConnect) return;
+          void contextLoaderRef.current.run(
+            session.id,
+            (signal) => fetchSessionContext(session.id, signal, { skipCache: true }),
+            (loaded) => {
+              if (cancelled || sessionIdRef.current !== session.id || loaded.kind !== "loaded") return false;
+              if (agentRunningRef.current || liveMessageSeqRef.current !== liveSeqBeforeConnect) return false;
+              if (loaded.snapshot.version === contextVersionRef.current && loaded.leafId === viewSnapshotRef.current.leafId) return false;
+              deleteSessionViewSnapshot(session.id);
+              const committed = commitContextSnapshot(session.id, loaded.snapshot, loaded.leafId, { preserveScroll: true });
+              if (committed) loadSessionDetails(session.id);
+              return committed;
+            },
+          ).catch((error: unknown) => {
+            if (!(error instanceof DOMException && error.name === "AbortError")) {
+              console.error("Failed to reconcile session context after SSE connect:", error);
+            }
+          });
+        });
+      };
+      // 热会话在 /state 返回时已经开始订阅；冷会话仍在首屏后延迟预热，避免阻塞 /context。
       loadSession(session.id, true, true, { validateView: true }).then(({ agentState, runtimeRead }) => {
+        if (cancelled || sessionIdRef.current !== session.id) return;
         restoreRuntimeFromLoad(session.id, agentState, runtimeRead);
+        if (agentState?.alive) {
+          connectAndReconcile();
+        } else {
+          deferredConnectTimer = setTimeout(() => {
+            deferredConnectTimer = null;
+            connectAndReconcile();
+          }, COLD_SESSION_SSE_DELAY_MS);
+        }
       });
     } else if (pendingSessionView.resumingInitialization) {
       // 重新挂载后接管已有 runtime，先连接 SSE 再完成初始化，不创建第二个会话。
@@ -4919,6 +4961,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         });
     }
     return () => {
+      cancelled = true;
+      if (deferredConnectTimer) {
+        clearTimeout(deferredConnectTimer);
+        deferredConnectTimer = null;
+      }
       const sid = sessionIdRef.current;
       if (sid) {
         const { leafId, page, model, thinkingLevel, totalActiveMs } = viewSnapshotRef.current;

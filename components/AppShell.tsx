@@ -75,13 +75,14 @@ import { DebugPanel, DebugPanelBoundary } from "./DebugPanel";
 import { focusIfLost } from "@/lib/stacked-dialog";
 import { startPageVisibilityTracking } from "@/lib/page-debug";
 import type { DebugClientSession } from "@/lib/debug-types";
-import type { SessionInfo } from "@/lib/types";
+import type { SessionInfo, WorktreeInfo } from "@/lib/types";
 import { PRESET_READ_ONLY, type ToolEntry } from "@/lib/tool-presets";
 import { loadAgentStripLocked, saveAgentStripLocked } from "@/lib/agent-strip-lock";
 
 // pi 内置工具中从不改动文件的那些；其他工具都可能写文件（#1144）。
 const READ_ONLY_TOOL_NAMES = new Set<string>(PRESET_READ_ONLY);
 const TOOL_END_REFRESH_MS = 1000;
+const EMPTY_WORKTREES: WorktreeInfo[] = [];
 
 export function AppShell() {
   const router = useRouter();
@@ -1082,6 +1083,29 @@ export function AppShell() {
     : DEFAULT_PENDING_NEW_SESSION_CONTROL;
   const showChat = selectedSession !== null || effectiveNewSessionCwd !== null;
   const mobileOutlineOpen = Boolean(selectedSession && mobileOutlineSessionId === selectedSession.id);
+  const closeMobileOutline = useCallback(() => setMobileOutlineSessionId(null), []);
+  const mobileOutlineProp = useMemo(
+    () => ({ open: mobileOutlineOpen, onClose: closeMobileOutline }),
+    [closeMobileOutline, mobileOutlineOpen],
+  );
+  const chatNewSessionWorktrees = useMemo(() => (
+    effectiveNewSessionCwd && worktreeState?.worktrees.some((worktree) => worktree.path === effectiveNewSessionCwd)
+      ? worktreeState.worktrees
+      : EMPTY_WORKTREES
+  ), [effectiveNewSessionCwd, worktreeState]);
+  const handleOpenNewSessionInWorktree = useCallback(
+    (targetCwd: string) => handleNewSession(`wt-${Date.now()}`, targetCwd),
+    [handleNewSession],
+  );
+  const selectedSessionIdForDiff = selectedSession?.id ?? null;
+  const handleOpenFileDiff = useCallback(
+    (filePath: string, fileName: string) => handleOpenFile(filePath, fileName, { sourceSessionId: selectedSessionIdForDiff, modeHint: "diff" }),
+    [handleOpenFile, selectedSessionIdForDiff],
+  );
+  const handleGitBranchChanged = useCallback(() => {
+    handleExplorerRefresh();
+    setRefreshKey((k) => k + 1);
+  }, [handleExplorerRefresh]);
   const projectTrustCwd = selectedSession?.cwd ?? effectiveNewSessionCwd;
   // While restoring initial session from URL, don't show the placeholder
   const showPlaceholder = initialSessionRestored && !showChat;
@@ -1441,18 +1465,13 @@ export function AppShell() {
                   isNavigationActive={isNavigationActive}
                   session={selectedSession}
                   mobileWorkspaceTarget={mobileWorkspaceTarget}
-                  mobileOutline={{
-                    open: mobileOutlineOpen,
-                    onClose: () => setMobileOutlineSessionId(null),
-                  }}
+                  mobileOutline={mobileOutlineProp}
                   searchTarget={searchTarget?.sessionId === selectedSession?.id ? searchTarget : null}
                   onSearchTargetHandled={handleSearchTargetHandled}
                   initialScrollPosition={selectedSession ? sessionScrollPositionsRef.current.get(selectedSession.id) ?? null : null}
                   onScrollPositionChange={handleSessionScrollPositionChange}
                   newSessionCwd={effectiveNewSessionCwd}
-                  newSessionWorktrees={effectiveNewSessionCwd && worktreeState?.worktrees.some((worktree) => worktree.path === effectiveNewSessionCwd)
-                    ? worktreeState.worktrees
-                    : []}
+                  newSessionWorktrees={chatNewSessionWorktrees}
                   pendingNewSessionControl={pendingNewSessionControl}
                   onPendingNewSessionEvent={dispatchPendingNewSession}
                   notificationController={notificationController}
@@ -1487,13 +1506,10 @@ export function AppShell() {
                   onInitialPromptConsumed={handleInitialQuotePromptConsumed}
                   worktreeState={worktreeState && worktreeCwd && worktreeState.forCwd === worktreeCwd ? worktreeState : null}
                   onCreateWorktree={worktreeState && worktreeCwd && worktreeState.forCwd === worktreeCwd ? createWorktree : undefined}
-                  onOpenNewSessionInWorktree={(targetCwd) => handleNewSession(`wt-${Date.now()}`, targetCwd)}
-                  onOpenFileDiff={(filePath, fileName) => handleOpenFile(filePath, fileName, { sourceSessionId: selectedSession?.id ?? null, modeHint: "diff" })}
+                  onOpenNewSessionInWorktree={handleOpenNewSessionInWorktree}
+                  onOpenFileDiff={handleOpenFileDiff}
                   hudSubagents={hudSubagents}
-                  onGitBranchChanged={() => {
-                    handleExplorerRefresh();
-                    setRefreshKey((k) => k + 1);
-                  }}
+                  onGitBranchChanged={handleGitBranchChanged}
                 />
           ) : initialCwdStatus === "validating" ? (
             <div

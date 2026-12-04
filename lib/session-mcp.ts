@@ -47,14 +47,22 @@ export function readSessionMcpSnapshot(sessionId: string, session: {
   const live = session?.isAlive() === true;
   const servers = live ? session?.getMcpServerStates?.() ?? [] : [];
   const externalCounts = live ? session?.getMcpServerCounts?.() : undefined;
+  const enabledServers = servers.filter((server) => server.enabled !== false && server.state !== "disabled" && server.state !== "blocked");
   // 非适配器会话始终按 Pi 内置 host 统计；null 则保留适配器明确报告的未知状态。
   const counts = externalCounts === undefined
-    ? { connected: servers.filter((server) => server.state === "ready").length, total: servers.length }
+    ? { connected: enabledServers.filter((server) => server.state === "ready").length, total: enabledServers.length }
     : externalCounts;
   return {
     sessionId,
     live,
     counts: counts && { connected: counts.connected, total: counts.total },
-    servers: servers.map(({ name, scope, state }) => ({ name, scope, state })),
+    servers: servers.map(({ name, scope, state, enabled, tools, toolCount }) => ({
+      name,
+      scope,
+      state,
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(Array.isArray(tools) ? { tools: tools.filter((t): t is string => typeof t === "string") } : {}),
+      ...(typeof toolCount === "number" && Number.isFinite(toolCount) ? { toolCount } : {}),
+    })),
   };
 }

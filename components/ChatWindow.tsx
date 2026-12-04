@@ -1167,30 +1167,36 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   }, [session?.id, newSessionCwd]);
 
   // 由服务端按当前活动分支返回完整产物列表（含尚未翻页加载的早期产物，并自动排除已删除本地文件）
-  // 触发条件与通用工具结束事件解耦：仅在切换会话、产物签名变化或用户显式刷新时拉取
+  // 触发条件与通用工具结束事件解耦：首屏上下文就绪后再延迟拉取，避免与 /context 抢占连接或连发两次
   useEffect(() => {
     if (panel || !session?.id) {
       setServerArtifacts(null);
       return;
     }
+    if (loading) return;
     const controller = new AbortController();
-    fetch(`/api/sessions/${encodeURIComponent(session.id)}/artifacts`, {
-      signal: controller.signal,
-      cache: "no-store",
-    })
-      .then(async (res) => {
-        if (!res.ok) return null;
-        return res.json() as Promise<{ artifacts?: SessionArtifact[] }>;
+    const timer = setTimeout(() => {
+      fetch(`/api/sessions/${encodeURIComponent(session.id)}/artifacts`, {
+        signal: controller.signal,
+        cache: "no-store",
       })
-      .then((data) => {
-        if (controller.signal.aborted || !Array.isArray(data?.artifacts)) return;
-        setServerArtifacts(data.artifacts);
-      })
-      .catch(() => {
-        // 查询失败时回退到当前已加载消息页的产物列表，不阻塞界面
-      });
-    return () => controller.abort();
-  }, [artifactRefreshTick, liveArtifactSignature, panel, session?.id]);
+        .then(async (res) => {
+          if (!res.ok) return null;
+          return res.json() as Promise<{ artifacts?: SessionArtifact[] }>;
+        })
+        .then((data) => {
+          if (controller.signal.aborted || !Array.isArray(data?.artifacts)) return;
+          setServerArtifacts(data.artifacts);
+        })
+        .catch(() => {
+          // 查询失败时回退到当前已加载消息页的产物列表，不阻塞界面
+        });
+    }, 150);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [artifactRefreshTick, liveArtifactSignature, loading, panel, session?.id]);
 
   const handleWorkspaceSwitchBranch = useCallback(async (branch: string) => {
     const result = await workspaceGit.switchBranch(branch);

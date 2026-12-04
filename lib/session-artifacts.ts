@@ -60,6 +60,65 @@ function readResultText(result: ToolResultMessage): string {
   return parts.join("\n");
 }
 
+function isMcpWrapperToolName(name: string): boolean {
+  return name === "mcp" || name.startsWith("mcp__") || name.endsWith("_mcp") || name.includes("magpie");
+}
+
+function isMediaGenerationToolName(name: string): boolean {
+  return name.includes("generate_image") || name.includes("generate_video") || name.includes("generation_result");
+}
+
+function isMediaGenerationCall(toolName: string, input: Record<string, unknown> | undefined): boolean {
+  const name = toolName.toLowerCase();
+  if (isMediaGenerationToolName(name)) return true;
+  if (isMcpWrapperToolName(name) && input) {
+    const innerTool = typeof input.tool === "string" ? input.tool.toLowerCase() : "";
+    if (isMediaGenerationToolName(innerTool)) return true;
+  }
+  return false;
+}
+
+/**
+ * 从生图/生视频类 MCP 工具的成功返回文本中提取真实落盘路径。
+ *
+ * 仅信任工具返回里的 `saved to:` 路径，不读入参 `path`：
+ * 工具名拼错（Tool not found）或异步尚未生成完成（still being made）时虽可能 `isError: false`，
+ * 但并未真正写入磁盘，实际落盘路径只在完成后的 `saved to:` 列表中出现。
+ */
+function extractSavedPathsFromMediaResult(result: ToolResultMessage): string[] {
+  const text = readResultText(result);
+  if (!text) return [];
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const cleaned = raw.trim().replace(/^["'`]+|["'`.,;]+$/g, "");
+    if (!cleaned || seen.has(cleaned)) return;
+    // 排除纯描述文本，至少像一个文件路径（含路径分隔符或常见扩展名）
+    if (!/[\\/]/.test(cleaned) && !/\.[a-z0-9]{2,5}$/i.test(cleaned)) return;
+    seen.add(cleaned);
+    paths.push(cleaned);
+  };
+
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const match = /\bsaved\s+to\s*:\s*(.*)$/i.exec(line);
+    if (!match) continue;
+    const inline = (match[1] ?? "").trim();
+    if (inline) {
+      add(inline);
+      continue;
+    }
+    for (let j = i + 1; j < lines.length; j++) {
+      const bullet = /^\s*[-*•]\s+(.+)$/.exec(lines[j]);
+      if (!bullet) break;
+      add(bullet[1]);
+      i = j;
+    }
+  }
+  return paths;
+}
+
 function isPublishArtifactCall(block: ToolCallContent): { isPublish: boolean; input: Record<string, unknown> | undefined } {
   const name = block.toolName.toLowerCase();
   if (name.includes("publish_artifact")) {
@@ -227,13 +286,15 @@ export function collectSessionArtifacts(
         continue;
       }
 
-      // 2. write / apply_patch 新建 / codemode 嵌套 write
+      // 2. write / apply_patch 新建 / 生图生视频 MCP / codemode 嵌套 write
       let rawPaths: string[] = [];
       if (isWriteToolName(block.toolName)) {
         const p = readToolPath(block.input);
         if (p) rawPaths = [p];
       } else if (isApplyPatchToolName(block.toolName)) {
         rawPaths = readApplyPatchAddedPaths(block.input, result);
+      } else if (isMediaGenerationCall(block.toolName, block.input)) {
+        rawPaths = extractSavedPathsFromMediaResult(result);
       } else {
         rawPaths = readCodemodeWrittenPaths(result);
       }
@@ -303,6 +364,8 @@ export function extractWrittenPathsFromToolExecution(
     if (p) rawPaths = [p];
   } else if (isApplyPatchToolName(toolName)) {
     rawPaths = readApplyPatchAddedPaths(inputRecord, resultMsg);
+  } else if (isMediaGenerationCall(toolName, inputRecord)) {
+    rawPaths = extractSavedPathsFromMediaResult(resultMsg);
   } else {
     rawPaths = readCodemodeWrittenPaths(resultMsg);
   }

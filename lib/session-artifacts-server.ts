@@ -1,3 +1,4 @@
+import { closeSync, openSync, readSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, parse, resolve } from "node:path";
 import { normalizeSlashes } from "./allowed-roots";
@@ -10,9 +11,88 @@ import {
   readRecordedArtifactTargets,
 } from "./session-artifact-targets";
 import { collectSessionArtifactsFromEntries, type SessionArtifact } from "./session-artifacts";
+import { getSessionContentIndex } from "./session-content-index";
 import { isValidSessionId } from "./session-file-references-core";
 import { openSessionManager, readSessionHeader, resolveSessionPath } from "./session-reader";
 import type { SessionEntry } from "./types";
+
+const MAX_CACHED_SESSION_ARTIFACTS = 32;
+
+interface CachedSessionArtifacts {
+  version: string;
+  artifacts: SessionArtifact[];
+}
+
+declare global {
+  var __piSessionArtifactsCache: Map<string, CachedSessionArtifacts> | undefined;
+}
+
+function artifactsCache(): Map<string, CachedSessionArtifacts> {
+  globalThis.__piSessionArtifactsCache ??= new Map();
+  return globalThis.__piSessionArtifactsCache;
+}
+
+function rememberSessionArtifacts(filePath: string, entry: CachedSessionArtifacts): void {
+  const cache = artifactsCache();
+  cache.delete(filePath);
+  cache.set(filePath, entry);
+  while (cache.size > MAX_CACHED_SESSION_ARTIFACTS) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+/**
+ * 仅从活动分支上读取可能包含 toolCall / toolResult 的消息条目，避免冷会话全量解析整个 .jsonl。
+ */
+export async function readColdSessionArtifacts(filePath: string): Promise<SessionArtifact[]> {
+  const index = await getSessionContentIndex(filePath);
+  const cached = artifactsCache().get(filePath);
+  if (cached && cached.version === index.version) {
+    // LRU 续期
+    rememberSessionArtifacts(filePath, cached);
+    return cached.artifacts;
+  }
+
+  const header = readSessionHeader(filePath);
+  const byId = new Map(index.records.map((record) => [record.id, record]));
+  const branch: typeof index.records = [];
+  const visited = new Set<string>();
+  let cursor = byId.get(index.leafId ?? "");
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    if (cursor.type === "message") branch.push(cursor);
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+  branch.reverse();
+
+  const entries: SessionEntry[] = [];
+  if (branch.length > 0) {
+    const fd = openSync(filePath, "r");
+    try {
+      for (const record of branch) {
+        if (record.length <= 0) continue;
+        const buffer = Buffer.allocUnsafe(record.length);
+        const bytesRead = readSync(fd, buffer, 0, record.length, record.offset);
+        const slice = buffer.subarray(0, bytesRead);
+        // 产物只来自 assistant 的 toolCall 和 toolResult；粗筛跳过用户消息与纯文本助手回复。
+        if (!slice.includes("toolCall") && !slice.includes("toolResult")) continue;
+        try {
+          entries.push(JSON.parse(slice.toString("utf8")) as SessionEntry);
+        } catch {
+          // 跳过损坏行
+        }
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  const artifacts = collectSessionArtifactsFromEntries(entries, header?.cwd);
+  rememberSessionArtifacts(filePath, { version: index.version, artifacts });
+  return artifacts;
+}
 
 export interface SessionEntriesSnapshot {
   cwd?: string;
@@ -85,6 +165,26 @@ async function hasSymlinkComponent(absPath: string): Promise<boolean> {
   return false;
 }
 
+async function resolveAllSessionArtifacts(
+  sessionId: string,
+  customLoader?: SessionEntriesLoader,
+): Promise<SessionArtifact[] | null> {
+  if (customLoader) {
+    const snapshot = await customLoader(sessionId);
+    if (!snapshot) return null;
+    return collectSessionArtifactsFromEntries(snapshot.entries, snapshot.cwd);
+  }
+  if (!isValidSessionId(sessionId)) return null;
+  const live = getRpcSession(sessionId);
+  if (live?.isAlive()) {
+    const entries = live.inner.sessionManager.getBranch() as unknown as SessionEntry[];
+    return collectSessionArtifactsFromEntries(entries, live.cwd);
+  }
+  const sessionPath = await resolveSessionPath(sessionId);
+  if (!sessionPath) return null;
+  return readColdSessionArtifacts(sessionPath);
+}
+
 /**
  * 列出当前会话活动分支上的完整产物列表（含所有早期分页消息中的网页产物与本地文件），
  * 并自动排除磁盘上已不存在的本地产物。
@@ -96,28 +196,32 @@ export async function listSessionArtifacts(
   | { ok: true; artifacts: SessionArtifact[]; existingPaths: string[] }
   | { ok: false; status: number; error: string }
 > {
-  const loader = options.loader ?? loadSessionEntriesSnapshot;
-  const snapshot = await loader(sessionId);
-  if (!snapshot) {
+  const allArtifacts = await resolveAllSessionArtifacts(sessionId, options.loader);
+  if (!allArtifacts) {
     return { ok: false, status: 404, error: "Session not found" };
   }
-  const allArtifacts = collectSessionArtifactsFromEntries(snapshot.entries, snapshot.cwd);
+  const checks = await Promise.all(
+    allArtifacts.map(async (artifact): Promise<{ artifact: SessionArtifact; localPath: string | null } | null> => {
+      if (artifact.kind === "web") {
+        return { artifact, localPath: null };
+      }
+      try {
+        const stat = await lstat(artifact.path);
+        if (stat.isFile()) {
+          return { artifact, localPath: artifact.path };
+        }
+      } catch {
+        // 文件已不存在，跳过
+      }
+      return null;
+    }),
+  );
   const artifacts: SessionArtifact[] = [];
   const existingPaths: string[] = [];
-  for (const artifact of allArtifacts) {
-    if (artifact.kind === "web") {
-      artifacts.push(artifact);
-      continue;
-    }
-    try {
-      const stat = await lstat(artifact.path);
-      if (stat.isFile()) {
-        artifacts.push(artifact);
-        existingPaths.push(artifact.path);
-      }
-    } catch {
-      // 文件已不存在，跳过
-    }
+  for (const item of checks) {
+    if (!item) continue;
+    artifacts.push(item.artifact);
+    if (item.localPath) existingPaths.push(item.localPath);
   }
   return { ok: true, artifacts, existingPaths };
 }

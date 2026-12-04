@@ -7,8 +7,10 @@ import { createJiti } from "jiti";
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { WorkspaceMcpSection } = await jiti.import("./WorkspaceMcpSection.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { resetPolledJsonCacheForTests } = await jiti.import("@/hooks/usePolledJson");
 
 async function setup(t) {
+  resetPolledJsonCacheForTests();
   const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost", pretendToBeVisual: true });
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   const requests = [];
@@ -24,6 +26,7 @@ async function setup(t) {
   const root = createRoot(container);
   t.after(async () => {
     await React.act(() => root.unmount());
+    resetPolledJsonCacheForTests();
     dom.window.close();
     for (const name of Object.keys(globals)) {
       if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
@@ -129,4 +132,51 @@ test("适配器未提供计数时显示未知，不误报成 0/0", async (t) => 
   await expand();
   assert.match(container.textContent, /MCP counts are unavailable/);
   assert.doesNotMatch(container.textContent, /No MCP connections/);
+});
+
+test("展示 MCP 启用与连接状态，点击可展开/收起工具名称列表", async (t) => {
+  const { container, requests, render, respond, expand } = await setup(t);
+  await render("session-tools");
+  await respond(requests[0], {
+    sessionId: "session-tools",
+    live: true,
+    servers: [
+      {
+        name: "magpie",
+        scope: "global",
+        state: "ready",
+        enabled: true,
+        tools: ["magpie-artifacts__publish_artifact", "magpie-image__generate_image"],
+        toolCount: 2,
+      },
+      {
+        name: "old-mcp",
+        scope: "global",
+        state: "disabled",
+        enabled: false,
+      },
+    ],
+  });
+  assert.equal(container.querySelector(".workspace-hud-count").textContent, "1/1");
+  await expand();
+  const rows = container.querySelectorAll(".workspace-hud-mcp-item .workspace-hud-row");
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].textContent, /magpie.*Connected · Enabled/);
+  assert.match(rows[1].textContent, /old-mcp.*Disabled/);
+  assert.equal(container.querySelector(".workspace-hud-mcp-tools"), null);
+
+  await React.act(() => rows[0].click());
+  const toolNodes = [...container.querySelectorAll(".workspace-hud-mcp-tool")];
+  assert.deepEqual(toolNodes.map((node) => node.textContent), [
+    "magpie-artifacts__publish_artifact",
+    "magpie-image__generate_image",
+  ]);
+
+  // 再次点击收起
+  await React.act(() => rows[0].click());
+  assert.equal(container.querySelector(".workspace-hud-mcp-tools"), null);
+
+  // 点击无工具的禁用服务器显示空提示
+  await React.act(() => rows[1].click());
+  assert.match(container.querySelector(".workspace-hud-mcp-tool-empty").textContent, /No tools available/);
 });

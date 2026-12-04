@@ -258,7 +258,7 @@ type StartupModelPreferences = {
 };
 
 // `debugSnapshot` is optional: a host built before a hot reload lacks it.
-type WrapperMcpHost = Pick<McpHost, "prepareForPrompt" | "dispose"> & Partial<Pick<McpHost, "debugSnapshot" | "serverStates" | "menuServerStates">>;
+type WrapperMcpHost = Pick<McpHost, "prepareForPrompt" | "dispose"> & Partial<Pick<McpHost, "debugSnapshot" | "serverStates" | "menuServerStates" | "adapterServerCounts">>;
 
 type AgentSessionWrapperOptions = {
   persistedSessionFile?: boolean;
@@ -1160,8 +1160,10 @@ export class AgentSessionWrapper {
     return this.mcpHost?.menuServerStates?.() ?? this.mcpHost?.serverStates?.() ?? [];
   }
 
-  /** 第三方适配器持有连接时，计数来自本会话的状态栏；不读取无关的内置 host。 */
+  /** 第三方适配器持有连接时，优先取结构化快照计数，未收到时回退状态栏；不读取无关的内置 host。 */
   getMcpServerCounts(): SessionMcpCounts | null | undefined {
+    const structured = this.mcpHost?.adapterServerCounts?.();
+    if (structured !== undefined) return structured;
     return readMcpAdapterCounts(this.extensionCommandCandidates(), this.extensionStatuses.get("mcp"));
   }
 

@@ -4894,9 +4894,7 @@ span.token.table {
   pointer-events: auto;
   padding: 1px 4px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--bg) 76%, transparent);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--bg) 95%, transparent);
 }
 
 .composer-top-row--floating > .composer-top-leading {
@@ -4981,10 +4979,8 @@ span.token.table {
   gap: 2px;
   padding: 1px 4px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--bg) 76%, transparent);
-  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--bg) 95%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
   max-width: 100%;
   min-width: 0;
 }
@@ -5361,11 +5357,9 @@ span.token.table {
   gap: 7px;
   padding: 6px 11px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  background: color-mix(in srgb, var(--bg) 96%, transparent);
   border: 1px solid var(--border);
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   color: var(--text);
   font-size: 12px;
   font-weight: 500;
@@ -5379,12 +5373,10 @@ span.token.table {
 
 .workspace-hud-card {
   width: 100%;
-  background: color-mix(in srgb, var(--bg) 93%, transparent);
+  background: color-mix(in srgb, var(--bg) 97%, transparent);
   border: 1px solid var(--border);
   border-radius: 15px;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05), 0 12px 30px rgba(0, 0, 0, 0.09);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -5665,6 +5657,89 @@ span.token.table {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 产物全路径：空间够时完整展示，空间不足时优先折叠前段目录，保住开头与末级目录/文件名。 */
+.workspace-hud-artifact-path {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.workspace-hud-artifact-path-head {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+
+.workspace-hud-artifact-path-tail {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.workspace-hud-mcp-item {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-hud-mcp-caret {
+  font-size: 10px;
+  color: var(--text-dim);
+  flex-shrink: 0;
+  width: 10px;
+  text-align: center;
+}
+
+.workspace-hud-mcp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-dim);
+}
+
+.workspace-hud-mcp-dot.is-ok {
+  background: var(--ansi-green);
+}
+
+.workspace-hud-mcp-dot.is-warn {
+  background: var(--ansi-yellow);
+}
+
+.workspace-hud-mcp-dot.is-err {
+  background: var(--ansi-red);
+}
+
+.workspace-hud-mcp-tools {
+  margin: 2px 4px 4px 22px;
+  padding: 4px 8px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.workspace-hud-mcp-tool {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-hud-mcp-tool-empty {
+  font-size: 11px;
+  color: var(--text-dim);
 }
 /* 待办未完成用黄色提示，全部完成后转为绿色；沿用随主题变化的现有色值。 */
 .workspace-hud-row-sub.workspace-hud-todo-progress {

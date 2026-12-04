@@ -9,11 +9,10 @@
   padding: 0;
   border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
   border-radius: 50%;
-  background: color-mix(in srgb, var(--bg-panel) 94%, transparent);
+  background: color-mix(in srgb, var(--bg-panel) 96%, transparent);
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.14);
   color: var(--text-muted);
   cursor: pointer;
-  backdrop-filter: blur(8px);
   transition: background 150ms ease, border-color 150ms ease, color 150ms ease, transform 150ms ease;
 }
 

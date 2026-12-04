@@ -1089,7 +1089,11 @@ test("首屏加载与错误页重试共用同一份运行态恢复", () => {
   assert.match(retry, /loadSession\(sid, true, true, \{ validateView: true \}\)\.then\(\(\{ agentState, runtimeRead \}\) => \{/);
   assert.match(retry, /restoreRuntimeFromLoad\(sid, agentState, runtimeRead\)/);
   // 首次加载同样只走这一份，不再就地重写一遍。
-  assert.match(source, /loadSession\(session\.id, true, true, \{ validateView: true \}\)\.then\(\(\{ agentState, runtimeRead \}\) => \{\s*restoreRuntimeFromLoad\(session\.id, agentState, runtimeRead\);\s*\}\)/);
+  assert.match(source, /loadSession\(session\.id, true, true, \{ validateView: true \}\)\.then\(\(\{ agentState, runtimeRead \}\) => \{[\s\S]*?restoreRuntimeFromLoad\(session\.id, agentState, runtimeRead\);/);
+});
+
+test("热会话的运行态预读返回后尽早订阅，不等待上下文加载完成", () => {
+  assert.match(source, /if \(snapshot\.alive\) void ensureConnectedRef\.current\(sid\)/);
 });
 
 test("普通加载失败也按本次有效的运行态快照给出「移回」入口", () => {

@@ -455,3 +455,83 @@ test("旧退场计时器在更新提交前触发，也不能删除最新通知",
   assert.equal(current.visible[0].exiting, false);
   cleanup();
 });
+
+// 执行实际挂载 effect，控制首屏读取与 SSE 握手的先后，不复制生产补读分支。
+function mountHistory(env, { alive, fetchContext } = {}) {
+  function findMount(node) {
+    if (ts.isCallExpression(node) && node.expression.getText(ast) === "useEffect"
+      && node.arguments[0]?.getText(ast).includes("let deferredConnectTimer")) return node.arguments[0];
+    return ts.forEachChild(node, findMount);
+  }
+  const history = Promise.withResolvers();
+  const commits = [];
+  const contextReads = [];
+  const oldSnapshot = { version: "v1", messages: ["旧消息"] };
+  Object.assign(env.context, {
+    session: { id: "a" }, COLD_SESSION_SSE_DELAY_MS: 800,
+    applyRuntimeState() {}, contextUsageAppliedIdRef: {}, contextUsageRequestIdRef: { current: 0 },
+    setActiveToolResults() {}, setActiveToolNames() {}, setPinnedToolNames() {}, setCustomToolNames() {}, setToolSelectionKnown() {},
+    optimisticMountLoadSidRef: {}, restoreRuntimeFromLoad() {},
+    agentRunningRef: { current: false }, liveMessageSeqRef: { current: 0 },
+    contextVersionRef: { current: "v1" }, viewSnapshotRef: { current: { leafId: "old-leaf" } },
+    loadSession: () => history.promise,
+    fetchSessionContext: (...args) => {
+      contextReads.push(args);
+      return fetchContext?.() ?? Promise.resolve({ kind: "loaded", snapshot: { version: "v2", messages: ["旧消息", "空档内完成的回复"] }, leafId: "new-leaf" });
+    },
+    contextLoaderRef: { current: { run: async (_sid, task, commit) => commit(await task(new AbortController().signal)) } },
+    deleteSessionViewSnapshot() {}, loadSessionDetails() {},
+    commitContextSnapshot: (sid, snapshot, leafId, options) => { commits.push({ sid, snapshot, leafId, options }); return true; },
+  });
+  const effect = new Script(ts.transpileModule(`(${findMount(ast).getText(ast)})`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText).runInContext(env.context);
+  effect();
+  return {
+    commits, contextReads, oldSnapshot,
+    async finishHistory() {
+      history.resolve({ agentState: { alive, busy: false }, runtimeRead: {} });
+      await settle();
+    },
+  };
+}
+
+for (const alive of [true, false]) {
+  test(`${alive ? "热" : "冷"}会话在首屏之后建连，补回订阅空档内已完成的回复`, async t => {
+    const env = setup(t);
+    const mounted = mountHistory(env, { alive });
+    // 首屏取样时还没有新回复；等待运行态响应期间，另一标签页已完成一轮，建连时又是空闲。
+    await mounted.finishHistory();
+    if (!alive) {
+      assert.equal(env.sources.length, 0, "冷会话仍保留延迟预热");
+      t.mock.timers.tick(800);
+      await settle();
+    }
+    assert.equal(env.sources.length, 1);
+    assert.equal(mounted.contextReads.length, 0, "握手成功前不补读");
+    env.sources[0].emit({ type: "connected", isStreaming: false });
+    await settle();
+    assert.equal(mounted.contextReads.length, 1);
+    assert.equal(mounted.contextReads[0][2].skipCache, true);
+    assert.equal(mounted.commits.length, 1);
+    assert.equal(mounted.commits[0].snapshot.messages.at(-1), "空档内完成的回复");
+    assert.equal(mounted.commits[0].options.preserveScroll, true);
+  });
+}
+
+for (const change of ["live-message", "session-switch", "same-version"]) {
+  test(`热会话补读返回时 ${change} 不覆盖现有界面`, async t => {
+    const env = setup(t);
+    const context = Promise.withResolvers();
+    const mounted = mountHistory(env, { alive: true, fetchContext: () => context.promise });
+    await mounted.finishHistory();
+    env.sources[0].emit({ type: "connected", isStreaming: false });
+    await settle();
+    assert.equal(mounted.contextReads.length, 1);
+    if (change === "live-message") env.context.liveMessageSeqRef.current += 1;
+    if (change === "session-switch") env.context.sessionIdRef.current = "b";
+    context.resolve({ kind: "loaded", snapshot: change === "same-version" ? mounted.oldSnapshot : { version: "v2" }, leafId: change === "same-version" ? "old-leaf" : "new-leaf" });
+    await settle();
+    assert.equal(mounted.commits.length, 0);
+  });
+}

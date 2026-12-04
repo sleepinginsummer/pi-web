@@ -22,6 +22,48 @@ export interface WorkspaceGitState {
   switchBranch: (branch: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
+const WORKSPACE_GIT_CACHE_TTL_MS = 15_000;
+const MAX_WORKSPACE_GIT_CACHE_ENTRIES = 24;
+
+interface WorkspaceGitCacheEntry {
+  branches: GitBranchesSnapshot | null;
+  status: GitStatusResponse | null;
+  fetchedAt: number;
+  seq: number;
+}
+
+const workspaceGitCache = new Map<string, WorkspaceGitCacheEntry>();
+const workspaceGitCwdSeq = new Map<string, number>();
+
+function nextWorkspaceGitSeq(cwd: string): number {
+  const next = (workspaceGitCwdSeq.get(cwd) ?? 0) + 1;
+  workspaceGitCwdSeq.set(cwd, next);
+  return next;
+}
+
+function readWorkspaceGitCache(cwd: string | null | undefined): WorkspaceGitCacheEntry | null {
+  if (!cwd) return null;
+  return workspaceGitCache.get(cwd) ?? null;
+}
+
+function writeWorkspaceGitCache(cwd: string, entry: WorkspaceGitCacheEntry): void {
+  const existing = workspaceGitCache.get(cwd);
+  if (existing && entry.seq < existing.seq) return;
+  workspaceGitCache.delete(cwd);
+  workspaceGitCache.set(cwd, entry);
+  while (workspaceGitCache.size > MAX_WORKSPACE_GIT_CACHE_ENTRIES) {
+    const oldest = workspaceGitCache.keys().next().value;
+    if (oldest === undefined) break;
+    workspaceGitCache.delete(oldest);
+  }
+}
+
+/** 供测试清理跨用例残留的模块级 Git 状态缓存。 */
+export function resetWorkspaceGitCacheForTests(): void {
+  workspaceGitCache.clear();
+  workspaceGitCwdSeq.clear();
+}
+
 /**
  * 统一管理当前工作目录的 Git 分支列表与变更状态。
  * 供右上角工作区浮卡与输入框毛玻璃上下文胶囊共享同一份状态，避免重复请求。
@@ -30,8 +72,8 @@ export function useWorkspaceGit(
   cwd: string | null | undefined,
   externalRefreshKey = 0,
 ): WorkspaceGitState {
-  const [branches, setBranches] = useState<GitBranchesSnapshot | null>(null);
-  const [status, setStatus] = useState<GitStatusResponse | null>(null);
+  const [branches, setBranches] = useState<GitBranchesSnapshot | null>(() => readWorkspaceGitCache(cwd)?.branches ?? null);
+  const [status, setStatus] = useState<GitStatusResponse | null>(() => readWorkspaceGitCache(cwd)?.status ?? null);
   const [loading, setLoading] = useState(false);
   const [switchingBranch, setSwitchingBranch] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,7 +114,27 @@ export function useWorkspaceGit(
       return;
     }
 
+    // 同项目切换会话重挂载时，若 15 秒内刚拉取过且非外部/手动强制刷新，直接复用缓存，
+    // 避免每次切会话都重复触发 git branch 与 git status 扫描。
+    const cached = readWorkspaceGitCache(cwd);
+    const cacheRemainingMs = cached ? WORKSPACE_GIT_CACHE_TTL_MS - (Date.now() - cached.fetchedAt) : 0;
+    if (
+      externalRefreshKey === 0
+      && manualTick === 0
+      && cached
+      && cacheRemainingMs > 0
+    ) {
+      setBranches(cached.branches);
+      setStatus(cached.status);
+      setError(null);
+      setLoading(false);
+      // 缓存只延后本次扫描；到期补读一次，手动刷新、切目录或卸载时清掉旧任务。
+      const timer = setTimeout(() => setManualTick((n) => n + 1), cacheRemainingMs);
+      return () => clearTimeout(timer);
+    }
+
     const controller = new AbortController();
+    const requestSeq = nextWorkspaceGitSeq(cwd);
     setLoading(true);
 
     const encoded = encodeURIComponent(cwd);
@@ -94,6 +156,7 @@ export function useWorkspaceGit(
     ])
       .then(([branchData, statusData]) => {
         if (controller.signal.aborted || cwdRef.current !== cwd) return;
+        writeWorkspaceGitCache(cwd, { branches: branchData, status: statusData, fetchedAt: Date.now(), seq: requestSeq });
         setBranches(branchData);
         setStatus(statusData);
         setError(null);

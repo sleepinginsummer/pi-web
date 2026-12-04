@@ -10,7 +10,7 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
-const { WorkspaceHud, parseTodoWidgetLines } = await jiti.import("./WorkspaceHud.tsx");
+const { WorkspaceHud, parseTodoWidgetLines, splitArtifactDisplayPath } = await jiti.import("./WorkspaceHud.tsx");
 const { ComposerContextPill } = await jiti.import("./ComposerContextPill.tsx");
 const { countSessionFileMutations } = await jiti.import("@/lib/session-artifacts");
 
@@ -31,6 +31,25 @@ test("parseTodoWidgetLines strips ANSI and parses completed, in_progress, and pe
     { status: "in_progress", text: "Working step" },
     { status: "pending", text: "Queued step" },
   ]);
+});
+
+test("splitArtifactDisplayPath preserves leading prefix and trailing directory plus filename", () => {
+  assert.deepEqual(splitArtifactDisplayPath("/tmp/wx-demo/img/hero.png"), {
+    head: "/tmp/wx-demo",
+    tail: "/img/hero.png",
+  });
+  assert.deepEqual(splitArtifactDisplayPath("/tmp/hero.png"), {
+    head: "",
+    tail: "/tmp/hero.png",
+  });
+  assert.deepEqual(splitArtifactDisplayPath("hero.png"), {
+    head: "",
+    tail: "hero.png",
+  });
+  assert.deepEqual(splitArtifactDisplayPath("C:\\Users\\me\\proj\\img\\hero.png"), {
+    head: "C:\\Users\\me\\proj",
+    tail: "\\img\\hero.png",
+  });
 });
 
 test("WorkspaceHud renders folded sections with dedicated Servers row and no Context/Terminal sections", () => {
