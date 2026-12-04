@@ -9,7 +9,7 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
 import type { Plugin } from "unified";
-import type { Extension } from "micromark-util-types";
+import type { Code, Construct, ConstructRecord, Effects, Extension, State } from "micromark-util-types";
 
 // Link schemes of desktop apps that open a note, a file or a meeting (#1108).
 // A fixed list, not "any scheme but javascript:": the text comes from the model
@@ -143,6 +143,139 @@ const remarkGfmOptions = { singleTilde: false } as const;
 // as `https://zh.wikipedia.org/wiki/中文条目` keeps working.
 const cjkPunctuationPattern =
   /[\u3001\u3002\u3008-\u3011\u3014-\u301B\uFF01\uFF08\uFF09\uFF0C\uFF1A\uFF1B\uFF1F\u2018\u2019\u201C\u201D\u2013\u2014\u2026\u00B7\uFF5E\u301C]/;
+
+function isCjkPunctuationCode(code: Code): boolean {
+  return code !== null && code > 0x7f && cjkPunctuationPattern.test(String.fromCodePoint(code));
+}
+
+// 缓存已包装的 micromark construct，既避免重复套娃，也避免修改上游模块级单例。
+const cjkSafeAutolinkConstructs = new WeakMap<Construct, Construct>();
+const wrappedAutolinkConstructs = new WeakSet<Construct>();
+
+/**
+ * 包装 GFM autolink literal 的 micromark construct（及其内部 attempt/check 子构造），
+ * 在词法阶段把中文标点视作行尾边界（null），再在回调返回给 micromark 时还原为原始码点。
+ *
+ * 相比只在 AST 阶段切分链接，词法阶段止步能让 GFM 原生的尾部标点剥离（`trail`）生效：
+ * 例如 `**http://127.0.0.1:3425/a/id/**（已在你浏览器里打开）` 里，URL 会在 `**` 前结束，
+ * 后面的 `**` 留给 CommonMark / remark-cjk-friendly 正常闭合加粗，不再被吞进 href。
+ */
+function wrapAutolinkConstructForCjk(construct: Construct): Construct {
+  if (wrappedAutolinkConstructs.has(construct)) return construct;
+  const cached = cjkSafeAutolinkConstructs.get(construct);
+  if (cached) return cached;
+
+  const wrapped: Construct = {
+    ...construct,
+    tokenize(effects: Effects, ok: State, nok: State): State {
+      let maskedCode: Code = null;
+      let finished = false;
+      // effects.attempt / effects.check 返回的是 micromark 内部启动态，不重复伪装码点。
+      const passthroughStates = new WeakSet<State>();
+
+      const restore = (fn: State): State => (code: Code) => {
+        finished = true;
+        const actual = code === null && maskedCode !== null ? maskedCode : code;
+        maskedCode = null;
+        return fn(actual);
+      };
+
+      const wrapState = (state: State | undefined): State | undefined => {
+        if (finished || typeof state !== "function" || passthroughStates.has(state)) return state;
+        return (code: Code) => {
+          if (isCjkPunctuationCode(code)) {
+            maskedCode = code;
+            return wrapState(state(null));
+          }
+          maskedCode = null;
+          return wrapState(state(code));
+        };
+      };
+
+      const wrapSubConstruct = (sub: Construct | Construct[] | ConstructRecord): Construct | Construct[] | ConstructRecord => {
+        if (Array.isArray(sub)) return sub.map(wrapAutolinkConstructForCjk);
+        if (sub && typeof sub === "object" && "tokenize" in sub && typeof sub.tokenize === "function") {
+          return wrapAutolinkConstructForCjk(sub as Construct);
+        }
+        return sub;
+      };
+
+      const wrappedEffects: Effects = {
+        ...effects,
+        attempt(sub, subOk, subNok) {
+          const next = effects.attempt(
+            wrapSubConstruct(sub) as Parameters<Effects["attempt"]>[0],
+            wrapState(subOk) as State,
+            wrapState(subNok),
+          );
+          passthroughStates.add(next);
+          return next;
+        },
+        check(sub, subOk, subNok) {
+          const next = effects.check(
+            wrapSubConstruct(sub) as Parameters<Effects["check"]>[0],
+            wrapState(subOk) as State,
+            wrapState(subNok),
+          );
+          passthroughStates.add(next);
+          return next;
+        },
+      };
+
+      return wrapState(construct.tokenize.call(this, wrappedEffects, restore(ok), restore(nok))) as State;
+    },
+  };
+
+  cjkSafeAutolinkConstructs.set(construct, wrapped);
+  wrappedAutolinkConstructs.add(wrapped);
+  return wrapped;
+}
+
+const AUTOLINK_TRIGGER_CODES = [72, 104, 87, 119] as const; // 'H', 'h', 'W', 'w'
+const AUTOLINK_CONSTRUCT_NAMES = new Set(["protocolAutolink", "wwwAutolink"]);
+
+/**
+ * 在 remark-gfm 注册完 micromark 扩展之后，为 protocol / www 自动链接补上中文标点词法边界。
+ * 浅拷贝扩展与 text 表，绝不修改上游共享对象。
+ */
+const remarkCjkSafeAutolinkLiterals: Plugin = function () {
+  const data = this.data() as { micromarkExtensions?: Extension[] };
+  const extensions = data.micromarkExtensions;
+  if (!extensions) return;
+
+  for (let i = 0; i < extensions.length; i++) {
+    const ext = extensions[i];
+    if (!ext?.text) continue;
+
+    let nextText: ConstructRecord | null = null;
+    for (const key of AUTOLINK_TRIGGER_CODES) {
+      const entry = ext.text[key];
+      if (!entry) continue;
+
+      if (Array.isArray(entry)) {
+        let changed = false;
+        const mapped = entry.map((item) => {
+          if (item && AUTOLINK_CONSTRUCT_NAMES.has(item.name ?? "")) {
+            changed = true;
+            return wrapAutolinkConstructForCjk(item);
+          }
+          return item;
+        });
+        if (changed) {
+          nextText ??= { ...ext.text };
+          nextText[key] = mapped;
+        }
+      } else if (AUTOLINK_CONSTRUCT_NAMES.has(entry.name ?? "")) {
+        nextText ??= { ...ext.text };
+        nextText[key] = wrapAutolinkConstructForCjk(entry);
+      }
+    }
+
+    if (nextText) {
+      extensions[i] = { ...ext, text: nextText };
+    }
+  }
+};
 
 /**
  * Split every GFM autolink literal at its first CJK punctuation mark, turning the
@@ -475,6 +608,7 @@ export function remarkAnswerHeadingMarkers() {
 export const markdownRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [
   [remarkFrontmatter, ["yaml"]],
   [remarkGfm, remarkGfmOptions],
+  remarkCjkSafeAutolinkLiterals,
   remarkCjkFriendly,
   remarkSplitAutolinkLiterals,
   remarkCurrencySafeMath,
@@ -597,6 +731,7 @@ export const markdownTextLayoutRemarkPlugins: ReactMarkdownOptions["remarkPlugin
 export const markdownPreviewRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [
   [remarkFrontmatter, ["yaml"]],
   [remarkGfm, remarkGfmOptions],
+  remarkCjkSafeAutolinkLiterals,
   remarkCjkFriendly,
   remarkSplitAutolinkLiterals,
   remarkCurrencySafeMath,
