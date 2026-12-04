@@ -124,6 +124,9 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
   const [backgroundCommandsEnabled, setBackgroundCommandsEnabled] = useState<boolean | null>(null);
   const [backgroundCommandsSaving, setBackgroundCommandsSaving] = useState(false);
   const [backgroundCommandsError, setBackgroundCommandsError] = useState<string | null>(null);
+  const [restartRecoveryEnabled, setRestartRecoveryEnabled] = useState<boolean | null>(null);
+  const [restartRecoverySaving, setRestartRecoverySaving] = useState(false);
+  const [restartRecoveryError, setRestartRecoveryError] = useState<string | null>(null);
   const [webAuthEnabled, setWebAuthEnabled] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState("");
@@ -275,6 +278,40 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
       });
     return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/restart-recovery/settings")
+      .then(async (response) => {
+        const data = await response.json() as { enabled?: boolean; error?: string };
+        if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+        if (!cancelled) setRestartRecoveryEnabled(data.enabled === true);
+      })
+      .catch((cause) => {
+        if (!cancelled) setRestartRecoveryError(errorMessage(cause));
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  // 只影响下一次启动：不重载会话。
+  const toggleRestartRecovery = async (enabled: boolean) => {
+    setRestartRecoverySaving(true);
+    setRestartRecoveryError(null);
+    try {
+      const response = await fetch("/api/restart-recovery/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await response.json() as { enabled?: boolean; error?: string };
+      if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+      setRestartRecoveryEnabled(data.enabled === true);
+    } catch (cause) {
+      setRestartRecoveryError(errorMessage(cause));
+    } finally {
+      setRestartRecoverySaving(false);
+    }
+  };
 
   // Like the dev server switch: the open session is reloaded for the tool; running commands keep running.
   const toggleBackgroundCommands = async (enabled: boolean) => {
@@ -695,6 +732,22 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
         </div>
         <p id="settings-background-commands-description" className="settings-general-description">{t("settings.backgroundCommandsDescription")}</p>
         {backgroundCommandsError && <p role="alert" className="settings-general-error">{backgroundCommandsError}</p>}
+      </section>
+
+      <section className="settings-general-section">
+        <h3 className="settings-general-heading">{t("settings.restartRecovery")}</h3>
+        <div className="settings-shell-option">
+          <span>{t("settings.restartRecoveryToggle")}</span>
+          <ConfigSwitch
+            checked={restartRecoveryEnabled === true}
+            loading={(restartRecoveryEnabled === null && !restartRecoveryError) || restartRecoverySaving}
+            label={t("settings.restartRecoveryToggle")}
+            describedBy="settings-restart-recovery-description"
+            onChange={(enabled) => void toggleRestartRecovery(enabled)}
+          />
+        </div>
+        <p id="settings-restart-recovery-description" className="settings-general-description">{t("settings.restartRecoveryDescription")}</p>
+        {restartRecoveryError && <p role="alert" className="settings-general-error">{restartRecoveryError}</p>}
       </section>
 
       <section className="settings-general-section">

@@ -65,7 +65,7 @@ import {
   SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
 } from "@/lib/panel-layout";
-import { DEFAULT_PENDING_NEW_SESSION_CONTROL, selectPendingNewSession, type PendingNewSessionControl } from "@/lib/pending-new-session";
+import { DEFAULT_PENDING_NEW_SESSION_CONTROL, type PendingNewSessionControl } from "@/lib/pending-new-session";
 import type { ChatInputHandle } from "./ChatInput";
 import { AppTopPanels } from "./AppTopPanels";
 import { AgentMiniStrip } from "./AgentMiniStrip";
@@ -118,7 +118,6 @@ export function AppShell() {
   }, []);
   const [searchTarget, setSearchTarget] = useState<{ sessionId: string; entryId: string; blockIndex?: number } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(() => !initialNavigation.sidebarCollapsed);
-  const [observerPanelSessionId, setObserverPanelSessionId] = useState<string | null>(null);
   /** 移动端大纲抽屉：按会话 id 记，切会话自然关闭。 */
   const [mobileOutlineSessionId, setMobileOutlineSessionId] = useState<string | null>(null);
   // 工作区仍由聊天拥有状态和轮询，只把移动端入口渲染到顶栏槽位。
@@ -1081,9 +1080,7 @@ export function AppShell() {
   const pendingNewSessionControl: PendingNewSessionControl = effectiveNewSessionCwd
     ? (pendingNewSessions.get(effectiveNewSessionCwd) ?? DEFAULT_PENDING_NEW_SESSION_CONTROL)
     : DEFAULT_PENDING_NEW_SESSION_CONTROL;
-  const observerDraftView = selectPendingNewSession(pendingNewSessionControl);
   const showChat = selectedSession !== null || effectiveNewSessionCwd !== null;
-  const observerPanelOpen = Boolean(selectedSession && observerPanelSessionId === selectedSession.id);
   const mobileOutlineOpen = Boolean(selectedSession && mobileOutlineSessionId === selectedSession.id);
   const projectTrustCwd = selectedSession?.cwd ?? effectiveNewSessionCwd;
   // While restoring initial session from URL, don't show the placeholder
@@ -1374,16 +1371,6 @@ export function AppShell() {
             messageCount: selectedSession?.messageCount ?? 0,
             onAutoName: () => void handleAutoName(),
             onHistory: handleViewFullHistory,
-            observerPanel: selectedSession ? {
-              sessionId: selectedSession.id,
-              open: observerPanelOpen,
-              toggle: () => setObserverPanelSessionId(observerPanelOpen ? null : selectedSession.id),
-            } : undefined,
-            observerDraft: !selectedSession && effectiveNewSessionCwd ? {
-              cwd: effectiveNewSessionCwd,
-              sessionId: observerDraftView.transportSessionId,
-              busy: observerDraftView.busy,
-            } : undefined,
             onSystemPromptAddonChange: handleSystemPromptAddonChange,
             shadowControl: activeShadowSessionControl,
             show: showChat,
@@ -1453,9 +1440,6 @@ export function AppShell() {
                   navigationKey={sessionKey}
                   isNavigationActive={isNavigationActive}
                   session={selectedSession}
-                  observerPanel={observerPanelOpen ? {
-                    onClose: () => setObserverPanelSessionId(null),
-                  } : undefined}
                   mobileWorkspaceTarget={mobileWorkspaceTarget}
                   mobileOutline={{
                     open: mobileOutlineOpen,

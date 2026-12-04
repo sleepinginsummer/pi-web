@@ -1,5 +1,4 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { clampThinkingLevel, getSupportedThinkingLevels, isContextOverflow } from "@earendil-works/pi-ai";
 import { createAgentSessionFromServices, createAgentSessionServices, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
@@ -25,14 +24,13 @@ import { installSessionCompactionWriteGuard, withSessionReloadWriteGuard } from 
 import { canRunWithExternalSessionChange } from "./session-write-policy";
 import { isShadowMindSource, restoreShadowSessionSettingSafely, ShadowSessionSetting } from "./shadow-session-setting";
 import { parseShadowMindToggleCommand, SHADOW_MIND_SESSION_STATE } from "./shadow-session-protocol";
-import { createClonedSession, createForkedSession } from "./session-fork";
+import { createClonedSession, createForkedSession, forkLeafFor } from "./session-fork";
+import { forkPlanFor } from "./session-fork-truncate";
+import { markSessionRunSettled, markSessionRunStarted, noteSessionStopped } from "./restart-recovery";
 import { generateTitleForSessionFile } from "./session-file-title";
 import { recordSessionArtifactTargets } from "./session-artifact-targets";
 import { extractWrittenPathsFromToolExecution } from "./session-artifacts";
 import { findDeferredModel, findDeferredStartupModel, rememberProviderModels } from "./deferred-provider-models";
-import { ObserverContextOverflow, observerModelTools, SessionObserver } from "./session-observer";
-import { createObserverChecklistExtension } from "./observer-checklist-extension";
-import { isObserverFocusPreset, isObserverInterval, normalizeObserverFocusNote, SESSION_OBSERVER_ENTRY, SESSION_OBSERVER_FEATURE_ENABLED, type ObserverInteraction, type StoredObserverInteraction } from "./session-observer-protocol";
 import { isThinkingLevel } from "./thinking-levels";
 import { readThinkingLevelRecommendation } from "./thinking-level-preferences";
 import { isBlockingExtensionUiRequest } from "./extension-ui-queue";
@@ -274,6 +272,8 @@ type AgentSessionWrapperOptions = {
   /** Chat only: the extension-provided model the session wanted, named when a prompt finds no model. */
   chatOnlyExtensionModel?: { provider: string; id: string };
   sideChat?: boolean;
+  /** 子代理会话：重启恢复不为它登记标记（父会话的回合才是恢复入口）。 */
+  subagentSession?: boolean;
   /** Stop 与「已派发、pi 还没接收」的提交之间的仲裁（lib/submit-guard.ts），随会话的内联扩展一起装上。 */
   submitGuard?: SubmitGuard;
   /**
@@ -424,7 +424,6 @@ export interface RpcSessionStartOptions {
   thinkingLevelExplicit?: boolean;
   thinkingLevelModel?: { provider: string; modelId: string };
   fastEnabled?: boolean;
-  observerEnabled?: boolean;
 }
 
 interface RpcStartupTimings {
@@ -599,6 +598,8 @@ export class AgentSessionWrapper {
   private sessionReplacement: "fork" | "clone" | null = null;
   // Whether the last run ended because it was stopped (pi 1.1's `agent_settled.aborted`), not finished.
   private lastRunAborted = false;
+  // 用户按下 Stop 之后、这一轮结算之前：这期间迟到的 agent_start 不登记重启恢复标记。
+  private stopRequested = false;
   private readonly manualCompactionWork = new Set<Promise<void>>();
   private readonly compactWithoutContinuation: AgentSessionLike["compact"] | undefined;
   private promptAdmissionTail: Promise<void> = Promise.resolve();
@@ -621,6 +622,8 @@ export class AgentSessionWrapper {
   private readonly mcpHost?: WrapperMcpHost;
   private readonly chatOnlyExtensionModel?: { provider: string; id: string };
   private readonly sideChat: boolean;
+  // 子代理会话由父会话的回合驱动：重启恢复只唤父会话，否则会在丢掉父上下文的情况下单独续跑子代理。
+  private readonly subagentSession: boolean;
   private mcpHostDisposed = false;
   // The MCP wait of the prompt being admitted; Stop ends it.
   private mcpPromptWait: { controller: AbortController; done: Promise<void> } | null = null;
@@ -649,7 +652,6 @@ export class AgentSessionWrapper {
   private autoTitleTriggered = false;
   private readonly shadowSessionSetting: ShadowSessionSetting;
   private readonly fastSessionSetting: FastSessionSetting;
-  private observerInstance?: SessionObserver;
   private fastRuntimeSnapshot: FastRuntimeSnapshot;
   private fastRuntimeGeneration = 0;
   private runtimeReloadsInProgress = 0;
@@ -710,6 +712,7 @@ export class AgentSessionWrapper {
     this.mcpHost = options.mcpHost;
     this.chatOnlyExtensionModel = options.chatOnlyExtensionModel;
     this.sideChat = options.sideChat === true;
+    this.subagentSession = options.subagentSession === true;
     this.startupNotices = options.startupIssues ? [] : null;
     for (const issue of options.startupIssues ?? []) this.notifyIssue(issue);
     const sessionEntries = () => (
@@ -834,111 +837,6 @@ export class AgentSessionWrapper {
     }
   }
 
-  get sessionObserver(): SessionObserver {
-    return this.observerInstance ??= new SessionObserver({
-      sessionId: this.sessionId,
-      manager: this.inner.sessionManager,
-      canWrite: () => this.isAlive() && this.diskFreshness() === "current",
-      append: (type, data) => { this.inner.sessionManager.appendCustomEntry(type, data); },
-      model: (preferences) => {
-        const runtime = this.inner.modelRuntime as ModelRuntime;
-        const current = this.inner.model;
-        const model = preferences.model
-          ? runtime.getModel(preferences.model.provider, preferences.model.modelId)
-          : current && runtime.getModel(current.provider, current.id);
-        if (!model) throw new Error("Observer model unavailable");
-        const currentLevel = this.inner.agent.state?.thinkingLevel;
-        const requested = preferences.thinkingLevel ?? (isThinkingLevel(currentLevel) ? currentLevel : "off");
-        const level = clampThinkingLevel(model, requested);
-        // 推理模型可能从同一个输出额度扣除思考和正文。按强度留出更多空间。
-        const outputBudget = level === "off" ? 2048 : level === "minimal" || level === "low" ? 4096 : 8192;
-        // Pi 的请求层会给上下文留 4096 token。观察员按同一模型窗口预算输入和回复。
-        const usableContext = Math.max(0, model.contextWindow - 4096);
-        const maxTokens = Math.min(outputBudget, model.maxTokens, Math.floor(usableContext / 4));
-        const inputBudget = usableContext - maxTokens;
-        // 此传输对象只用于本轮观察，摘要请求不替换最近一次检查的原文引用。
-        let savedEvidence: { id: string; text: string } | undefined;
-        return {
-          inputBudget,
-          request: async (prompt, evidence, signal, phase, continuation) => {
-            const startedAt = Date.now();
-            let output: ObserverInteraction["output"] = [];
-            let status = "error";
-            let failure: ObserverInteraction["failure"];
-            let costUsd: number | null = null;
-            let contextUsage: ObserverInteraction["contextUsage"];
-            // 每条记录只保存这一请求新增的工具结果，之前的结果可在前面的交互中查看。
-            const lastAssistant = continuation.findLastIndex((message) => message.role === "assistant");
-            const toolResults = continuation.slice(lastAssistant + 1).flatMap((message) => message.role === "toolResult" ? [{
-              name: message.toolName, id: message.toolCallId, isError: message.isError,
-              text: message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n"),
-            }] : []);
-            // 证据可能在续轮中压缩。让 SDK 按当前消息估算，避免套用旧证据的用量。
-            const evidenceTimestamp = continuation.reduce((timestamp, message) => Math.max(timestamp, message.timestamp + 1), startedAt);
-            try {
-              const response = await runtime.streamSimple(model, {
-                messages: [
-                  { role: "system", content: prompt, timestamp: Date.now() },
-                  { role: "user", content: evidence, timestamp: evidenceTimestamp },
-                  ...continuation,
-                ],
-                tools: phase === "check" ? observerModelTools : [],
-              }, { signal, maxTokens, maxRetries: 0, toolChoice: phase === "summary" ? "none" : undefined, reasoning: level === "off" ? undefined : level }).result();
-              const cost = response.usage.cost.total;
-              if (response.usage.totalTokens > 0 && Number.isFinite(cost) && cost >= 0) costUsd = cost;
-              if (response.usage.totalTokens > 0) contextUsage = { tokens: response.usage.totalTokens, contextWindow: model.contextWindow };
-              output = response.content.map((block) => {
-                if (block.type === "text") return { type: block.type, text: block.text };
-                if (block.type === "thinking") return { type: block.type, text: block.thinking };
-                return { type: block.type, text: JSON.stringify({ id: block.id, name: block.name, arguments: block.arguments }) };
-              });
-              status = response.stopReason;
-              if (isContextOverflow(response, model.contextWindow)) {
-                status = "contextOverflow";
-                throw new ObserverContextOverflow();
-              }
-              if (response.stopReason === "length" || (response.stopReason === "error" && /cut at its length|whole output spent on reasoning/i.test(response.errorMessage ?? ""))) {
-                failure = "outputLimit";
-              } else if (phase === "summary" && response.content.some((block) => block.type === "toolCall")) {
-                failure = "toolCall";
-              } else if (response.stopReason === "error") {
-                failure = "provider";
-              }
-              if ((response.stopReason !== "stop" && !(phase === "check" && response.stopReason === "toolUse")) || failure) {
-                throw new Error("Observer request did not return a complete response");
-              }
-              return response;
-            } catch (error) {
-              if (signal.reason instanceof DOMException && signal.reason.name === "TimeoutError") failure = "timeout";
-              else if (!signal.aborted && status === "error") failure ??= "provider";
-              throw error;
-            } finally {
-              // 交互记录只用于查看。写入失败不能改变观察请求的返回值或重试行为。
-              try {
-                if (this.isAlive() && this.diskFreshness() === "current") {
-                  const inputRef = phase === "check" && savedEvidence?.text === evidence
-                    && this.inner.sessionManager.getEntry(savedEvidence.id) ? savedEvidence.id : undefined;
-                  const interaction: StoredObserverInteraction = {
-                    phase, startedAt, model: { provider: model.provider, modelId: model.id }, thinkingLevel: level,
-                    ...(inputRef ? { inputRef } : { input: evidence }),
-                    prompt, output, status: signal.aborted ? "aborted" : status, ...(failure && { failure }), costUsd,
-                    ...(contextUsage && { contextUsage }), ...(toolResults.length && { toolResults }),
-                  };
-                  const id = this.inner.sessionManager.appendCustomEntry(SESSION_OBSERVER_ENTRY, {
-                    version: 1, sessionId: this.sessionId, kind: "interaction", interaction,
-                  });
-                  if (phase === "check" && !inputRef) savedEvidence = { id, text: evidence };
-                }
-              } catch {
-                console.warn("[pi-web] 无法保存观察交互记录", { sessionId: this.sessionId });
-              }
-            }
-          },
-        };
-      },
-    });
-  }
-
   private installFastRuntimeSnapshot(fastModels: ReadonlySet<string>, configGeneration: string): void {
     const modelRuntime = this.inner.modelRuntime;
     this.fastRuntimeGeneration += 1;
@@ -948,7 +846,6 @@ export class AgentSessionWrapper {
       fastModels,
     };
   }
-
   private async reloadRuntime(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void> {
     // 先标记再 await：安装快照的微任务可能排在鉴权检查和 SDK 写入之间。
     this.runtimeReloadsInProgress += 1;
@@ -1275,7 +1172,6 @@ export class AgentSessionWrapper {
 
   start(): void {
     this.startedAt = Date.now();
-    if (SESSION_OBSERVER_FEATURE_ENABLED && typeof this.inner.sessionManager?.getEntries === "function") void this.sessionObserver;
     this.unsubscribe = this.inner.subscribe((event: AgentEvent) => {
       event = sessionToolTimings(this.inner.sessionManager)?.observe(event) ?? event;
       this.lastEventType = typeof event.type === "string" ? event.type : null;
@@ -1312,22 +1208,19 @@ export class AgentSessionWrapper {
         this.awaitingAgentSettled = true;
         this.lastRunAborted = false;
         forgetSessionCompletionSummary(this.sessionId);
+        // 落盘一条「这一轮还没跑完」的标记：进程被重启时靠它把中断的对话唤醒一次。
+        if (!this.subagentSession && !this.stopRequested) {
+          markSessionRunStarted({
+            sessionId: this.sessionId,
+            cwd: this.inner.sessionManager.getCwd(),
+            sessionFile: this.sessionFile,
+          });
+        }
       }
       if (event.type === "agent_settled") {
         this.awaitingAgentSettled = false;
         this.lastRunAborted = event.aborted === true;
       }
-      if (event.type === "turn_end" && !this.aborting) {
-        const message = event.message as { role?: string; stopReason?: string } | undefined;
-        if (message?.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
-          try {
-            this.observerInstance?.turnCompleted();
-          } catch {
-            console.warn("[pi-web] 会话观察准备失败", { sessionId: this.sessionId });
-          }
-        }
-      }
-      if (event.type === "compaction_start" || event.type === "auto_compaction_start") this.observerInstance?.cancel();
       if (event.type === "agent_end") {
         invalidateSessionListCache();
         // Every tool call of the run has finished; nothing is left to replay.
@@ -1341,10 +1234,10 @@ export class AgentSessionWrapper {
         if (!this.lastAgentEndWillRetry) this.recordCompletionSummary();
       }
       if (event.type === "agent_settled") {
-        const lastAssistant = this.lastAgentEndMessages?.findLast((message) => (message as AgentEndMessageLike | null)?.role === "assistant") as AgentEndMessageLike | undefined;
-        if (!this.aborting && !this.lastRunAborted && !this.lastAgentEndWillRetry && lastAssistant?.stopReason === "stop") {
-          this.observerInstance?.runSettled();
-        }
+        // 到这里这一轮（含重试、压缩、排队消息）才算真正结束，不再需要恢复。
+        // Stop 的抑制到此为止：结算时被 flush 放出去的排队消息是新的一轮，要照常登记。
+        this.stopRequested = false;
+        markSessionRunSettled(this.sessionId);
         this.maybeAutoContinueUnfinishedTool();
         // 会话第一轮结束后自动生成标题（文件级独立 services，不与主 agent 争用 transport）
         this.maybeAutoTitleSession();
@@ -2474,10 +2367,8 @@ export class AgentSessionWrapper {
     targetId: string,
     options: { summarize?: boolean },
   ): Promise<{ cancelled: boolean }> {
-    this.observerInstance?.cancel();
     const activeBefore = this.inner.getActiveToolNames();
     const result = await this.inner.navigateTree(targetId, options);
-    if (!result.cancelled) this.observerInstance?.restoreStepCount();
     if (result.cancelled || this.chatOnly) return { cancelled: result.cancelled };
 
     const entries = this.inner.sessionManager.getEntries() as unknown as SessionEntry[];
@@ -3100,6 +2991,11 @@ export class AgentSessionWrapper {
           // （它已经过了代次检查，只能中止等待），否则命令结束、连接就绪后它们会自己发出去。
           if (command.keepQueue !== true) {
             this.stopEpoch += 1;
+            // 用户要求停：重启后不该再自动续跑这个会话（这里没有回合，清的是可能残留的标记）。
+            markSessionRunSettled(this.sessionId);
+            // 标记可能已经被一次恢复认领走了（删的是文件里的记录），所以还要推进 Stop 代次，
+            // 让那条正在等初始化的恢复消息在投递前失效。
+            noteSessionStopped(this.sessionId);
             this.submitGuard?.cancelInFlight();
             if (this.mcpPromptWait) {
               const wait = this.mcpPromptWait;
@@ -3116,8 +3012,18 @@ export class AgentSessionWrapper {
             followUp: recalled.followUp,
           };
         }
-        this.observerInstance?.cancel();
         this.stopEpoch += 1;
+        // 用户说了「停」，取消意图立刻落盘：工具或扩展不响应中止时 `inner.abort()` 会一直等着，
+        // `agent_settled` 也就一直不来；只靠它清标记的话，这期间重启会把用户已经取消的任务重新唤醒。
+        // 同时挡住这段时间里迟到的 agent_start（同一轮重试），免得标记又被写回去。
+        if (command.keepQueue !== true) {
+          // 抑制只跟「被取消的 agent 回合」绑定：手动压缩、`!` 命令这类停止没有 agent 回合，
+          // 也就不会有迟到的 agent_start 要挡，而它又不产生 agent_settled 去复位——
+          // 标志留着会把这个会话之后正常提问的标记一起挡掉。
+          this.stopRequested = this.inner.isStreaming || this.awaitingAgentSettled;
+          markSessionRunSettled(this.sessionId);
+          noteSessionStopped(this.sessionId);
+        }
         // 仍在 pi 手里的那条提交（卡在异步 input 钩子里）不在任何队列，只有守闸能拦住它。
         this.submitGuard?.cancelInFlight();
         this.aborting = true;
@@ -3158,6 +3064,8 @@ export class AgentSessionWrapper {
           return returned.steering.length || returned.followUp.length ? returned : null;
         } finally {
           this.aborting = false;
+          // 兜底复位：settle 已经复位过就不生效；万一某条路径没等到 settle，也不会永久失明。
+          this.stopRequested = false;
         }
         return null;
       }
@@ -3220,7 +3128,6 @@ export class AgentSessionWrapper {
       }
 
       case "set_model": {
-        this.observerInstance?.cancel();
         const { provider, modelId } = command as { provider: string; modelId: string };
         return this.enqueueModelPreference(async () => {
           const selected = await this.selectRuntimeModel(provider, modelId);
@@ -3250,7 +3157,11 @@ export class AgentSessionWrapper {
         if (!existsSync(currentSessionFile)) throw new Error("Session has not been saved yet");
 
         // 文件级 Fork 不改变当前 AgentSession，因此原会话生成期间也可复制已落盘历史。
-        const { newSessionId, newSessionFile } = createForkedSession(currentSessionFile, entryId);
+        // 条目与截断点都取自存活 SessionManager：超大会话只复制最后一次压缩之后的历史。
+        const entries = sessionManager.getEntries();
+        const target = forkLeafFor(entries, entryId);
+        const plan = target.leafId ? forkPlanFor(sessionManager.getBranch(target.leafId)) : { cut: null };
+        const { newSessionId, newSessionFile } = createForkedSession(currentSessionFile, entryId, { entries, ...plan });
         cacheSessionPath(newSessionId, newSessionFile);
         invalidateSessionListCache();
         return { cancelled: false, newSessionId };
@@ -3274,7 +3185,9 @@ export class AgentSessionWrapper {
         if (await this.forkCancelledByExtension(entryId, "at")) return { cancelled: true };
 
         // 使用隔离暂存目录创建文件级分支，不能让 SDK 替换当前会话实例或源文件。
-        const { newSessionId, newSessionFile } = createForkedSession(currentSessionFile, entryId);
+        const entries = sessionManager.getEntries();
+        const plan = forkPlanFor(sessionManager.getBranch(entryId));
+        const { newSessionId, newSessionFile } = createForkedSession(currentSessionFile, entryId, { entries, ...plan });
         cacheSessionPath(newSessionId, newSessionFile);
         invalidateSessionListCache();
         return { cancelled: false, newSessionId };
@@ -3295,7 +3208,9 @@ export class AgentSessionWrapper {
         }
 
         if (await this.forkCancelledByExtension(leafId, "at")) return { cancelled: true, byExtension: true };
-        const { newSessionId, newSessionFile } = createClonedSession(currentSessionFile, leafId);
+        const entries = sessionManager.getEntries();
+        const plan = forkPlanFor(sessionManager.getBranch(leafId));
+        const { newSessionId, newSessionFile } = createClonedSession(currentSessionFile, leafId, { entries, ...plan });
         cacheSessionPath(newSessionId, newSessionFile);
         invalidateSessionListCache();
         return { cancelled: false, newSessionId };
@@ -3323,48 +3238,6 @@ export class AgentSessionWrapper {
         });
       }
 
-      case "set_session_observer_enabled": {
-        const { enabled } = command;
-        if (typeof enabled !== "boolean") throw new Error("Invalid observer switch");
-        return this.sessionObserver.saveSettings({ ...this.sessionObserver.snapshot().preferences, enabled });
-      }
-      case "save_session_observer_settings": {
-        const { model, thinkingLevel } = command;
-        const snapshot = this.sessionObserver.snapshot();
-        const enabled = snapshot.enabled;
-        const previous = snapshot.preferences;
-        const interval = command.interval === undefined ? previous.interval : command.interval;
-        if (interval !== undefined && !isObserverInterval(interval)) throw new Error("Invalid observer interval");
-        const rawFocus = command.focus === undefined ? previous.focus : command.focus;
-        if (rawFocus !== undefined && rawFocus !== null && !isObserverFocusPreset(rawFocus)) {
-          throw new Error("Invalid observer focus");
-        }
-        const focus = rawFocus === null || rawFocus === "balanced" ? undefined : rawFocus;
-        const focusNote = command.focusNote === undefined
-          ? previous.focusNote
-          : normalizeObserverFocusNote(command.focusNote);
-        if (thinkingLevel !== null && !isThinkingLevel(thinkingLevel)) throw new Error("Invalid observer thinking level");
-        if (model === null && thinkingLevel === null) {
-          return this.sessionObserver.saveSettings({ enabled, model: null, thinkingLevel: null, interval, focus, focusNote });
-        }
-        if (typeof model !== "object" || model === null || !("provider" in model) || !("modelId" in model)
-            || typeof model.provider !== "string" || typeof model.modelId !== "string") {
-          throw new Error("Invalid observer model");
-        }
-        const { provider, modelId } = model;
-        // 模型下架后仍能关闭观察或保留原选择，只有修改模型组合时校验目录。
-        if (provider !== previous.model?.provider || modelId !== previous.model?.modelId || thinkingLevel !== previous.thinkingLevel) {
-          const runtime = this.inner.modelRuntime as ModelRuntime;
-          const selected = runtime.getModel(provider, modelId) ?? findDeferredModel(runtime, provider, modelId);
-          if (!selected) throw new Error("Observer model unavailable");
-          if (thinkingLevel !== null && !getSupportedThinkingLevels(selected).includes(thinkingLevel)) {
-            throw new Error("Observer model does not support this thinking level");
-          }
-        }
-        return this.sessionObserver.saveSettings({ enabled, model: { provider, modelId }, thinkingLevel, interval, focus, focusNote });
-      }
-      case "edit_session_observer_checklist":
-        return this.sessionObserver.editChecklist(command);
       case "set_shadow_mind_enabled": {
         const enabled = await this.shadowSessionSetting.setEnabled(command.enabled === true);
         return { enabled };
@@ -3505,7 +3378,6 @@ export class AgentSessionWrapper {
       }
 
       case "reload": {
-        this.observerInstance?.cancel();
         // A reload invalidates the extension ctx the running turn still holds,
         // and the turn dies at its next extension hook (#1172). pi refuses too.
         if (this.isSessionRunningForReplacement()) {
@@ -3653,7 +3525,6 @@ export class AgentSessionWrapper {
   destroy(): void {
     if (!this._alive) return;
     this._alive = false;
-    this.observerInstance?.cancel();
     clearAttentionSession(this.sessionId);
     this.closingAt ??= Date.now();
     this.disposeMcpHost();
@@ -4687,6 +4558,8 @@ const SUBAGENT_CONTROLLER = createSubagentController({
         ? { exactSystemPrompt: options.exactSystemPrompt }
         : {}),
       chatOnly: options?.chatOnly,
+      // 子代理由父会话的回合驱动：它自己不登记恢复标记，父会话才是重启后的恢复入口。
+      subagentSession: true,
       suppressCompletionNotifications: true,
       onDirectTurnSettled: (aborted) => SUBAGENT_CONTROLLER.settleDirectTurn(inner.sessionId, aborted),
       ...(options?.mcpHost ? { mcpHost: options.mcpHost } : {}),
@@ -5473,7 +5346,6 @@ export async function startRpcSession(
     // extension: it may read the session's context files, which exist only
     // after the session is created, so the getter is filled in below.
     const exactSystemPromptRef: { current?: () => string } = {};
-    const observerWrapperRef: { current?: AgentSessionWrapper } = {};
     // Stop 与「已派发、pi 还没接收」提交之间的仲裁，和一个内联扩展一起装进会话。
     const submitGuard = new SubmitGuard();
     const exactSystemPromptExtension = createExactSystemPromptExtension(() => exactSystemPromptRef.current?.());
@@ -5536,7 +5408,6 @@ export async function startRpcSession(
               llamaCppExtension,
               ...(builtins?.extensions ?? []),
               createReadOnlyMcpPolicyExtension(),
-              ...(SESSION_OBSERVER_FEATURE_ENABLED ? [createObserverChecklistExtension(() => observerWrapperRef.current?.sessionObserver)] : []),
               createProjectCommandBashExtension({
                 cwd: sessionCwd,
                 settings: settingsManager,
@@ -5787,16 +5658,13 @@ export async function startRpcSession(
           ? { onDirectTurnSettled: (aborted: boolean) => SUBAGENT_CONTROLLER.settleDirectTurn(inner.sessionId, aborted) }
           : {}),
         sideChat: isSideChat,
+        subagentSession: Boolean(subagentResources),
         persistedSessionFile: Boolean(sessionFile),
         ...(subagentResources || isSideChat ? {} : { startupIssues: limitStartupNotices(startupIssues) }),
         ...(mcpHost ? { mcpHost } : {}),
         ...(chatOnlyExtensionModel ? { chatOnlyExtensionModel } : {}),
       },
     );
-    if (SESSION_OBSERVER_FEATURE_ENABLED && !sessionFile && options.observerEnabled) {
-      wrapper.sessionObserver.saveSettings({ enabled: true, model: null, thinkingLevel: null });
-    }
-    observerWrapperRef.current = wrapper;
     registerRpcWrapper(wrapper);
     if (fastEnabled !== undefined) {
       try {

@@ -10,7 +10,6 @@ import { getTurnAnchors, type TurnAnchorMessage } from "./message-display";
 import { hasOutlineFinalAnswer } from "./outline-final-answer";
 import type { SessionContext, SessionEntry, SessionTreeNode } from "./types";
 import { readShadowMindStateEntry, type ShadowStateEntryLike } from "./shadow-session-protocol";
-import { observerEnabledChange, observerRecord, SESSION_OBSERVER_ENTRY } from "./session-observer-protocol";
 import {
   accumulateSessionStatsEntry,
   createEmptySessionStats,
@@ -33,7 +32,7 @@ interface IndexedRecord {
   thinkingLevel?: string;
   model?: { provider: string; modelId: string };
   shadowMindEnabled?: boolean;
-  /** custom 记录的 customType，用于按需读取观察员/侧聊/子代理/工具选择等极少数元数据行。 */
+  /** custom 记录的 customType，用于按需读取侧聊/子代理/工具选择等极少数元数据行。 */
   customType?: string;
 }
 
@@ -46,7 +45,8 @@ interface FileIdentity {
 }
 
 interface PersistedSessionContentIndex {
-  // 5：新增会话用量统计、观察员开关、side 边界和摘要元数据，旧索引需重建。
+  // 5：新增会话用量统计、side 边界和摘要元数据，旧索引需重建。
+  //    观察员开关字段已随该功能下线不再写入，旧索引里残留的字段读取时忽略。
   format: 5;
   filePath: string;
   identity: FileIdentity;
@@ -61,7 +61,6 @@ interface PersistedSessionContentIndex {
   ownStats: SessionFileStats;
   ownTotalActiveMs: number;
   ownPreviousTimingTimestamp?: number;
-  observerEnabledBySession: Record<string, boolean>;
   sessionName?: string;
   firstUserMessage?: string;
   tree: SessionTreeNode[];
@@ -186,7 +185,6 @@ function loadPersisted(filePath: string): PersistedSessionContentIndex | null {
       || !isRecord(parsed.ownStats)
       || !isRecord(parsed.ownStats.tokens)
       || typeof parsed.ownTotalActiveMs !== "number"
-      || !isRecord(parsed.observerEnabledBySession)
       || !Array.isArray(parsed.records)
       || !parsed.records.every((record) => (
         isRecord(record)
@@ -317,12 +315,6 @@ function updateIndexMetadata(index: PersistedSessionContentIndex, entry: Record<
     updateOwnTiming(index, entry);
   }
 
-  if (entry.type === "custom" && entry.customType === SESSION_OBSERVER_ENTRY && isRecord(entry.data) && typeof entry.data.sessionId === "string") {
-    const enabled = observerEnabledChange(observerRecord(entry as { type: string; customType?: string; data?: unknown }, entry.data.sessionId));
-    if (typeof enabled === "boolean") {
-      index.observerEnabledBySession[entry.data.sessionId] = enabled;
-    }
-  }
 
   if (entry.type === "session_info" && typeof entry.name === "string") {
     const trimmed = entry.name.trim();
@@ -370,7 +362,6 @@ function blankIndex(filePath: string, identity: FileIdentity): PersistedSessionC
     sideCreatedAt: null,
     ownStats: createEmptySessionStats(),
     ownTotalActiveMs: 0,
-    observerEnabledBySession: {},
     tree: [],
     version: "",
   };
@@ -382,38 +373,6 @@ function canAppend(filePath: string, current: FileIdentity, previous: PersistedS
   return hashes.headHash === previous.headHash && hashes.boundaryHash === previous.boundaryHash;
 }
 
-const FAST_OBSERVER_LINE_MIN_BYTES = 16 * 1024;
-const FAST_OBSERVER_PREFIX_BYTES = 1024;
-
-/**
- * 200MB 级大会话里 `pi-web:session-observer` 交互记录可达上百 MB（单行最大 1.6MB）。
- * 建索引时它们只贡献 id/parentId/type/customType/timestamp，不需要 JSON.parse 整段大交互正文；
- * 仅对开关类记录（enabled/settings）或非常规字段顺序回退完整 JSON.parse。
- */
-function tryFastParseLargeObserverLine(line: Buffer): Record<string, unknown> | null {
-  if (line.length < FAST_OBSERVER_LINE_MIN_BYTES) return null;
-  const prefix = line.subarray(0, Math.min(line.length, FAST_OBSERVER_PREFIX_BYTES)).toString("utf8");
-  if (!prefix.includes(`"${SESSION_OBSERVER_ENTRY}"`)) return null;
-  if (prefix.includes('"kind":"enabled"') || prefix.includes('"kind":"settings"')) return null;
-
-  const typeMatch = /"type"\s*:\s*"custom"/.exec(prefix);
-  const customTypeMatch = /"customType"\s*:\s*"pi-web:session-observer"/.exec(prefix);
-  const idMatch = /"id"\s*:\s*"([^"\\]+)"/.exec(prefix);
-  if (!typeMatch || !customTypeMatch || !idMatch) return null;
-
-  const parentNullMatch = /"parentId"\s*:\s*null\b/.exec(prefix);
-  const parentStrMatch = /"parentId"\s*:\s*"([^"\\]+)"/.exec(prefix);
-  if (!parentNullMatch && !parentStrMatch) return null;
-
-  const timestampMatch = /"timestamp"\s*:\s*"([^"\\]+)"/.exec(prefix);
-  return {
-    type: "custom",
-    customType: SESSION_OBSERVER_ENTRY,
-    id: idMatch[1],
-    parentId: parentStrMatch ? parentStrMatch[1] : null,
-    ...(timestampMatch ? { timestamp: timestampMatch[1] } : {}),
-  };
-}
 async function scanFrom(filePath: string, index: PersistedSessionContentIndex): Promise<void> {
   let pending = Buffer.alloc(0);
   let pendingOffset = index.indexedBytes;
@@ -428,8 +387,7 @@ async function scanFrom(filePath: string, index: PersistedSessionContentIndex): 
       const line = raw.at(-1) === 0x0d ? raw.subarray(0, -1) : raw;
       const offset = pendingOffset + lineStart;
       try {
-        const entry = tryFastParseLargeObserverLine(line)
-          ?? JSON.parse(line.toString("utf8")) as Record<string, unknown>;
+        const entry = JSON.parse(line.toString("utf8")) as Record<string, unknown>;
         if (entry.type !== "session") {
           const record = toIndexedRecord(entry, offset, line.length);
           if (record) {
@@ -468,7 +426,6 @@ async function buildOrUpdateIndex(filePath: string, attempt = 1): Promise<Persis
         ...persisted,
         records: [...persisted.records],
         ownStats: { ...persisted.ownStats, tokens: { ...persisted.ownStats.tokens } },
-        observerEnabledBySession: { ...persisted.observerEnabledBySession },
       }
     : blankIndex(filePath, current);
   await scanFrom(filePath, index);
@@ -661,42 +618,13 @@ export async function readIndexedSessionUsageSummary(
   };
 }
 
-/** O(1) 读取会话观察员开关状态，免全量解析。 */
-export async function readIndexedObserverEnabled(filePath: string, sessionId: string): Promise<boolean> {
-  const index = await getSessionContentIndex(filePath);
-  return index.observerEnabledBySession[sessionId] === true;
-}
 
-/** 仅按偏移读取 `pi-web:session-observer` 记录，避免打开观察员面板时全量解析大会话。 */
-export async function readIndexedObserverEntries(
-  filePath: string,
-  leafId?: string | null,
-): Promise<{ entries: SessionEntry[]; branch: SessionEntry[] }> {
-  const index = await getSessionContentIndex(filePath);
-  const observerRecords = index.records.filter((record) => record.type === "custom" && record.customType === SESSION_OBSERVER_ENTRY);
-  if (observerRecords.length === 0) return { entries: [], branch: [] };
-
-  const activeLeafId = leafId === undefined ? index.leafId : leafId;
-  const branchIds = new Set<string>();
-  if (activeLeafId) {
-    const byId = new Map(index.records.map((record) => [record.id, record]));
-    let cursor = byId.get(activeLeafId);
-    const visited = new Set<string>();
-    while (cursor && !visited.has(cursor.id)) {
-      visited.add(cursor.id);
-      if (cursor.type === "custom" && cursor.customType === SESSION_OBSERVER_ENTRY) {
-        branchIds.add(cursor.id);
-      }
-      cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
-    }
-  }
-
-  const entries = readRecords(filePath, observerRecords);
-  const branch = entries.filter((entry) => branchIds.has(entry.id));
-  return { entries, branch };
-}
-
-const SKIPPED_INFO_CUSTOM_TYPES = new Set([SESSION_OBSERVER_ENTRY, "shadow-mind-event"]);
+/**
+ * 不当作「元数据」同步读取的自定义类型：`shadow-mind-event` 是高频事件流，
+ * `pi-web:session-observer` 是已下线功能的旧交互记录（单行可达 1.6 MB、累计上百 MB）。
+ * 后者只保留类型字符串，恢复旧会话时不再把这些大记录读进内存。
+ */
+const SKIPPED_INFO_CUSTOM_TYPES = new Set(["shadow-mind-event", "pi-web:session-observer"]);
 
 export interface IndexedSessionFullView {
   leafId: string | null;

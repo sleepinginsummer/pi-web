@@ -109,6 +109,7 @@ app/api/
   background-commands/[id]/route.ts POST { action: "stop" | "dismiss" }
   background-commands/[id]/output/route.ts GET ?lines= latest output
   background-commands/settings/route.ts GET/PUT Settings › General background command switch
+  restart-recovery/settings/route.ts GET/PUT Settings › General restart recovery switch
   subagents/settings/route.ts     GET/PUT built-in subagent feature setting
   worktrees/route.ts              GET/POST/DELETE git worktrees
 
@@ -121,6 +122,7 @@ lib/
   npx.ts               npx runner used by skill install
   pi-types.ts          local structural types for pi SDK objects
   project-directories.ts persisted directory list in ~/.pi/agent/pi-web-projects.json
+  restart-recovery.ts agent 目录里的「未跑完的轮次」标记与启动恢复（lib/restart-recovery-settings.ts 是它的开关）
   sidebar-preference-state.ts shared pure order/Pin action reducer
   sidebar-preferences.ts versioned, locked server persistence for sidebar preferences
   sidebar-preferences-client.ts browser migration and HTTP adapter
@@ -173,9 +175,8 @@ hooks/
 - 保留 Pi SDK 原生的上下文阈值检查与自动压缩（1.0.0–1.2.0 触发条件与调用点一致，1.2.0 只是摘要输入不再包含 thinking）；升级 SDK 时须复核其压缩时机与完整上下文投影，不得重新引入已移除的 pi-web 运行中压缩补丁。
 
 ### 大会话内存控制
-- 内容索引（`lib/session-content-index.ts`）是格式 5：除轮次字段外还落盘会话自有用量统计（`ownStats`，side 边界之前的继承历史不计入）、观察员开关（`observerEnabledBySession`）、会话名和首条用户消息。没有存活 wrapper 时，`/api/sessions/[id]`、`/api/sessions/stats` 和观察员只读入口都走索引，不再全量解析文件；改索引格式必须同步 `readIndexedSessionFullView` 的调用方和 `loadPersisted` 的 `format` 校验。
+- 内容索引（`lib/session-content-index.ts`）是格式 5：除轮次字段外还落盘会话自有用量统计（`ownStats`，side 边界之前的继承历史不计入）、会话名和首条用户消息。没有存活 wrapper 时，`/api/sessions/[id]` 和 `/api/sessions/stats` 都走索引，不再全量解析文件；改索引格式必须同步 `readIndexedSessionFullView` 的调用方和 `loadPersisted` 的 `format` 校验。
 - 索引内存按份数（32）与总记录数（100 000）双重上限 LRU 淘汰；会话永久删除后 `deleteSessionContentIndex` 清掉磁盘索引，孤儿索引由 `pruneOrphanSessionContentIndexes` 每 30 分钟扫一次。
-- 超过 16 KB 的 `pi-web:session-observer` 交互记录行只用前缀正则取 id/parentId/type/timestamp，不 `JSON.parse` 整段大正文；开关与设置类记录仍走完整解析。
 - 内存里同时保留的空闲 wrapper 上限 6 个（`MAX_IDLE_SESSIONS`，运行中、等待输入、有子代理、有活跃租约的会话绝不回收），空闲超时按会话文件体积缩短：≥32 MB 用 2 分钟，≥8 MB 用 5 分钟。`PI_WEB_IDLE_TIMEOUT_MS=0` 时两者都不生效。`lib/session-reader.ts` 和 `lib/session-browse-snapshot.ts` 的解析缓存同样按 32 MB 收紧。
 - 免全量解析地判断「某个 /tmp 文件是否被该会话引用」时，`lib/session-file-references.ts` 按行流式扫描会话文件、先用文件名粗筛；存活 wrapper 仍直接读内存条目。
 
@@ -232,15 +233,19 @@ The top bar Shadow switch controls only the current session. `lib/shadow-session
 ### 新会话首条消息由服务端接管
 扩展 `session_start` 可能要很久（建索引、等审批），这段等待不能押在页面请求上，否则切换页面就会放弃发送、会话也不在侧栏。`staged` 状态发送首条消息时，`useAgentSession` 只等创建 runtime，随后 `POST /api/agent/new`（`operation: "submit-first-prompt"`）立即返回；`AgentSessionWrapper.submitFirstPrompt()` 先写入会话文件，把消息放进 `parkedDuringCompaction` 作为队列行（Stop、移回、`get_state` 都复用这条路径），再在后台无期限等待绑定和初始化，完成后走普通 `send({ type: "prompt" })`，所以 MCP 准备等都照常执行。同一 wrapper 只接受一次，响应丢失后的重试不会重复发送。初始化失败时消息留在队列行并广播 `prompt_error`，不静默丢弃。发送途中已切走时调用 `onSessionCreatedInBackground`：只清理待创建状态并刷新侧栏，不把用户拉回；只有用户又回到了同目录的新会话页才进入该会话。`/api/agent/running` 的 `startingSessions` 驱动侧栏“创建会话中”。这里不能调 `set_tools`：创建时已带同样的工具集，而运行中切工具会被拒绝。
 
-### 内置会话观察员
+### 会话观察员已下线
+内置会话观察员（顶栏「观察」、`observer_checklist` 工具、交互记录）连同 `lib/session-observer*.ts`、`observer-checklist*.ts`、四个面板组件与相关 i18n 已整体删除，会话文件里的 `pi-web:session-observer` 记录与旧索引里的 `observerEnabledBySession` 字段只在读取时被忽略。要恢复只能从 git 历史里取回。
 
-`lib/session-observer-protocol.ts` 的 `SESSION_OBSERVER_FEATURE_ENABLED` 目前是 `false`：长时间会话里的交互记录会膨胀到上百 MB，所以入口隐藏、wrapper 不启动观察员、`observer_checklist` 扩展也不注册，协议与实现全部保留；改回 `true` 即可恢复，不要只删其中一处判断。
+### Fork 只复制压缩之后的历史
 
-顶栏“观察”在瀑布流左侧打开悬浮清单，与 tips 共用浮层且 tips 优先占据顶部空间。顶栏开关默认关闭，新会话可在发送首条消息前预设。模型、思考强度、检查间隔、关注重点与补充规则在独立弹窗中保存。默认每十个完成的模型步骤尝试一次独立请求，正常结束时补查剩余步骤，未完成事项按紧急、重要、普通排序，已完成事项收进底部默认折叠区。普通模式的主 AI 可以用 `observer_checklist` 查询、增删改和重排，重要程度按普通、重要、紧急显示。
+`lib/session-fork-truncate.ts`：Fork（含 clone 与侧聊复制）对 ≥32 MB 的会话只复制「最新压缩条目 + 从 `firstKeptEntryId` 起的保留段 + 压缩之后的条目」，因为 `buildContextEntries()` 的投影本来就只有这一段。400 MB 级会话从整份投影的实测 2.9 GB 堆降到几十 MB，模型看到的内容不变。
 
-开关、模型偏好、清单操作和观察摘要经运行中的 SessionManager 写入 `pi-web:session-observer` 自定义 entry。开关和模型偏好按会话恢复，清单、摘要和成功检查位置随活动分支读取。每次模型请求有独立期限，超时可重试一次。观察模型输入直接附带当前清单摘要与上次检查分界，并用独立的 `observer_checklist` 工具分页读取、新增、更新或删除事项，失败结果会交回模型以继续修正，每次续轮按完整工具来回重新计算预算，必要时继续摘要较早证据。工具报错后须用 finish 明确结束；检查完成时校验清单基线并一次提交本轮修改，零修改也记录成功检查。失败或取消的检查不推进检查位置。较旧的主对话和工具输出超过 Pi 配置的观察模型上下文窗口（预留回复与协议空间）时分批生成摘要，清单不参与压缩。后台结果写回前校验会话文件、分支及清单状态，关闭、切分支和 Stop 时取消请求。
-
-「交互记录」按会话从新到旧分页读取观察模型的请求和响应。记录包含摘要和清单检查，费用按模型配置和已报告的用量累计。同一轮的清单检查复用未变动的请求证据，历史读取时从同一会话的原始记录还原，每次响应和工具结果各自保存。交互通过 SessionManager 保存，不进入模型上下文。
+- 截断点在存活 `SessionManager` 里算（`planForkCut(getBranch(leafId))`），`rpc-manager` 的 `fork` / `fork_branch` / `clone` 与侧聊路由把 `entries` + `cut` 传给 `createForkedSession()` / `createClonedSession()` / `createSideSession()`；给了 `entries` 就不再 `SessionManager.open()` 源文件（那是另一个 650 MB）。
+- 截断源是一个临时文件（`tmpdir`）：源 header + 补写的会话级条目 + 保留段原样复制，保留段首条重新挂到补写链尾。压缩条目留在原位置，`firstKeptEntryId` 不变。
+- 补写取值有两条规则，不能混：`session_info`、`pi-web:tool-selection`、fast/shadow 状态按**文件顺序**取最后一次（它们的读取方就是整份扫描），`model_change` / `thinking_level_change` 必须按**目标叶子所在分支**取（`forkPlanFor()`）——按文件顺序会继承用户在另一条分支上换过的模型与思考强度，压缩条目的存在性和工具调用校验都发现不了。首末行读取（`readHeadLinesSync` / `readLastLineSync`）按整行拼 Buffer 再解码并逐块回读，跨块多字节字符不会被替换字符破坏，末条记录超过读取窗口也不会被误判成残缺 JSON。
+- 安全网：截断后 `getBranch(leafId)` 必须仍包含那个压缩条目，否则退回整份复制（`ForkTruncationMismatch`）；`scanForkSource()` 找不到 `firstKeptEntryId` 那一行也直接退回。阈值与收益判断在 `shouldTruncateFork()`。
+- 发布改成文件级：暂存文件直接 `chmod 0600` + `link()` 到最终路径（create-only 原子，语义同 `writePrivateFileCreateAtomicSync`），不再 `readFileSync` 成字符串再写一遍；`serializeSession()` 的回退路径也改成逐行写。校验对 >32 MB 的文件只核对首行 header 与末行，不做第二次全量解析。
+- 语义取舍：新会话看不到压缩之前的原始消息（只剩摘要卡片 + 保留段），源会话不动。这是静默行为，UI 不额外提示。
 
 ### 顶栏补充提示词
 `lib/system-prompt-addon.ts`：`<agentDir>/pi-web-system-prompt-addon.json` 只存新会话的默认内容；会话开始（首条消息或第一次在该会话操作）时复制到 `pi-web-system-prompt-addon-sessions/<id>.json`，此后开关（默认关闭）和内容只读写这份快照，全局和其他会话的修改都影响不到它。已有会话修改补充提示词只更新自己的快照，不覆写全局默认；只有新会话（无 sessionId）才读写全局默认。不写会话 JSONL。未创建的新会话把开关按 cwd 暂存在页面（`lib/system-prompt-addon-client.ts`），`createNewSessionRuntime` 拿到真实 id 后先写入再返回，首条消息不会抢在开关之前。
@@ -363,7 +368,7 @@ Newer pi emits `compaction_start` / `compaction_end`; older versions emitted `au
 - 侧栏沿用项目排序、会话 Pin、回收站和虚拟列表。共用会话选择入口负责请求滚动定位。侧聊搜索只扫描分叉边界后的正文，点结果会打开父会话和右侧聊天。Agents 条在主聊天切到家族成员时出现，也可在浏览器锁定显示。
 - 已读记录按会话写入 `pi-web-session-read-receipts.json`，沿用私有文件锁。`POST /api/sessions/[id]/read` 以服务端时间记账，现有运行轮询分发记录。只有可见、聚焦且有近期操作的页面上报。当前会话由运行转入空闲时按结束轮次上报，等到页面重新满足关注条件再补报。本地未读标记仍保留在浏览器。
 - 新会话继续先交付 runtime id 再处理扩展初始化。扩展加载错误可重放，延迟切模仍走可重试的单一任务。`!` 命令边执行边发送输出，先询问 `user_bash` 扩展，运行中的队列及附件继续由 fork 的队列协议处理。Stop 先移回尚未进入执行批次的队列，再等待 SDK 结束，避免停止时模型消费后续消息。
-- 扩展唤醒可另起一轮，聊天和索引分页共用 `getTurnAnchors` 规则。索引格式 5 只存轮次判断所需的角色、停止原因和自定义消息类型（外加用量、观察员开关这类元数据），不复制正文。
+- 扩展唤醒可另起一轮，聊天和索引分页共用 `getTurnAnchors` 规则。索引格式 5 只存轮次判断所需的角色、停止原因和自定义消息类型（外加用量这类元数据），不复制正文。
 - 手动压缩完成后保留输入框，通过新压缩卡片的 entryId 定位。历史缓存已收到 304 确认时直接使用该版本；侧聊搜索先查活动分支，找不到命中时走普通分支导航；目标历史窗口挂载后再滚到命中的正文块。
 ### Secret vault (pi-secret-vault extension)
 - 存储和遮蔽在扩展里，pi-web 只有界面：`lib/secret-vault.ts` 按扩展 `src/store.ts` 的磁盘约定（AES-256-GCM、record 绑定名字的 AAD、mkdir 锁、钥匙串条目）读写 `<agentDir>/pi-secret-vault/vault.json`，运行中的会话靠文件签名在下一个钩子同步。`/api/secret-vault` 仅返回元数据，按 `addedAt` 倒序、同时间按名称排序；用户点击“查看”时，`POST /api/secret-vault/reveal` 复用 proxy 登录态和同源校验，通过 `revealSecret` 解密单条原文，响应始终 `no-store`，不重复输入密码。前端一次只显示一条并支持复制，隐藏、成功修改记录或卸载面板时清除原文，不持久化到浏览器存储。`renameSecret` 仍因名字绑定密文而重新加密。改格式要两边一起改并升 `version`。
@@ -391,6 +396,13 @@ Newer pi emits `compaction_start` / `compaction_end`; older versions emitted `au
 - 设置 › 常规 的开关存 `~/.pi/agent/pi-web-scheduled-task-settings.json`，默认开，文件损坏按关闭处理。关闭后调度器立即停止触发（任务保留），工具在会话重载后移除。
 - 界面：`DevServersShelf` 有两个独立入口，服务器和任务各占一个触发器、各有自己的面板，同一时间只展开一个。任务入口只列绑定到**当前会话**的任务，其他会话的记录既不渲染也不占入口；入口文字把定时任务与后台命令合并成一个「任务」（`tasks.triggerShort`），两类各带一个图标+数量，只剩一类就只出现那一个；服务器入口另带自己的图标+运行中数量，已停止或正常退出的服务器（启动失败的留在正文）和已结束的任务（一次性任务已触发即 `nextRunAt === null`，命令不在 running/stopping）一样收进各自面板底部默认收起的「已结束（N）」，正文只留进行中的；任务显示创建时间，入口计数与告警只按当前会话筛选，可立即运行、暂停/恢复、删除；定时任务的徽标数和读屏文案都用 `pendingTaskCount`（启用且有待触发时间），暂停的任务留在列表里但不计入；删除/移除要等列表刷新确认记录已消失才收起面板，动作失败的错误单独记录（`actionError`），不会被轮询刷新清掉；两个入口分别在项目有服务器、当前会话有任务时出现。`pi-web:scheduled-task` 消息是回合锚点（`isMessageGroupAnchor`），与子代理回报一样开启新一轮显示。
 - `rpiv-todos` 在同一状态栏的左侧打开，和定时任务共用弹窗定位。待办取运行时 widget 或当前会话的历史快照，其他扩展 widget 沿用右侧弹窗。
+
+### 重启恢复（被中断的对话）
+`lib/restart-recovery.ts`：进程一死 wrapper 和运行状态全没了，所以 `agent_start` 时把「哪个会话的一轮还没跑完」写进 `<agentDir>/pi-web-interrupted-runs.json`（每个会话一条，`agent_settled` 删除；子代理会话不登记，父会话的回合才是恢复入口）。`instrumentation-node.ts` 启动时调用 `recoverInterruptedSessionRuns()`：候选在启动时**固定成快照**（`snapshotInterruptedRuns`），投递前先查这个会话是不是已经在跑（在跑就跳过、**不消费**记录），再按**轮次身份**认领（`claimInterruptedRun` 比对 `startedAt`）——`markSessionRunStarted` 每次调用都换新的 `startedAt`，所以「用户手动打开了某个候选会话并开跑」会让快照里那条旧记录认领失败，不会被删掉；中途再退出时没尝试过的记录仍能恢复，已尝试的不重试。实时认领（不比对身份）会把等待期间新登记的记录先删掉、再因为「正在运行」跳过，下次重启就恢复不了它们。然后用 `wakeSession()` 唤醒（投递前经 `beforeDeliver` 再复检一次运行状态：`wakeSession` 打开会话、等扩展初始化和模型就绪的这段异步等待里，用户可能已经自己启动了这个会话，此时再投一条 `triggerTurn` 的 `followUp`，SDK 会把它排进用户正在跑的轮次，等于替旧任务又开一轮；被抢先按 `skipped` 计、不算失败，也不动新轮次的标记；同一处还要比对 `sessionStopCount`——标记在认领时就被删掉了，用户之后按 Stop 只清得到 wrapper 状态，代次一变这次待投递的恢复同样作废），然后**等这一轮真的结束再唤醒下一条**（`waitForTurnEnd()` 按秒查 wrapper：settled、停下来等用户回答、wrapper 被关闭都算结束），单次最多 10 个、超过 24 小时的记录直接丢弃，避免把「一次拉起所有大会话」的内存峰值重新堆起来。`wakeSession()` 只等到「回合开始」就返回（最多 2 秒），照它的节奏接着唤醒，10 个长任务会同时跑——串行必须等 settle，不能只靠间隔；单条等待上限 `MAX_TURN_WAIT_MS`（30 分钟）只为不把恢复整体卡死在一条挂住的回合上，超时就继续下一条。记录缓存在 `globalThis.__piWebInterruptedRuns`（按文件路径分桶）：wrapper 跨热更新存活，模块级快照会让新旧实例互相覆盖记录。
+- 唤醒消息（`pi-web:restart-recovery`，在 `WAKE_MESSAGE_TYPES` 里，信息流中默认折叠）要求模型**先只读核对现状、不要重做已生效的操作**，再从中断处继续：工具调用可能已经执行，只是结果没落进会话，直接「继续」会导致重复写入或重复提交。
+- 只恢复正在跑的那一轮；排队未派发的消息正文只在内存里，重启后已经没了，不重发。会话已被用户打开并在运行时跳过该条。永久删除会话时 `forgetSessionRun()` 清掉标记。
+- 用户按下 Stop（含「只有命令在跑」那个分支）**立刻**清掉标记，不等 `agent_settled`：工具或扩展不响应中止时 `inner.abort()` 会一直等着，只看结算事件的话这期间重启就会把用户已经取消的任务重新唤醒。`stopRequested` 让 Stop 到结算之间的 `agent_start` 不重新登记（抑制在 `agent_settled` 里复位，所以结算时被 flush 出去的排队消息照常登记；abort 的 `finally` 也复位一次兜底）。抑制**只在确实取消了 agent 回合时**才设置（`isStreaming || awaitingAgentSettled`）：手动压缩、`!` 命令这类停止没有 agent 回合，也就不会有迟到的 `agent_start` 要挡，而它又不会产生 `agent_settled`，把抑制留着会让这个会话之后正常提问的轮次一直没有标记。内部中止（`keepQueue: true`）不算用户的 Stop，不清标记。
+- 开关在 设置 › 常规（`lib/restart-recovery-settings.ts`，默认开启，文件损坏按关闭处理）；关闭时启动只清空标记不唤醒，避免用户重新打开开关后被旧标记突然唤醒。
 
 ### 唤醒会话与后台命令
 - `lib/session-wake.ts` 是服务端唤醒会话的唯一入口（定时任务和后台命令共用）：wrapper 已回收就 `startRpcSession()` 重新打开，`waitUntilReady()` 后用 `sendCustomMessage(..., { deliverAs, triggerTurn: true })` 投递带 `display: true` 的自定义消息。`followUp` 等本轮全部做完，`steer` 在当前工具调用后插入；空闲会话两者都直接开新一轮。等回合开始最多 2 秒即视为投递成功，之后的失败走 `onLateError`。`SessionWakeError.permanent` 表示会话已不存在。

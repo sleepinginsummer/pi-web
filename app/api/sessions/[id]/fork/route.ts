@@ -4,7 +4,8 @@ import { allowFileRoot } from "@/lib/file-access";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { sideChatNameFromText } from "@/lib/session-family";
-import { createSideSession, forkSessionIntoCwd, SessionForkError } from "@/lib/session-fork";
+import { createSideSession, forkSessionIntoCwd, SessionForkError, type ForkSourceContext } from "@/lib/session-fork";
+import { forkPlanFor } from "@/lib/session-fork-truncate";
 import {
   cacheSessionPath,
   invalidateSessionListCache,
@@ -69,7 +70,14 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       const diskLatest = readLatestSessionEntryId(wrapper.sessionFile);
       if (diskLatest && !wrapper.inner.sessionManager.getEntry(diskLatest)) liveLeafId = undefined;
     }
-    const fork = createSideSession(sourcePath, liveLeafId, sideName);
+    // 存活会话的条目与截断点直接取自内存：超大会话只复制最后一次压缩之后的历史，
+    // 也省掉 createSideSession() 再解析一遍源文件。
+    let context: ForkSourceContext = {};
+    if (wrapper?.isAlive() && typeof liveLeafId === "string") {
+      const sessionManager = wrapper.inner.sessionManager;
+      context = { entries: sessionManager.getEntries(), ...forkPlanFor(sessionManager.getBranch(liveLeafId)) };
+    }
+    const fork = createSideSession(sourcePath, liveLeafId, sideName, context);
     cacheSessionPath(fork.sessionId, fork.path);
     invalidateSessionListCache();
 

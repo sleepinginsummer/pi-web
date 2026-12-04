@@ -76,8 +76,6 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
 import { getFinalAnswerViews, keepWrittenFiles, type FinalAnswerViews } from "@/lib/turn-views";
 import { getFileName } from "@/lib/file-paths";
 import { NoticeShelf } from "./NoticeShelf";
-import { SessionObserverPanel } from "./SessionObserverPanel";
-import { SESSION_OBSERVER_FEATURE_ENABLED } from "@/lib/session-observer-protocol";
 import { buildQuotedSelection } from "@/lib/quoted-selection";
 import { phaseHint, phaseLabel } from "@/lib/chat-phase-label";
 import { errorMessage } from "@/lib/errors";
@@ -88,7 +86,6 @@ interface Props {
   navigationKey: number;
   isNavigationActive: (key: number) => boolean;
   session: SessionInfo | null;
-  observerPanel?: { onClose: () => void };
   /** 移动端顶栏「大纲」按钮打开的底部抽屉（桌面轨道不经过这里）。 */
   mobileOutline?: { open: boolean; onClose: () => void };
   /** 移动端顶栏槽位：复用当前聊天的工作区状态，避免创建第二套轮询。 */
@@ -303,7 +300,7 @@ function LiveProcessDetailsGroup({ hiddenCount, renderAll, renderRecent, t }: { 
   );
 }
 
-export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSession, onDebugSnapshotReaderChange, navigationKey, isNavigationActive, session, observerPanel, mobileOutline, mobileWorkspaceTarget, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, newSessionCwd, newSessionWorktrees, pendingNewSessionControl, onPendingNewSessionEvent, notificationController, onAgentEnd, onSessionEnded, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onShadowMindControlChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onFilesUploaded, onOpenSubagent, onOpenServerPreview, onToolEnd, onNewSessionCwdChange, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, worktreeState, onCreateWorktree, onOpenNewSessionInWorktree, onOpenFileDiff, hudSubagents, onGitBranchChanged, suppressCompletionNotifications = false }: Props) {
+export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSession, onDebugSnapshotReaderChange, navigationKey, isNavigationActive, session, mobileOutline, mobileWorkspaceTarget, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, newSessionCwd, newSessionWorktrees, pendingNewSessionControl, onPendingNewSessionEvent, notificationController, onAgentEnd, onSessionEnded, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onShadowMindControlChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onFilesUploaded, onOpenSubagent, onOpenServerPreview, onToolEnd, onNewSessionCwdChange, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, worktreeState, onCreateWorktree, onOpenNewSessionInWorktree, onOpenFileDiff, hudSubagents, onGitBranchChanged, suppressCompletionNotifications = false }: Props) {
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
   const [hiddenArtifactIds, setHiddenArtifactIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingWorktreeConfirm, setPendingWorktreeConfirm] = useState<WorktreeInfo | null>(null);
@@ -1611,11 +1608,6 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
             onToggleExpanded={setNoticeExpanded}
             floating
           />
-          {SESSION_OBSERVER_FEATURE_ENABLED && observerPanel && session && (
-            <div className="session-observer-overlay">
-              <SessionObserverPanel key={session.id} sessionId={session.id} cwd={session.cwd} {...observerPanel} />
-            </div>
-          )}
         </div>
         <div
           ref={scrollContainerRef}

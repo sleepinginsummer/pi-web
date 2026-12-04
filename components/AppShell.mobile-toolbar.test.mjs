@@ -23,7 +23,7 @@ test("keeps the system theme subscription mounted at the app root", () => {
 });
 
 test("keeps session switches together after the core actions", () => {
-  assert.match(topBarSource, /showLabel=\{stacked\}[\s\S]*?<ShadowSessionToggle[\s\S]*?<SystemPromptAddonToggle[\s\S]*?<ObserverTopBarToggle/);
+  assert.match(topBarSource, /showLabel=\{stacked\}[\s\S]*?<ShadowSessionToggle[\s\S]*?<SystemPromptAddonToggle/);
 });
 
 test("only renders optional Agents and branch actions when available", () => {

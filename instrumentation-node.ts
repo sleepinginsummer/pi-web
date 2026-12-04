@@ -46,6 +46,19 @@ export async function registerNodeInstrumentation(): Promise<void> {
       console.warn("[pi-web] background command recovery failed:", error instanceof Error ? error.message : error);
     });
 
+  // Conversations whose turn was still running when the previous process died are woken
+  // once, sequentially: the marker file only holds sessions that never reached agent_settled.
+  import("@/lib/restart-recovery")
+    .then(({ recoverInterruptedSessionRuns }) => recoverInterruptedSessionRuns())
+    .then((result) => {
+      if (result.recovered > 0 || result.failed > 0) {
+        console.info("[pi-web] 重启恢复", result);
+      }
+    })
+    .catch((error: unknown) => {
+      console.warn("[pi-web] restart recovery failed:", error instanceof Error ? error.message : error);
+    });
+
   // Scheduled tasks must fire with no page open, including right after a
   // restart (overdue tasks catch up once). The routes and the extension call
   // the same idempotent start, which installs their current tick on HMR.

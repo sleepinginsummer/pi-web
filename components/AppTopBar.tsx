@@ -1,15 +1,13 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Bot, Bug, Eye, GitBranch, History, ListTree, MoreHorizontal, ScrollText, SlidersHorizontal, Sparkles, Wrench } from "lucide-react";
+import { Bot, Bug, GitBranch, History, ListTree, MoreHorizontal, ScrollText, SlidersHorizontal, Sparkles, Wrench } from "lucide-react";
 import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionTreeNode } from "@/lib/types";
 import type { TopPanel } from "@/hooks/useTopPanel";
 import type { ShadowSessionControl } from "@/lib/shadow-session-control";
 import { BranchNavigator, hasSessionBranches } from "./BranchNavigator";
 import { ShadowSessionToggle } from "./ShadowSessionToggle";
-import { DraftObserverSessionToggle, ObserverSessionToggle } from "./ObserverSessionToggle";
-import { SESSION_OBSERVER_FEATURE_ENABLED } from "@/lib/session-observer-protocol";
 import { SYSTEM_PROMPT_ADDON_EDITOR_ATTR, SystemPromptAddonToggle } from "./SystemPromptAddonToggle";
 import { SessionStatsButton } from "./SessionInfoControls";
 
@@ -48,8 +46,6 @@ interface AppTopBarProps {
     onAutoName: () => void;
     onHistory: () => void;
     onSystemPromptAddonChange?: () => void;
-    observerPanel?: { sessionId: string; open: boolean; toggle: () => void };
-    observerDraft?: { cwd: string; sessionId: string | null; busy: boolean };
     shadowControl: ShadowSessionControl | null;
     show: boolean;
     stats: SessionStatsInfo | null;
@@ -119,14 +115,6 @@ function DebugTopBarButton({ activePanel, onTogglePanel, translate, showLabel }:
     </IconButton>
   );
 }
-function ObserverTopBarToggle({ session, compact }: { session: AppTopBarProps["session"]; compact: boolean }) {
-  const sessionId = session.observerPanel?.sessionId ?? session.observerDraft?.sessionId;
-  if (sessionId) {
-    return <ObserverSessionToggle key={sessionId} sessionId={sessionId} compact={compact} showLabel={!session.observerPanel && !compact} />;
-  }
-  const draft = session.observerDraft;
-  return draft ? <DraftObserverSessionToggle cwd={draft.cwd} disabled={draft.busy} compact={compact} /> : null;
-}
 function SessionTopBarControls({ activePanel, hideAgents = false, hideStats = false, stacked = false, locale, navigation, onOpenToolSettings, onTogglePanel, session, translate }: Pick<AppTopBarProps, "activePanel" | "navigation" | "onOpenToolSettings" | "onTogglePanel" | "session" | "translate"> & { hideAgents?: boolean; hideStats?: boolean; stacked?: boolean; locale: string }) {
   if (!session.show) return null;
   const hasMessages = session.hasPersistedSession && (
@@ -191,25 +179,6 @@ function SessionTopBarControls({ activePanel, hideAgents = false, hideStats = fa
           onToggle={shadow?.onToggle ?? NOOP}
         />
         <SystemPromptAddonToggle scopeKey={shadow?.scopeKey ?? null} sessionId={shadow?.sessionId ?? null} onChange={session.onSystemPromptAddonChange} />
-        {SESSION_OBSERVER_FEATURE_ENABLED && (session.observerPanel || session.observerDraft) && (
-          <div className="top-bar-toggle-group">
-            {session.observerPanel && (
-              <button
-                type="button"
-                onClick={session.observerPanel.toggle}
-                aria-expanded={session.observerPanel.open}
-                aria-controls={session.observerPanel.open ? "session-observer-panel" : undefined}
-                aria-label={translate("observer.label")}
-                title={translate("observer.label")}
-                className={`top-bar-toggle-part top-bar-toggle-label${session.observerPanel.open ? " is-active" : ""}`}
-              >
-                <Eye size={14} aria-hidden="true" />
-                {translate("observer.label")}
-              </button>
-            )}
-            <ObserverTopBarToggle session={session} compact={false} />
-          </div>
-        )}
       </div>
       {!hideStats && (
         <SessionStatsButton
@@ -364,10 +333,6 @@ export function AppTopBar(props: AppTopBarProps) {
             session={{
               ...session,
               onHistory: () => { setMobileToolbarMoreOpen(false); session.onHistory(); },
-              observerPanel: session.observerPanel && {
-                ...session.observerPanel,
-                toggle: () => { setMobileToolbarMoreOpen(false); session.observerPanel?.toggle(); },
-              },
             }}
           />
         </div>

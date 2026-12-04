@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { invalidateSessionListCache, resolveSessionPath } from "@/lib/session-reader";
-import { readIndexedObserverEnabled, readIndexedObserverEntries } from "@/lib/session-content-index";
 import { sessionExternalWritePayload } from "@/lib/session-external-write";
 import { canRunWithExternalSessionChange } from "@/lib/session-write-policy";
 import {
@@ -13,7 +12,6 @@ import {
   startRpcSession,
 } from "@/lib/rpc-manager";
 import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
-import { readObserverEnabled, readObserverHistory, readObserverState } from "@/lib/session-observer-protocol";
 import { EXTENSION_REPORTED_CODE } from "@/lib/agent-client";
 import { readSessionMcpSnapshot } from "@/lib/session-mcp";
 import { errorMessage } from "@/lib/errors";
@@ -29,9 +27,6 @@ function shouldInvalidateSessionList(commandType: string): boolean {
     "get_tool_selection",
     "get_commands",
     "get_session_stats",
-    "save_session_observer_settings",
-    "set_session_observer_enabled",
-    "edit_session_observer_checklist",
   ]).has(commandType);
 }
 
@@ -109,32 +104,6 @@ export async function POST(
       }
     }
 
-    if (body.type === "get_session_observer") {
-      const history = body.history === true;
-      const before = body.before;
-      if (history && before !== undefined && typeof before !== "string") {
-        return NextResponse.json({ error: "Invalid observer history cursor" }, { status: 400 });
-      }
-      const cursor = typeof before === "string" ? before : undefined;
-      if (current?.isAlive() && currentFreshness === "current") {
-        const entries = current.inner.sessionManager.getEntries();
-        const data = history ? readObserverHistory(id, entries, cursor)
-          : body.enabledOnly === true ? { enabled: readObserverEnabled(entries, id) }
-          : current.sessionObserver.snapshot();
-        return NextResponse.json({ success: true, data });
-      }
-      const filePath = await resolveSessionPath(id);
-      if (!filePath) return NextResponse.json({ error: "Session not found" }, { status: 404 });
-      if (body.enabledOnly === true) {
-        const enabled = await readIndexedObserverEnabled(filePath, id);
-        return NextResponse.json({ success: true, data: { enabled } });
-      }
-      const { entries, branch } = await readIndexedObserverEntries(filePath);
-      const data = history
-        ? readObserverHistory(id, entries, cursor)
-        : readObserverState(id, entries, branch);
-      return NextResponse.json({ success: true, data });
-    }
     if (body.type === "set_tools") {
       const existing = getRpcSession(id);
       const filePath = existing?.sessionFile || await resolveSessionPath(id) || undefined;

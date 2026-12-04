@@ -2,6 +2,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, r
 import { dirname, join } from "node:path";
 import { stopBackgroundCommandsForSession } from "./background-commands";
 import { abortSubagent, getRpcSession, getRpcSessionInfos, getRpcStartingSessionIds } from "./rpc-manager";
+import { forgetSessionRun } from "./restart-recovery";
 import { deleteScheduledTasksForSession } from "./scheduled-tasks";
 import { deleteSessionContentIndex } from "./session-content-index";
 import { queueTrashSessionTitle } from "./session-file-title";
@@ -315,6 +316,8 @@ export async function deleteOrArchiveSession(
       try {
         await deleteScheduledTasksForSession(deletedId);
         stopBackgroundCommandsForSession(deletedId);
+        // 重启恢复也不能再唤起一个已经删掉的会话。
+        forgetSessionRun(deletedId);
       } catch (error) {
         console.error("清理已删除会话的定时任务或后台命令失败", error);
       }
