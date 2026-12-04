@@ -55,7 +55,8 @@ async function setup({ fresh }) {
       }
       return json({ sessionId: sid, filePath: `/${sid}.jsonl`, leafId: null, tree: [], treeFormat: "summary", version: "r", context: { messages: server.messages ?? [], entryIds: server.messages ? ["bash-entry"] : [], oldestEntryId: server.messages ? "bash-entry" : null, hasMore: false } });
     }
-    if (url === `/api/sessions/${sid}/state`) return json({ running: false });
+    // 已选会话已有 runtime；保持热会话的提前订阅语义，不落入冷启动延迟。
+    if (url === `/api/sessions/${sid}/state`) return json({ alive: true, busy: false, state: { isStreaming: false, isPromptRunning: false } });
     if (url === `/api/agent/${sid}` && init.body) {
       const command = JSON.parse(init.body);
       log.push(command.type);

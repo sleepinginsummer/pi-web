@@ -535,3 +535,16 @@ for (const change of ["live-message", "session-switch", "same-version"]) {
     assert.equal(mounted.commits.length, 0);
   });
 }
+
+test("首屏尚未返回时已收到实时消息，挂载核对不再抢占该消息的补读", async t => {
+  const env = setup(t);
+  const mounted = mountHistory(env, { alive: true });
+  // 运行态预读提前连接；此时首屏仍在等待，消息入口已安排尾部补读。
+  const connected = env.connectEvents("a");
+  env.sources[0].emit({ type: "connected", isStreaming: false });
+  await connected;
+  env.context.liveMessageSeqRef.current += 1;
+  await mounted.finishHistory();
+  assert.equal(mounted.contextReads.length, 0, "首屏后的核对不能再发全量请求裁掉尾部补读保留的窗口");
+  assert.equal(mounted.commits.length, 0);
+});

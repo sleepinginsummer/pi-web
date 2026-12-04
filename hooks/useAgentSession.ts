@@ -3235,7 +3235,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         if (!agentRunningRef.current && completed?.role === "custom") {
           // 空闲扩展消息统一从持久化历史补齐，避免消息和 entryId 的位置错开。
-          if (completed.display && sessionIdRef.current) idleMessageReadsRef.current?.(sessionIdRef.current);
+          if (completed.display && sessionIdRef.current) {
+            // 这条消息已交给尾部补读；首屏后的全量核对不得抢先裁掉已有历史窗口。
+            liveMessageSeqRef.current += 1;
+            idleMessageReadsRef.current?.(sessionIdRef.current);
+          }
           break;
         }
         if (completed && completed.role === "user") {
@@ -4899,18 +4903,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       optimisticMountLoadSidRef.current = session.id;
       // 首屏与订阅之间可能已有另一标签页完成一轮。冷、热会话都在握手后核对版本，
       // 但补读期间收到实时消息时必须放弃旧快照，避免覆盖正在显示的回复。
+      // 从首屏请求开始记代次，覆盖提前订阅收到、而首屏尚未返回的空闲扩展消息。
+      const liveSeqBeforeLoad = liveMessageSeqRef.current;
       const connectAndReconcile = () => {
         if (cancelled || sessionIdRef.current !== session.id) return;
-        const liveSeqBeforeConnect = liveMessageSeqRef.current;
         void connectEvents(session.id).then((result) => {
           if (cancelled || sessionIdRef.current !== session.id || result.status !== "connected") return;
-          if (agentRunningRef.current || liveMessageSeqRef.current !== liveSeqBeforeConnect) return;
+          if (agentRunningRef.current || liveMessageSeqRef.current !== liveSeqBeforeLoad) return;
           void contextLoaderRef.current.run(
             session.id,
             (signal) => fetchSessionContext(session.id, signal, { skipCache: true }),
             (loaded) => {
               if (cancelled || sessionIdRef.current !== session.id || loaded.kind !== "loaded") return false;
-              if (agentRunningRef.current || liveMessageSeqRef.current !== liveSeqBeforeConnect) return false;
+              if (agentRunningRef.current || liveMessageSeqRef.current !== liveSeqBeforeLoad) return false;
               if (loaded.snapshot.version === contextVersionRef.current && loaded.leafId === viewSnapshotRef.current.leafId) return false;
               deleteSessionViewSnapshot(session.id);
               const committed = commitContextSnapshot(session.id, loaded.snapshot, loaded.leafId, { preserveScroll: true });

@@ -96,7 +96,8 @@ async function setup({ hold = [], entries, fullWindow = 2 } = {}) {
         return { context: context(server.entries.slice(start), start > 0), leafId: leaf(), version: `r:${leaf()}` };
       });
     }
-    if (url.pathname === "/api/sessions/A/state") return json({ running: false, state: { isStreaming: false, isPromptRunning: false } });
+    // 这些用例模拟已有 runtime：运行态接口需明确返回 alive，才能在首屏完成前订阅。
+    if (url.pathname === "/api/sessions/A/state") return json({ alive: true, busy: false, state: { isStreaming: false, isPromptRunning: false } });
     if (url.pathname === "/api/agent/A" && init.body) {
       const command = JSON.parse(init.body);
       server.commands.push(command);
@@ -401,10 +402,11 @@ test("预取 v1 后服务端变为 v2，打开会话先复用 v1 再由后台复
     resetSessionContextCacheForTests();
 
     // 1. 悬停/按下触发预取，拿到 v1（e3, e4）。
+    const readsBeforePrefetch = env.server.reads.full;
     prefetchSessionContext("A");
     await settle();
     const readsAfterPrefetch = env.server.reads.full;
-    assert.equal(readsAfterPrefetch, 2);
+    assert.equal(readsAfterPrefetch, readsBeforePrefetch + 1, "预取只新增一次读取，不依赖挂载核对的次数");
 
     // 2. 预取完成后、用户真正点击前，服务端产生了新消息 v2（e4, c2）。
     env.server.entries.push(["c2", custom("Arrived after prefetch")]);
