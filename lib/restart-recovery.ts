@@ -31,8 +31,11 @@ interface StoredRuns {
 
 /** 超过这个时间的标记不再恢复：几小时前的半轮已成陈迹，唤醒只会凭空花钱。 */
 export const MAX_RECOVERY_AGE_MS = 24 * 60 * 60 * 1000;
-/** 一次启动最多恢复多少个会话：串行唤醒，避免把合并后的内存压力重新堆起来。 */
+/** 一次启动最多尝试恢复多少个候选，其余记录留待下次启动。 */
 export const MAX_RECOVERED_RUNS = 10;
+
+/** 启动恢复最多同时占用四个名额，包含初始化等待与后台运行。 */
+export const MAX_CONCURRENT_RECOVERIES = 4;
 
 const STORE_NAME = "pi-web-interrupted-runs.json";
 
@@ -276,10 +279,7 @@ export interface RestartRecoveryResult {
   skipped: number;
 }
 
-/**
- * 单条恢复轮次的等待上限。超时说明这是一个真正的长任务：宁可让下一条也起来（否则一条卡住的
- * 回合会让其余会话永远恢复不了），也不能把恢复整体挂住——没尝试过的记录还留在文件里。
- */
+/** 单条恢复等待 30 分钟后记录告警；仍在运行的会话继续占用并发名额。 */
 export const MAX_TURN_WAIT_MS = 30 * 60 * 1000;
 /** 查一次「还在不在跑」的间隔。 */
 const TURN_POLL_MS = 1_000;
@@ -294,13 +294,8 @@ export interface TurnStateSource {
 export type TurnWaitResult = "settled" | "awaiting-input" | "closed" | "timeout";
 
 /**
- * 等到这一轮真的结束，再让恢复循环去唤醒下一个。
- *
- * `wakeSession()` 只等到「回合开始」就返回（最多 2 秒），照它的节奏接着唤醒，
- * 10 个长任务会同时跑起来、大会话的内存峰值又堆回去——串行唤醒只是拉开 1.5 秒没有意义。
- * wrapper 没有暴露 settle 的 Promise，而这是一次启动期的一次性等待，为此去改每一轮的事件路径
- * 不划算，所以按秒查它的运行状态；wrapper 被关闭（回收、强制关闭）或停在等用户回答的弹窗上
- * 都算「没在后台干活」。
+ * 等这一轮结束后释放恢复名额。`wakeSession()` 在回合开始时就返回，不能用它的返回值判断空闲。
+ * wrapper 没有 settle Promise，因此按秒查询；关闭或停下来等用户回答也视为不再后台运行。
  */
 export async function waitForTurnEnd(sessionId: string, options: {
   timeoutMs?: number;
@@ -332,14 +327,14 @@ async function defaultSessionLookup(): Promise<(sessionId: string) => TurnStateS
 }
 
 /**
- * 启动时调用：串行唤醒每个被中断的会话，一次一个。
+ * 启动时调用：最多四个会话并发恢复，任意一个结束后补入下一条。
  * 关闭开关时只清空标记，不唤醒（避免旧的标记在用户重新打开开关后被突然唤醒）。
  */
 export async function recoverInterruptedSessionRuns(options: {
   enabled?: boolean;
   limit?: number;
   storePath?: string;
-  /** 每条之间的等待：串行唤醒要避开「一次拉起所有大会话」的内存峰值。 */
+  /** 相邻恢复启动之间的全局间隔，错开四个 worker 的加载启动。 */
   gapMs?: number;
   /** 测试注入；默认懒加载 session-wake（避免与 rpc-manager 形成模块环）。 */
   wake?: (input: Parameters<typeof import("./session-wake").wakeSession>[0]) => Promise<void>;
@@ -347,7 +342,7 @@ export async function recoverInterruptedSessionRuns(options: {
   getSession?: (sessionId: string) => TurnStateSource | undefined;
   turnWaitTimeoutMs?: number;
   turnPollMs?: number;
-  /** 测试注入：两条之间的等待。 */
+  /** 测试注入：启动间隔与轮次等待。 */
   sleep?: (ms: number) => Promise<void>;
 } = {}): Promise<RestartRecoveryResult> {
   const enabled = options.enabled ?? isRestartRecoveryEnabled();
@@ -379,26 +374,21 @@ export async function recoverInterruptedSessionRuns(options: {
   const gapMs = options.gapMs ?? 1_500;
   // 候选在启动时就固定下来；认领按轮次核对，不会消费本进程新登记的记录。
   const candidates = snapshotInterruptedRuns({ storePath: options.storePath });
-  for (const [index, candidate] of candidates.entries()) {
-    if (index >= limit) break;
-    // 同一个会话可能已被用户打开并正在运行：不要插唤醒消息，也不要消费它的记录
-    // （正在跑的轮次自己会登记，重启后仍要能恢复）。
+  const recoverCandidate = async (candidate: InterruptedRun): Promise<void> => {
+    // 同一个会话可能已被用户打开并正在运行：跳过且保留新轮次的记录。
     const live = getSession(candidate.sessionId);
     if (live?.isAlive() && live.isRunning()) {
       result.skipped += 1;
-      continue;
+      return;
     }
-    // 逐条认领：投递前才把它从文件里删掉，中途再退出时没尝试过的记录仍可恢复。
-    // 认领按轮次身份核对，期间已经开始过新的一轮就跳过（那条记录归新轮次）。
+    // 只认领即将恢复的条目；等待名额的候选继续保留在磁盘中。
     const run = claimInterruptedRun(candidate, { storePath: options.storePath });
-    if (!run) continue;
-    // 被 Leader 暂停的成员：连会话都不打开，中断的那一轮按已取消处理（认领时标记已删除）。
+    if (!run) return;
     if (isPausedTeamMember(run.sessionId)) {
       result.skipped += 1;
-      continue;
+      return;
     }
-    // 认领之后用户仍可能按 Stop（那时标记已经不在了，只清得到 wrapper 的状态）：记下代次，
-    // 投递前比对，变了就说明用户刚取消过这个会话，这次恢复作废。
+    // Stop 可能发生在标记被认领后、扩展初始化完成前，投递时仍需核对代次。
     const stopCountAtClaim = sessionStopCount(run.sessionId);
     try {
       await wake({
@@ -408,14 +398,10 @@ export async function recoverInterruptedSessionRuns(options: {
         content: restartRecoveryMessage(run),
         details: { startedAt: run.startedAt },
         delivery: "followUp",
-        // 认领之后、真正投递之前，`wakeSession()` 还要打开会话、等扩展初始化和模型就绪。
-        // 用户可能就在这段等待里自己启动了这个会话：此时再投一条 triggerTurn 的 followUp，
-        // SDK 会把它排进用户正在跑的轮次，等于替一段旧任务再开一轮。投递前同步复检一次。
         beforeDeliver: () => {
           const current = getSession(run.sessionId);
           if (current?.isAlive() && current.isRunning()) throw new RestartRecoverySkipped();
           if (sessionStopCount(run.sessionId) !== stopCountAtClaim) throw new RestartRecoverySkipped();
-          // 等待初始化期间被 Leader 暂停：与 team_send 的投递前复检同一条规则。
           if (isPausedTeamMember(run.sessionId)) throw new RestartRecoverySkipped();
         },
         onLateError: (error) => {
@@ -426,23 +412,43 @@ export async function recoverInterruptedSessionRuns(options: {
     } catch (error) {
       if (error instanceof RestartRecoverySkipped) {
         result.skipped += 1;
-        continue;
+        return;
       }
       result.failed += 1;
       console.warn("[pi-web] 重启恢复失败", { sessionId: run.sessionId, error });
-      continue;
+      return;
     }
-    // 这一轮没跑完就不要唤醒下一个：这才是「一次一个」。
-    const wait = await waitForTurnEnd(run.sessionId, {
+    const waitOptions = {
       timeoutMs: options.turnWaitTimeoutMs,
       pollMs: options.turnPollMs,
       getSession,
       sleep,
-    });
+    };
+    const wait = await waitForTurnEnd(run.sessionId, waitOptions);
     if (wait === "timeout") {
-      console.warn("[pi-web] 重启恢复的这一轮超过等待上限，继续恢复下一个", { sessionId: run.sessionId });
+      // 超时不代表回合结束，直接腾出名额会让实际并发突破四个。只告警，继续等它停止。
+      console.warn("[pi-web] 重启恢复的这一轮超过等待上限，继续占用恢复名额", { sessionId: run.sessionId });
+      await waitForTurnEnd(run.sessionId, { ...waitOptions, timeoutMs: Number.POSITIVE_INFINITY });
     }
-    if (gapMs > 0) await sleep(gapMs);
-  }
+  };
+
+  let nextCandidate = 0;
+  let hasStarted = false;
+  let startTail = Promise.resolve();
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      // 取下标在首次 await 之前完成；四个 worker 不会重复领取同一候选。
+      const index = nextCandidate++;
+      if (index >= candidates.length || index >= limit) return;
+      // 只串行化启动间隔，不等待别的会话初始化或运行完毕。
+      startTail = startTail.then(async () => {
+        if (hasStarted && gapMs > 0) await sleep(gapMs);
+        hasStarted = true;
+      });
+      await startTail;
+      await recoverCandidate(candidates[index]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENT_RECOVERIES, candidates.length) }, worker));
   return result;
 }

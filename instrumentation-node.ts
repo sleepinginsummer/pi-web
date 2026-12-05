@@ -46,8 +46,7 @@ export async function registerNodeInstrumentation(): Promise<void> {
       console.warn("[pi-web] background command recovery failed:", error instanceof Error ? error.message : error);
     });
 
-  // Conversations whose turn was still running when the previous process died are woken
-  // once, sequentially: the marker file only holds sessions that never reached agent_settled.
+  // 上一进程未结算的轮次只恢复一次，最多四个会话并发；启动间隔由恢复调度统一控制。
   import("@/lib/restart-recovery")
     .then(({ recoverInterruptedSessionRuns }) => recoverInterruptedSessionRuns())
     .then((result) => {
