@@ -57,15 +57,13 @@ import { TEAM_MESSAGE_TYPE } from "./wake-message-types";
 import type { SessionEntry } from "./types";
 
 /**
- * 团队运行时：成员会话创建、模型/思考强度继承、成员间消息投递（含防死循环限制）以及待审核自动通知。
+ * 团队运行时：成员会话创建、模型/思考强度继承、成员间消息投递（消息链越线只提醒 Leader）以及待审核自动通知。
  */
 
-/** 单条自动消息链总跳数上限（放宽以覆盖正常多角色接力与返工）。 */
-export const MAX_TEAM_MESSAGE_HOPS = 24;
-/** 单条自动消息链中，同一对成员（无序 A <-> B）累计往返上限，用于精准拦截两人乒乓死循环。 */
-export const MAX_TEAM_PAIR_HOPS = 6;
-const PAIR_WINDOW_MS = 60_000;
-const MAX_PAIR_MESSAGES_PER_WINDOW = 10;
+/** 单条消息链的跳数提醒阈值：达到 24 跳（之后每翻倍一次）提醒 Leader 审核，不再拦截消息。 */
+export const TEAM_RELAY_HOP_NOTICE = 24;
+/** 同一对成员（无序 A <-> B）累计往返的提醒阈值：达到 6 次（之后每翻倍一次）提醒 Leader，用于及早发现两人乒乓。 */
+export const TEAM_RELAY_PAIR_NOTICE = 6;
 
 export type TeamPairHopCounts = Record<string, number>;
 
@@ -92,11 +90,39 @@ export function sanitizeTeamPairHops(raw: unknown): TeamPairHopCounts {
   return result;
 }
 
-type RelayAdvanceResult =
-  | { ok: true; hop: number; pairHop: number; pairHops: TeamPairHopCounts }
-  | { ok: false; reason: "total" | "pair"; message: string };
+/** 越过提醒阈值的事件：只用于提醒 Leader 审核，不再拦截消息投递。 */
+type TeamRelayNotice =
+  | { reason: "total"; hop: number }
+  | { reason: "pair"; pairHop: number; fromId: string; toId: string };
 
-/** 推进消息链跳数并检查防死循环限制：总跳数兜底 + 同对成员乒乓拦截。 */
+/** 提醒 Leader 的结果：失败原因回给发送方，但不影响本次投递。 */
+export interface TeamRelayNoticeResult {
+  notified: boolean;
+  error?: string;
+}
+
+interface RelayAdvanceResult {
+  hop: number;
+  pairHop: number;
+  pairHops: TeamPairHopCounts;
+  notices: TeamRelayNotice[];
+}
+
+/**
+ * 提醒阈值只在 1、2、4、8… 倍处触发：消息链越长提醒越稀，
+ * 避免「提醒」自己把 Leader 卷进同一条刷屏循环。
+ */
+function crossesNoticeThreshold(value: number, step: number): boolean {
+  if (value < step || value % step !== 0) return false;
+  let ratio = value / step;
+  while (ratio > 1 && ratio % 2 === 0) ratio /= 2;
+  return ratio === 1;
+}
+
+/**
+ * 推进消息链跳数并给出提醒。
+ * 这里只统计、不拦截：越线时由调用方通知 Leader 审核，消息照常投递。
+ */
 function advanceRelayChain(
   currentHop: number | undefined,
   currentPairHops: TeamPairHopCounts | undefined,
@@ -104,41 +130,22 @@ function advanceRelayChain(
   toId: string,
 ): RelayAdvanceResult {
   const nextHop = (currentHop ?? 0) + 1;
-  if (nextHop > MAX_TEAM_MESSAGE_HOPS) {
-    return {
-      ok: false,
-      reason: "total",
-      message: `本条消息链已连续转发 ${MAX_TEAM_MESSAGE_HOPS} 次，已停止继续转发以防死循环。请更新看板或等待用户进一步指示。`,
-    };
-  }
   const pairHops = sanitizeTeamPairHops(currentPairHops);
   const pairKey = teamPairKey(fromId, toId);
   const nextPairHop = (pairHops[pairKey] ?? 0) + 1;
-  if (nextPairHop > MAX_TEAM_PAIR_HOPS) {
-    return {
-      ok: false,
-      reason: "pair",
-      message: `你与该成员在本条消息链中已连续往返 ${MAX_TEAM_PAIR_HOPS} 次，已停止继续转发以防死循环。请更新看板、升级给 Leader 或等待用户进一步指示。`,
-    };
+  const notices: TeamRelayNotice[] = [];
+  if (crossesNoticeThreshold(nextHop, TEAM_RELAY_HOP_NOTICE)) {
+    notices.push({ reason: "total", hop: nextHop });
+  }
+  if (crossesNoticeThreshold(nextPairHop, TEAM_RELAY_PAIR_NOTICE)) {
+    notices.push({ reason: "pair", pairHop: nextPairHop, fromId, toId });
   }
   return {
-    ok: true,
     hop: nextHop,
     pairHop: nextPairHop,
     pairHops: { ...pairHops, [pairKey]: nextPairHop },
+    notices,
   };
-}
-
-interface TeamRelayState {
-  pairTimestamps: Map<string, number[]>;
-}
-
-const globalRelay = globalThis as typeof globalThis & { __piWebTeamRelay?: TeamRelayState };
-function getRelayState(): TeamRelayState {
-  if (!globalRelay.__piWebTeamRelay) {
-    globalRelay.__piWebTeamRelay = { pairTimestamps: new Map() };
-  }
-  return globalRelay.__piWebTeamRelay;
 }
 
 export interface MemberModelSpec {
@@ -736,18 +743,6 @@ export interface SendTeamMessageInput {
   currentPairHops?: TeamPairHopCounts;
 }
 
-/** 检查并记录一对成员间的发送频率，防止两个 bot 互相确认进入死循环。 */
-function checkPairRateLimit(teamId: string, fromId: string, toId: string, now = Date.now()): void {
-  const state = getRelayState();
-  const key = `${teamId}:${fromId}->${toId}`;
-  const recent = (state.pairTimestamps.get(key) ?? []).filter((ts) => now - ts < PAIR_WINDOW_MS);
-  if (recent.length >= MAX_PAIR_MESSAGES_PER_WINDOW) {
-    throw new Error(`向该成员发送过于频繁（1 分钟内最多 ${MAX_PAIR_MESSAGES_PER_WINDOW} 条），请合并信息后再发或先更新看板。`);
-  }
-  recent.push(now);
-  state.pairTimestamps.set(key, recent);
-}
-
 export interface AvailableTeamModel {
   provider: string;
   modelId: string;
@@ -895,7 +890,7 @@ export interface ResumeTeamMemberResult {
   woke: boolean;
 }
 
-/** 恢复成员：清除 paused 标记；禁止恢复 Leader 或自身，带 message 唤醒时复用防循环校验。 */
+/** 恢复成员：清除 paused 标记；禁止恢复 Leader 或自身，带 message 唤醒时同样累计消息链跳数。 */
 export async function resumeTeamMember(
   teamId: string,
   memberId: string,
@@ -920,10 +915,6 @@ export async function resumeTeamMember(
   if (instruction) {
     const actorId = options?.fromLeader?.id ?? team.members.find((member) => member.role === "leader")?.id ?? "leader";
     const advanced = advanceRelayChain(options?.currentHop, options?.currentPairHops, actorId, target.id);
-    if (!advanced.ok) {
-      throw new Error(advanced.message);
-    }
-    checkPairRateLimit(team.id, actorId, target.id);
     relay = { hop: advanced.hop, pairHops: advanced.pairHops };
   }
 
@@ -975,19 +966,6 @@ async function notifyLeaderAboutPausedTarget(options: {
     return { notified: false };
   }
   const advanced = advanceRelayChain(options.currentHop, options.currentPairHops, options.actorId, leader.id);
-  if (!advanced.ok) {
-    return {
-      notified: false,
-      error: advanced.reason === "pair"
-        ? "与 Leader 连续往返已达上限，未能自动通知 Leader"
-        : "已达转发跳数上限，未能自动通知 Leader",
-    };
-  }
-  try {
-    checkPairRateLimit(options.team.id, options.actorId, leader.id);
-  } catch (error) {
-    return { notified: false, error: error instanceof Error ? error.message : String(error) };
-  }
 
   const reasonLine = options.target.pausedReason ? `暂停原因：${options.target.pausedReason}` : undefined;
   const lines = [
@@ -1027,6 +1005,69 @@ async function notifyLeaderAboutPausedTarget(options: {
   }
 }
 
+/**
+ * 消息链越过提醒阈值时通知 Leader 审核。
+ * 阈值只提醒、不拦截，所以这里唯一职责是把「可能陷入死循环」的信号送到决策者手上：
+ * Leader 自己是动作发起方时不通知（它已经看到工具返回），通知失败也不影响本次投递。
+ */
+async function notifyLeaderAboutRelayChain(options: {
+  team: Team;
+  actor: TeamMember;
+  targetName: string;
+  advanced: RelayAdvanceResult;
+  summary: string;
+  source: "message" | "review";
+  cardId?: string;
+}): Promise<TeamRelayNoticeResult> {
+  if (options.advanced.notices.length === 0) return { notified: false };
+  const latestTeam = getTeam(options.team.id) ?? options.team;
+  const leader = latestTeam.members.find((member) => member.role === "leader");
+  if (!leader || leader.id === options.actor.id) return { notified: false };
+
+  const actorLabel = options.actor.title ? `${options.actor.name}（${options.actor.title}）` : options.actor.name;
+  const lines: string[] = [];
+  for (const notice of options.advanced.notices) {
+    lines.push(notice.reason === "total"
+      ? `[团队消息链提醒] 本条消息链已连续转发 ${notice.hop} 跳（提醒阈值 ${TEAM_RELAY_HOP_NOTICE}），可能已经陷入循环。`
+      : `[团队消息链提醒] ${actorLabel} 与 ${options.targetName} 在本条消息链中已往返 ${notice.pairHop} 次（提醒阈值 ${TEAM_RELAY_PAIR_NOTICE}），可能在做无意义的互相确认。`);
+  }
+  lines.push("本条消息已照常送达，系统没有拦截，这个提醒只是让你知道可能需要介入。");
+  lines.push(`最近一条消息摘要：${options.summary}`);
+  lines.push("请用 board_list 核对该成员的真实进度：卡在循环就改派或叫停（team_send / team_member_pause），正常推进就忽略这条提醒。");
+
+  try {
+    await wakeSession({
+      sessionId: leader.sessionId,
+      cwd: leader.cwd,
+      customType: TEAM_MESSAGE_TYPE,
+      content: lines.join("\n"),
+      details: {
+        teamId: latestTeam.id,
+        ...(options.cardId ? { cardId: options.cardId } : {}),
+        fromMemberId: options.actor.id,
+        fromName: options.actor.name,
+        toMemberId: leader.id,
+        toName: leader.name,
+        kind: "relay-chain-notice",
+        source: options.source,
+        notices: options.advanced.notices,
+        // 提醒不算一次转发，但把链条状态带给 Leader：它接下来的团队消息仍属同一条链。
+        hop: options.advanced.hop,
+        pairHops: options.advanced.pairHops,
+      },
+      delivery: "followUp",
+      onLateError: (error) => {
+        console.warn(`[pi-web] 消息链提醒投递失败 (${options.actor.name} -> ${options.targetName}):`, error);
+      },
+    });
+    return { notified: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`[pi-web] 无法提醒 Leader 审核消息链 (${options.actor.name} -> ${options.targetName}):`, message);
+    return { notified: false, error: message };
+  }
+}
+
 async function rejectPausedTeamMessage(input: SendTeamMessageInput, target: TeamMember, body: string): Promise<never> {
   const reasonSuffix = target.pausedReason ? `（原因：${target.pausedReason}）` : "";
   if (input.from.role === "leader") {
@@ -1054,7 +1095,7 @@ async function rejectPausedTeamMessage(input: SendTeamMessageInput, target: Team
 /** 发送团队消息：走 session-wake 唤醒目标成员会话；目标已暂停或在等待初始化期间被暂停时拒绝投递并告知 Leader。 */
 export async function sendTeamMessage(
   input: SendTeamMessageInput,
-): Promise<{ to: TeamMember; hop: number; pairHops: TeamPairHopCounts }> {
+): Promise<{ to: TeamMember; hop: number; pairHops: TeamPairHopCounts; relayNotice?: TeamRelayNoticeResult }> {
   const body = input.message.trim();
   if (!body) throw new Error("消息内容不能为空");
   const target = resolveMember(input.team, input.toNameOrId);
@@ -1066,11 +1107,6 @@ export async function sendTeamMessage(
   }
 
   const advanced = advanceRelayChain(input.currentHop, input.currentPairHops, input.from.id, target.id);
-  if (!advanced.ok) {
-    throw new Error(advanced.message);
-  }
-  checkPairRateLimit(input.team.id, input.from.id, target.id);
-
   const fromLabel = input.from.title ? `${input.from.name}（${input.from.title}）` : input.from.name;
   const content = `[团队消息 · 来自 ${fromLabel}]\n${body}`;
   try {
@@ -1100,7 +1136,17 @@ export async function sendTeamMessage(
     }
     throw error;
   }
-  return { to: target, hop: advanced.hop, pairHops: advanced.pairHops };
+  const relayNotice = advanced.notices.length > 0
+    ? await notifyLeaderAboutRelayChain({
+        team: input.team,
+        actor: input.from,
+        targetName: target.name,
+        advanced,
+        summary: body.length > 240 ? `${body.slice(0, 240)}…` : body,
+        source: "message",
+      })
+    : undefined;
+  return { to: target, hop: advanced.hop, pairHops: advanced.pairHops, relayNotice };
 }
 
 async function handlePausedReviewerNotification(options: {
@@ -1150,7 +1196,7 @@ export async function notifyCardReviewer(options: {
   note?: string;
   currentHop?: number;
   currentPairHops?: TeamPairHopCounts;
-}): Promise<{ notified: boolean; reviewerName?: string; error?: string }> {
+}): Promise<{ notified: boolean; reviewerName?: string; error?: string; relayNotice?: TeamRelayNoticeResult }> {
   if (options.card.status !== "review" || !options.card.reviewerId) {
     return { notified: false };
   }
@@ -1165,16 +1211,9 @@ export async function notifyCardReviewer(options: {
   }
 
   const actorId = options.actorId ?? "user";
+  const latestTeam = getTeam(options.team.id) ?? options.team;
+  const actor = options.actorId ? latestTeam.members.find((member) => member.id === options.actorId) : undefined;
   const advanced = advanceRelayChain(options.currentHop, options.currentPairHops, actorId, reviewer.id);
-  if (!advanced.ok) {
-    return {
-      notified: false,
-      reviewerName: reviewer.name,
-      error: advanced.reason === "pair"
-        ? "与审核人连续往返已达上限，未自动唤醒审核人"
-        : "已达转发跳数上限，未自动唤醒审核人",
-    };
-  }
   const assignee = options.card.assigneeId
     ? options.team.members.find((member) => member.id === options.card.assigneeId)?.name
     : undefined;
@@ -1207,7 +1246,18 @@ export async function notifyCardReviewer(options: {
         console.warn(`[pi-web] 审核通知执行失败 (${options.card.id} -> ${reviewer.name}):`, error);
       },
     });
-    return { notified: true, reviewerName: reviewer.name };
+    const relayNotice = advanced.notices.length > 0 && actor
+      ? await notifyLeaderAboutRelayChain({
+          team: latestTeam,
+          actor,
+          targetName: reviewer.name,
+          advanced,
+          summary: `卡片 [${options.card.id}]「${options.card.title}」已进入待审核${options.note ? `（说明：${options.note}）` : ""}`,
+          source: "review",
+          cardId: options.card.id,
+        })
+      : undefined;
+    return { notified: true, reviewerName: reviewer.name, relayNotice };
   } catch (error) {
     if (error instanceof TeamMemberPausedDuringWakeError) {
       return handlePausedReviewerNotification(options, error.member);

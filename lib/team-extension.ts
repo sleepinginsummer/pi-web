@@ -233,6 +233,13 @@ export function readCurrentTurnHop(branch: readonly unknown[]): number {
   return readCurrentTurnRelayState(branch).hop;
 }
 
+/** 消息链越过提醒阈值时，把「是否已提醒 Leader」拼进工具返回，让发送方知道系统做了什么。 */
+function relayNoticeSuffix(notice?: { notified: boolean; error?: string }): string {
+  if (!notice) return "";
+  if (notice.notified) return "（消息链已超过提醒阈值，已提醒 Leader 审核）";
+  return notice.error ? `（提醒 Leader 失败：${notice.error}）` : "";
+}
+
 const cardStatusSchema = Type.Union([
   Type.Literal("todo"),
   Type.Literal("doing"),
@@ -376,7 +383,7 @@ export function createTeamExtension(options: {
           try {
             const { team, member } = requireMembership(ctx.sessionManager.getSessionId());
             const relay = readCurrentTurnRelayState(ctx.sessionManager.getBranch());
-            const { to } = await sendTeamMessage({
+            const { to, relayNotice } = await sendTeamMessage({
               team,
               from: member,
               toNameOrId: params.to,
@@ -385,7 +392,7 @@ export function createTeamExtension(options: {
               currentHop: relay.hop,
               currentPairHops: relay.pairHops,
             });
-            return text(`已发送给 ${to.name}（${to.title || to.role}）。`);
+            return text(`已发送给 ${to.name}（${to.title || to.role}）${relayNoticeSuffix(relayNotice)}。`);
           } catch (error) {
             return text(error instanceof Error ? error.message : String(error), true);
           }
@@ -452,6 +459,7 @@ export function createTeamExtension(options: {
               } else if (notified.error) {
                 notifySuffix = `（通知审核人失败：${notified.error}）`;
               }
+              notifySuffix += relayNoticeSuffix(notified.relayNotice);
             }
             return text(`已更新卡片 [${card.id}]「${card.title}」→ ${STATUS_LABELS[card.status]}${notifySuffix}。`);
           } catch (error) {
