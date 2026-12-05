@@ -1,5 +1,4 @@
-import { closeSync, openSync, readSync } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, open, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, parse, resolve } from "node:path";
 import { normalizeSlashes } from "./allowed-roots";
 import { isWindowsAbsolutePath } from "./file-access";
@@ -69,12 +68,12 @@ export async function readColdSessionArtifacts(filePath: string): Promise<Sessio
 
   const entries: SessionEntry[] = [];
   if (branch.length > 0) {
-    const fd = openSync(filePath, "r");
+    const file = await open(filePath, "r");
     try {
       for (const record of branch) {
         if (record.length <= 0) continue;
         const buffer = Buffer.allocUnsafe(record.length);
-        const bytesRead = readSync(fd, buffer, 0, record.length, record.offset);
+        const { bytesRead } = await file.read(buffer, 0, record.length, record.offset);
         const slice = buffer.subarray(0, bytesRead);
         // 产物只来自 assistant 的 toolCall 和 toolResult；粗筛跳过用户消息与纯文本助手回复。
         if (!slice.includes("toolCall") && !slice.includes("toolResult")) continue;
@@ -85,7 +84,7 @@ export async function readColdSessionArtifacts(filePath: string): Promise<Sessio
         }
       }
     } finally {
-      closeSync(fd);
+      await file.close();
     }
   }
 

@@ -28,7 +28,8 @@ import { collectTopPinnedSessionIds } from "@/lib/session-tree";
 import { TrashPanel } from "./TrashPanel";
 import { SessionSearch } from "./SessionSearch";
 import { TeamSidebarSection } from "./TeamSidebarSection";
-import type { Team } from "@/lib/team-types";
+import type { TeamSummary } from "@/lib/team-types";
+import { usePolledJson } from "@/hooks/usePolledJson";
 import { ensureProviderIconSpriteLoaded } from "@/lib/provider-icon-sprite";
 
 // Fixed row height for the session list. SessionItem renders at exactly this
@@ -383,27 +384,15 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     onConsumeAutoTopPinSessions?.(autoTopPinSessionIds);
   }, [autoTopPinSessionIds, onConsumeAutoTopPinSessions, setSessionTopPinned]);
   const [selectedCwd, setSelectedCwd] = useState<string | null>(null);
-  const [teams, setTeams] = useState<Team[]>([]);
-  const loadTeams = useCallback(async () => {
-    try {
-      const response = await fetch("/api/teams", { cache: "no-store" });
-      if (!response.ok) return;
-      const data = await response.json() as { teams?: Team[] };
-      if (Array.isArray(data.teams)) setTeams(data.teams);
-    } catch {
-      // 下次轮询重试
-    }
-  }, []);
+  const { data: teamsData, refresh: loadTeams } = usePolledJson<{ teams: TeamSummary[] }>("/api/teams?summary=1", 5_000);
+  const teams = useMemo(() => teamsData?.teams ?? [], [teamsData]);
+  const teamsRefreshKeyRef = useRef(refreshKey);
   useEffect(() => {
+    // 首次读取由轮询 hook 接管；列表刷新或用户操作才显式刷新，避免首屏发两次。
+    if (teamsRefreshKeyRef.current === refreshKey) return;
+    teamsRefreshKeyRef.current = refreshKey;
     void loadTeams();
   }, [loadTeams, refreshKey]);
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      void loadTeams();
-    }, 5_000);
-    return () => clearInterval(timer);
-  }, [loadTeams]);
   const teamMemberSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const team of teams) {

@@ -16,6 +16,7 @@ const MAX_POLLED_CACHE_ENTRIES = 32;
 
 interface PolledCacheEntry {
   data: object;
+  etag?: string;
   fetchedAt: number;
   /** 跨实例单调递增的请求序号：旧请求的迟到响应绝不能覆盖新请求写入的缓存。 */
   seq: number;
@@ -30,18 +31,18 @@ function nextPolledUrlSeq(url: string): number {
   return next;
 }
 
-function readPolledCache<T extends object>(url: string | null): { data: T; fetchedAt: number } | null {
+function readPolledCache<T extends object>(url: string | null): { data: T; fetchedAt: number; etag?: string } | null {
   if (!url) return null;
   const entry = polledJsonCache.get(url);
-  return entry ? { data: entry.data as T, fetchedAt: entry.fetchedAt } : null;
+  return entry ? { data: entry.data as T, fetchedAt: entry.fetchedAt, etag: entry.etag } : null;
 }
 
-function writePolledCache(url: string, data: object, seq: number): void {
+function writePolledCache(url: string, data: object, seq: number, etag?: string): void {
   const existing = polledJsonCache.get(url);
   if (existing && seq < existing.seq) return;
   const stableData = existing && sameJson(existing.data, data) ? existing.data : data;
   polledJsonCache.delete(url);
-  polledJsonCache.set(url, { data: stableData, fetchedAt: Date.now(), seq });
+  polledJsonCache.set(url, { data: stableData, fetchedAt: Date.now(), seq, etag });
   while (polledJsonCache.size > MAX_POLLED_CACHE_ENTRIES) {
     const oldest = polledJsonCache.keys().next().value;
     if (oldest === undefined) break;
@@ -99,11 +100,19 @@ export function usePolledJson<T extends object>(url: string | null, intervalMs: 
       && urlRef.current === requestedUrl
     );
     try {
-      const response = await fetch(requestedUrl, { cache: "no-store", signal: controller.signal });
-      const next = await response.json() as T & { error?: string };
+      const cached = readPolledCache<T>(requestedUrl);
+      const response = await fetch(requestedUrl, {
+        cache: "no-store",
+        signal: controller.signal,
+        ...(cached?.etag ? { headers: { "If-None-Match": cached.etag } } : {}),
+      });
+      // 304 没有 JSON 正文，必须复用发起请求时对应的缓存，不能把它当成读取失败。
+      const next = response.status === 304 && cached
+        ? cached.data as T & { error?: string }
+        : await response.json() as T & { error?: string };
       if (!isCurrent()) return;
-      if (!response.ok || next.error) throw new Error(next.error ?? `HTTP ${response.status}`);
-      writePolledCache(requestedUrl, next, urlSeq);
+      if ((response.status !== 304 && !response.ok) || next.error) throw new Error(next.error ?? `HTTP ${response.status}`);
+      writePolledCache(requestedUrl, next, urlSeq, response.status === 304 ? cached?.etag : response.headers?.get("ETag") ?? undefined);
       setData((current) => (sameJson(current, next) ? current : next));
       setError(null);
     } catch (cause) {

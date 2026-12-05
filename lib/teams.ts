@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { withPrivateFileLock, writePrivateFileAtomicSync } from "./atomic-file";
@@ -45,6 +46,16 @@ function rebuildJournalPath(path: string): string {
   return `${path}.rebuild-journal`;
 }
 
+function parseRebuildJournal(contents: string): RebuildJournal {
+  const journal = JSON.parse(contents) as Partial<RebuildJournal> | null;
+  if (journal?.version !== 1 || !Array.isArray(journal.committedSessionIds)
+    || !journal.committedSessionIds.every((id) => typeof id === "string")
+    || (journal.pendingStore !== undefined && (journal.pendingStore?.version !== 1 || !Array.isArray(journal.pendingStore.teams)))) {
+    throw new Error("团队重建恢复记录格式无效");
+  }
+  return journal as RebuildJournal;
+}
+
 function readRebuildJournal(path: string): RebuildJournal {
   let contents: string;
   try {
@@ -53,13 +64,7 @@ function readRebuildJournal(path: string): RebuildJournal {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, committedSessionIds: [] };
     throw error;
   }
-  const journal = JSON.parse(contents) as Partial<RebuildJournal> | null;
-  if (journal?.version !== 1 || !Array.isArray(journal.committedSessionIds)
-    || !journal.committedSessionIds.every((id) => typeof id === "string")
-    || (journal.pendingStore !== undefined && (journal.pendingStore?.version !== 1 || !Array.isArray(journal.pendingStore.teams)))) {
-    throw new Error("团队重建恢复记录格式无效");
-  }
-  return journal as RebuildJournal;
+  return parseRebuildJournal(contents);
 }
 
 function readRebuildJournalForQuery(path: string): RebuildJournal | undefined {
@@ -137,16 +142,21 @@ function normalizeTeam(team: Team): Team {
   };
 }
 
+/** 同步运行时查询与异步 HTTP 查询共用同一份校验及归一化规则。 */
+function parseTeamStore(contents: string): StoreFile {
+  const parsed = JSON.parse(contents) as Partial<StoreFile>;
+  if (!Array.isArray(parsed?.teams)) throw new Error("teams is not an array");
+  const committedRebuildSessions = Array.isArray(parsed.committedRebuildSessions)
+    ? parsed.committedRebuildSessions.filter((id) => typeof id === "string")
+    : undefined;
+  return { version: 1, teams: parsed.teams.filter(isTeam).map(normalizeTeam), committedRebuildSessions };
+}
+
 function readTeamStore(path: string, recoverOnCorrupt = false): StoreFile {
   const empty: StoreFile = { version: 1, teams: [] };
   if (!existsSync(path)) return empty;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<StoreFile>;
-    if (!Array.isArray(parsed?.teams)) throw new Error("teams is not an array");
-    const committedRebuildSessions = Array.isArray(parsed.committedRebuildSessions)
-      ? parsed.committedRebuildSessions.filter((id) => typeof id === "string")
-      : undefined;
-    return { version: 1, teams: parsed.teams.filter(isTeam).map(normalizeTeam), committedRebuildSessions };
+    return parseTeamStore(readFileSync(path, "utf8"));
   } catch (error) {
     // 只读路径绝不写盘，避免在锁外覆盖另一进程刚写好的数据；仅持锁修改路径确认仍损坏时才另存并重置。
     if (!recoverOnCorrupt) {
@@ -282,6 +292,28 @@ async function mutateTeam<T>(
 
 export function listTeams(path = getTeamsPath()): Team[] {
   return readTeams(path).sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** HTTP 列表读取异步等待磁盘；只读路径保持恢复日志优先、不修复或改写存储。 */
+export async function listTeamsAsync(path = getTeamsPath()): Promise<Team[]> {
+  let journal: RebuildJournal | undefined;
+  try {
+    const contents = await readFile(rebuildJournalPath(path), "utf8");
+    journal = parseRebuildJournal(contents);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn("[pi-web] 读取团队重建恢复记录失败", { path, error });
+    }
+  }
+  if (journal?.pendingStore) return [...journal.pendingStore.teams].sort((a, b) => a.createdAt - b.createdAt);
+  try {
+    return parseTeamStore(await readFile(path, "utf8")).teams.sort((a, b) => a.createdAt - b.createdAt);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn("[pi-web] 团队存储无法读取:", error instanceof Error ? error.message : error);
+    }
+    return [];
+  }
 }
 
 export function getTeam(teamId: string, path = getTeamsPath()): Team | undefined {

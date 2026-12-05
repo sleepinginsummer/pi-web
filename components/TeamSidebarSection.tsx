@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import { DEFAULT_TEAM_LEADER_PROMPT, type Team, type TeamMember } from "@/lib/team-types";
+import { DEFAULT_TEAM_LEADER_PROMPT, type Team, type TeamSummary, type TeamMember } from "@/lib/team-types";
 import type { TeamRolePreset } from "@/lib/team-role-presets";
 import { THINKING_LEVELS } from "@/lib/thinking-levels";
 import type { SessionInfo } from "@/lib/types";
@@ -19,7 +19,7 @@ interface ModelOption {
 }
 
 interface Props {
-  teams: Team[];
+  teams: TeamSummary[];
   sessions?: readonly SessionInfo[];
   selectedSessionId: string | null;
   runningSessionIds: ReadonlySet<string>;
@@ -249,18 +249,18 @@ export function TeamSidebarSection({
   }, [sessions]);
   const [collapsedTeamIds, setCollapsedTeamIds] = useState<Set<string>>(new Set());
   const [createOpen, setCreateOpen] = useState(false);
-  const [editTeam, setEditTeam] = useState<Team | null>(null);
+  const [editTeam, setEditTeam] = useState<TeamSummary | null>(null);
   const [presetsOpen, setPresetsOpen] = useState(false);
   const [syncedPresets, setSyncedPresets] = useState<TeamRolePreset[] | null>(null);
-  const [addMemberTeam, setAddMemberTeam] = useState<Team | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<Team | null>(null);
+  const [addMemberTeam, setAddMemberTeam] = useState<TeamSummary | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<TeamSummary | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [disbandFailures, setDisbandFailures] = useState<{
     mode: "archive" | "permanent";
     items: Array<{ sessionId: string; memberId: string; memberName: string; error: string }>;
   } | null>(null);
-  const [archiveTarget, setArchiveTarget] = useState<{ team: Team; member: TeamMember } | null>(null);
+  const [archiveTarget, setArchiveTarget] = useState<{ team: TeamSummary; member: TeamMember } | null>(null);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [archiveError, setArchiveError] = useState<string | null>(null);
 
@@ -1027,7 +1027,7 @@ function CreateTeamModal({
   onClose,
   onCreated,
 }: {
-  team?: Team;
+  team?: TeamSummary;
   defaultCwd: string;
   onClose: () => void;
   onCreated: (team: Team) => void;
@@ -1201,7 +1201,7 @@ function AddMemberModal({
   onClose,
   onAdded,
 }: {
-  team: Team;
+  team: TeamSummary;
   syncedPresets: TeamRolePreset[] | null;
   onOpenPresets: () => void;
   onClose: () => void;

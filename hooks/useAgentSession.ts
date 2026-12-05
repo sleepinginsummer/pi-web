@@ -2059,15 +2059,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // `get_tools`、卡在 `get_tool_selection` 上，等新读取提交后才回来。只比较会话 id 挡不住它，
   // 会把旧清单写回界面，所以提交前还要求自己仍是这个会话最近一次读取。
   const toolListReadSeqRef = useRef(0);
-  const loadTools = useCallback(async (sid: string) => {
+  const loadTools = useCallback(async (sid: string, includeDefinitions = false) => {
     const readSeq = toolListReadSeqRef.current + 1;
     toolListReadSeqRef.current = readSeq;
     try {
-      const tools = await sendAgentCommand<ToolEntry[]>(sid, { type: "get_tools" });
-      // 钉死名单要单独问：`get_tools` 只知道此刻激活了哪些，分不清"用户没要"和"被扩展拿掉"。
-      // 命令失败（旧服务端）时保持 null，界面上就不标注。
-      const selection = await sendAgentCommand<{ pinned: string[] | null }>(sid, { type: "get_tool_selection" })
-        .catch(() => null);
+      // 输入栏只消费工具名和激活状态；完整说明与参数仅在用户打开工具面板时读取。
+      // 两份只读状态并行获取，避免弱网下再串行多等一次往返。
+      const [tools, selection] = await Promise.all([
+        sendAgentCommand<ToolEntry[]>(sid, { type: "get_tools", summary: !includeDefinitions }),
+        sendAgentCommand<{ pinned: string[] | null }>(sid, { type: "get_tool_selection" }).catch(() => null),
+      ]);
       if (tools) {
         const { getPresetFromTools } = await import("@/lib/tool-presets");
         if (sessionIdRef.current === sid && toolListReadSeqRef.current === readSeq) {
@@ -5018,7 +5019,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   useEffect(() => {
     const loadCurrentTools = async () => {
       const sid = sessionIdRef.current;
-      return sid ? loadTools(sid) : [];
+      return sid ? loadTools(sid, true) : [];
     };
     onToolsLoaderChange?.(loadCurrentTools);
     return () => onToolsLoaderChange?.(null);

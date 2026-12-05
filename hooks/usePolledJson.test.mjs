@@ -22,7 +22,7 @@ async function setup(t) {
     document: dom.window.document,
     IS_REACT_ACT_ENVIRONMENT: true,
     fetch: (url, init) => new Promise((resolve) => {
-      requests.push({ url, signal: init?.signal, resolve });
+      requests.push({ url, signal: init?.signal, headers: init?.headers, resolve });
     }),
   };
   for (const [name, value] of Object.entries(globals)) {
@@ -96,4 +96,33 @@ test("同一 URL 跨实例并发请求乱序返回时，旧序号不能覆盖新
   // 重新挂载单个实例，共享缓存必须保留 "newer"
   await React.act(() => root.render(React.createElement(Probe, { key: "c", url })));
   assert.equal(container.textContent, "newer");
+});
+
+test("轮询 ETag 命中 304 时保留快照，不解析空正文", async (t) => {
+  const { container, requests, root } = await setup(t);
+  await React.act(() => root.render(React.createElement(Probe, { url: "/api/teams?summary=1" })));
+  await React.act(async () => {
+    requests[0].resolve(new Response(JSON.stringify({ value: "team" }), { headers: { ETag: '"v1"', "Content-Type": "application/json" } }));
+  });
+  assert.equal(container.textContent, "team");
+  await React.act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].headers["If-None-Match"], '"v1"');
+  await React.act(async () => requests[1].resolve(new Response(null, { status: 304 })));
+  assert.equal(container.textContent, "team");
+});
+
+test("弱网请求未完成时，重复可见事件复用同一轮读取", async (t) => {
+  const { requests, root, respond } = await setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await React.act(() => root.render(React.createElement(Probe, { url: "/api/teams?summary=1", intervalMs: 5_000 })));
+  await React.act(async () => {
+    for (let i = 0; i < 5; i++) document.dispatchEvent(new window.Event("visibilitychange"));
+    t.mock.timers.tick(20_000);
+  });
+  assert.equal(requests.length, 1, "慢请求超过多个轮询周期仍不能叠加请求");
+  assert.equal(requests[0].signal.aborted, false);
+  await respond(requests[0], { value: "done" });
+  await React.act(async () => t.mock.timers.tick(5_000));
+  assert.equal(requests.length, 2, "完成后再等待完整间隔开始下一轮");
 });

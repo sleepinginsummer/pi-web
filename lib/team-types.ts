@@ -82,6 +82,12 @@ export interface Team {
   createdAt: number;
   updatedAt: number;
 }
+/** 侧栏与编辑表单只需要团队及成员信息，看板内容由详情接口按需读取。 */
+export type TeamSummary = Omit<Team, "cards">;
+
+export function summarizeTeam(team: Team): TeamSummary {
+  return { id: team.id, name: team.name, prompt: team.prompt, members: team.members, createdAt: team.createdAt, updatedAt: team.updatedAt };
+}
 
 /** 团队成员会话里记录归属的自定义条目类型。 */
 export const TEAM_MEMBER_ENTRY_TYPE = "pi-web:team-member";

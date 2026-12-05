@@ -1325,8 +1325,9 @@ test("only the latest tool read may commit its list", () => {
   // 等新读取提交后才回来。只比会话 id 挡不住它，必须再比"自己是不是最新一次读取"。
   assert.match(loader, /const readSeq = toolListReadSeqRef\.current \+ 1;/);
   assert.match(loader, /toolListReadSeqRef\.current = readSeq;/);
-  assert.match(loader, /const tools = await sendAgentCommand<ToolEntry\[\]>\(sid, \{ type: "get_tools" \}\);/);
-  assert.match(loader, /const selection = await sendAgentCommand<\{ pinned: string\[\] \| null \}>\(sid, \{ type: "get_tool_selection" \}\)[\s\S]{0,80}\.catch\(\(\) => null\);/);
+  assert.ok(loader.includes("const [tools, selection] = await Promise.all(["));
+  assert.ok(loader.includes('type: "get_tools", summary: !includeDefinitions'));
+  assert.ok(loader.includes('type: "get_tool_selection" }).catch(() => null)'));
   assert.match(loader, /if \(sessionIdRef\.current === sid && toolListReadSeqRef\.current === readSeq\) \{/);
 });
 
