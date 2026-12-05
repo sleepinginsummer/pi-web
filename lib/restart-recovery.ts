@@ -360,10 +360,20 @@ export async function recoverInterruptedSessionRuns(options: {
   const limit = options.limit ?? MAX_RECOVERED_RUNS;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   // 懒加载：rpc-manager 会导入本模块登记标记，静态导入会形成环。
-  const [{ wakeSession }, { getRpcSession }] = await Promise.all([
+  const [{ wakeSession }, { getRpcSession }, { findMembershipBySession }] = await Promise.all([
     import("./session-wake"),
     import("./rpc-manager"),
+    import("./teams"),
   ]);
+  /** 被 Leader 暂停的成员不接受任何自动唤醒；团队文件读不出来时按未暂停处理，别让坏文件卡住启动恢复。 */
+  const isPausedTeamMember = (sessionId: string): boolean => {
+    try {
+      return findMembershipBySession(sessionId)?.member.paused === true;
+    } catch (error) {
+      console.warn("[pi-web] 读取团队状态失败，重启恢复按未暂停处理", { sessionId, error });
+      return false;
+    }
+  };
   const wake = options.wake ?? wakeSession;
   const getSession = options.getSession ?? ((sessionId: string) => getRpcSession(sessionId));
   const gapMs = options.gapMs ?? 1_500;
@@ -382,6 +392,11 @@ export async function recoverInterruptedSessionRuns(options: {
     // 认领按轮次身份核对，期间已经开始过新的一轮就跳过（那条记录归新轮次）。
     const run = claimInterruptedRun(candidate, { storePath: options.storePath });
     if (!run) continue;
+    // 被 Leader 暂停的成员：连会话都不打开，中断的那一轮按已取消处理（认领时标记已删除）。
+    if (isPausedTeamMember(run.sessionId)) {
+      result.skipped += 1;
+      continue;
+    }
     // 认领之后用户仍可能按 Stop（那时标记已经不在了，只清得到 wrapper 的状态）：记下代次，
     // 投递前比对，变了就说明用户刚取消过这个会话，这次恢复作废。
     const stopCountAtClaim = sessionStopCount(run.sessionId);
@@ -400,6 +415,8 @@ export async function recoverInterruptedSessionRuns(options: {
           const current = getSession(run.sessionId);
           if (current?.isAlive() && current.isRunning()) throw new RestartRecoverySkipped();
           if (sessionStopCount(run.sessionId) !== stopCountAtClaim) throw new RestartRecoverySkipped();
+          // 等待初始化期间被 Leader 暂停：与 team_send 的投递前复检同一条规则。
+          if (isPausedTeamMember(run.sessionId)) throw new RestartRecoverySkipped();
         },
         onLateError: (error) => {
           console.warn("[pi-web] 重启恢复的唤醒在回合开始后失败", { sessionId: run.sessionId, error });
