@@ -4,7 +4,7 @@ import { createContext, forwardRef, useContext, useState, useCallback, useEffect
 import { getFileIcon, FolderIcon } from "./FileIcons";
 import { FileTreeNodeActions } from "./FileTreeNodeActions";
 import { DismissButton } from "./DismissButton";
-import { DownloadIcon, FolderOpenIcon, FolderPlusIcon, MentionIcon, MoreIcon, PencilIcon, TrashIcon } from "./SidebarIcons";
+import { CheckIcon, CopyPathIcon, DownloadIcon, FolderOpenIcon, FolderPlusIcon, MentionIcon, MoreIcon, PencilIcon, TrashIcon } from "./SidebarIcons";
 import { SidebarMenu, SidebarMenuQuestion, type SidebarMenuAnchor, type SidebarMenuItem } from "./SidebarMenu";
 import {
   encodeFilePathForApi,
@@ -14,6 +14,7 @@ import {
   joinFilePath,
   normalizeFilePathSlashes,
 } from "@/lib/file-paths";
+import { copyText } from "@/lib/clipboard";
 import type { GitFileStatus, GitFileStatusKind, GitStatusResponse } from "@/lib/git-types";
 import type { FileIndexEntry } from "@/lib/file-fuzzy";
 import {
@@ -124,6 +125,8 @@ export interface FileExplorerHandle {
 interface FileManageApi {
   /** The row whose menu is open. */
   menuPath: string | null;
+  /** The row whose full path was just copied (a check mark replaces its meta for a moment). */
+  copiedPath: string | null;
   /** A row's ⋯ (beside the button) or right-click (at the pointer); the shared sidebar menu. */
   openMenu: (node: FileNode, anchor: SidebarMenuAnchor, opener: HTMLElement | null) => void;
   /** Phone layout: ⋯ always shown and bigger, the menu a bottom sheet, no quick Mention. */
@@ -658,6 +661,16 @@ export function TreeNode({
         </span>
         )}
         <span className="file-tree-meta">
+        {/* 复制完整路径的结果：菜单已经收起，这里留 1.5 秒的对勾。 */}
+        {manage?.copiedPath === node.fullPath && (
+          <span
+            title={t("files.copyPathDone")}
+            aria-label={t("files.copyPathDone")}
+            style={{ width: 14, height: 14, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", color: "#4ade80" }}
+          >
+            <CheckIcon size={14} />
+          </span>
+        )}
         {pendingLinkTarget && (
           <span
             title={t("files.outsideLink", { target: pendingLinkTarget })}
@@ -1150,6 +1163,13 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [creatingIn, setCreatingIn] = useState<string | null>(null);
   const [draggingPath, setDraggingPath] = useState<string | null>(null);
+  // 刚复制了完整路径的行：栏目的菜单一选就关，不留个记号用户看不到结果。
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const copyPathTimerRef = useRef<number | null>(null);
+  // 卸载时清掉对勾的定时器
+  useEffect(() => () => {
+    if (copyPathTimerRef.current !== null) window.clearTimeout(copyPathTimerRef.current);
+  }, []);
   const toastRef = useRef(onToast);
   toastRef.current = onToast;
   const notify = useCallback((toast: FileExplorerToast) => toastRef.current?.(toast), []);
@@ -1462,6 +1482,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
 
   const manageApi = useMemo<FileManageApi>(() => ({
     menuPath,
+    copiedPath,
     openMenu: (node, anchor, opener) => setMenu({ node, anchor, opener }),
     mobile,
     renamingPath,
@@ -1501,7 +1522,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       setDropTargetPath(null);
       if (from) void performMove(from, directory, getFileName(from), false);
     },
-  }), [creatingIn, cwd, draggingPath, handleToggleExpanded, menuPath, mobile, notify, performMove, renamingPath]);
+  }), [copiedPath, creatingIn, cwd, draggingPath, handleToggleExpanded, menuPath, mobile, notify, performMove, renamingPath]);
 
   const deleteNode = useCallback((node: FileNode) => {
     deleteFileEntry(node.fullPath)
@@ -1555,6 +1576,24 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
         },
       });
     }
+    // 完整路径（绝对路径）复制：桌面和手机的同一个 ⋯ 菜单都从这里拿到这一项。
+    items.push({
+      type: "item",
+      id: "copy-path",
+      label: t("files.copyPath"),
+      icon: <CopyPathIcon />,
+      onSelect: () => {
+        void copyText(node.fullPath).then(() => {
+          // 菜单一选就关，行里留个对勾，1.5 秒后自然消失。
+          setCopiedPath(node.fullPath);
+          if (copyPathTimerRef.current !== null) window.clearTimeout(copyPathTimerRef.current);
+          copyPathTimerRef.current = window.setTimeout(() => setCopiedPath(null), 1500);
+        }).catch((error) => {
+          // 剪贴板被拒绝（非 HTTPS 且兼容路径也失败）时只能记日志，不打断用户。
+          console.error("复制完整路径失败", { path: node.fullPath, error });
+        });
+      },
+    });
     if (items.length > 0) items.push({ type: "separator", id: "separator-edit" });
     items.push({
       type: "item",

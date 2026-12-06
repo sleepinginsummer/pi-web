@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo, type CSSProperties, type MouseEvent } from "react";
+import { memo, useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import type { SyntaxHighlighterProps } from "react-syntax-highlighter";
 import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-light";
 import renderSyntaxNode from "react-syntax-highlighter/dist/esm/create-element";
@@ -32,7 +32,7 @@ import { DelimitedTable } from "./DelimitedTable";
 import { isDelimitedTablePath } from "@/lib/delimited-table";
 import { FrontmatterCard } from "./FrontmatterCard";
 import { RevealFileButton } from "./RevealFileButton";
-import { MentionIcon } from "./SidebarIcons";
+import { CopyPathIcon, MentionIcon } from "./SidebarIcons";
 import { diffGapLabel, parseUnifiedPatch, unifiedDiffLines, type SplitDiffCell, type SplitDiffCellType, type SplitDiffGap, type SplitDiffRow, type UnifiedDiffLine } from "@/lib/patch";
 import type { GitFileDiffResponse } from "@/lib/git-types";
 import { useI18n } from "@/hooks/useI18n";
@@ -345,7 +345,11 @@ function FileViewerFileActions({ filePath, sourceSessionId }: { filePath: string
     </>
   );
 }
-function CopyFileButton({ content }: { content: string }) {
+/**
+ * 工具栏里的复制图标按钮：写入剪贴板后短暂显示对勾。
+ * `icon` 由调用方给出，用来区分复制的内容（文件内容 / 完整路径）。
+ */
+function CopyIconButton({ text, label, icon }: { text: string; label: string; icon: ReactNode }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -355,8 +359,10 @@ function CopyFileButton({ content }: { content: string }) {
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
   }, []);
 
+  const title = copied ? t("i18n.copied") : label;
+
   const handleCopy = () => {
-    copyText(content).then(() => {
+    copyText(text).then(() => {
       setCopied(true);
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       timerRef.current = window.setTimeout(() => setCopied(false), 1500);
@@ -367,8 +373,8 @@ function CopyFileButton({ content }: { content: string }) {
     <button
       type="button"
       onClick={handleCopy}
-      title={copied ? t("i18n.copied") : t("i18n.copyFileContent")}
-      aria-label={copied ? t("i18n.copied") : t("i18n.copyFileContent")}
+      title={title}
+      aria-label={title}
       className="file-viewer-icon-button"
       style={copied ? { background: "var(--bg-selected)", color: "var(--text)" } : undefined}
     >
@@ -377,14 +383,29 @@ function CopyFileButton({ content }: { content: string }) {
           <path d="M20 6 9 17l-5-5" />
         </svg>
       ) : (
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
-          <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
-        </svg>
+        icon
       )}
     </button>
   );
 }
+
+/** 复制文件内容：剪贴板图标。 */
+const COPY_CONTENT_ICON = (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+    <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+  </svg>
+);
+
+/**
+ * 复制完整路径。文本、图片、音频、视频和 PDF/DOCX 预览的工具栏都放这一颗，
+ * 位置统一在下载／打开文件管理器之前。
+ */
+function CopyPathButton({ filePath }: { filePath: string }) {
+  const { t } = useI18n();
+  return <CopyIconButton text={filePath} label={t("i18n.copyFilePath")} icon={<CopyPathIcon size={14} />} />;
+}
+
 // The same rows the tool card's split diff parses, in one column; see `unifiedDiffLines()`.
 type DiffLine = UnifiedDiffLine;
 
@@ -827,6 +848,8 @@ function ImageViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
         style={{
           display: "flex",
           alignItems: "center",
+          flexWrap: "wrap",
+          rowGap: 4,
           gap: 12,
           padding: "4px 16px",
           borderBottom: "1px solid var(--border)",
@@ -836,7 +859,7 @@ function ImageViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
           flexShrink: 0,
         }}
       >
-        <span style={{ fontFamily: "var(--font-mono)" }} title={filePath}>
+        <span className="file-viewer-path" style={{ fontFamily: "var(--font-mono)" }} title={filePath}>
           {getRelativeFilePath(filePath, cwd)}
         </span>
         <span style={{ marginLeft: "auto" }}>{ext || "image"}</span>
@@ -858,6 +881,7 @@ function ImageViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
           />
           {watching ? "live" : "static"}
         </span>
+        <CopyPathButton filePath={filePath} />
         <FileViewerFileActions filePath={filePath} sourceSessionId={sourceSessionId} />
       </div>
       <div
@@ -932,6 +956,8 @@ function AudioViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
         style={{
           display: "flex",
           alignItems: "center",
+          flexWrap: "wrap",
+          rowGap: 4,
           gap: 12,
           padding: "4px 16px",
           borderBottom: "1px solid var(--border)",
@@ -941,7 +967,7 @@ function AudioViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
           flexShrink: 0,
         }}
       >
-        <span style={{ fontFamily: "var(--font-mono)" }} title={filePath}>
+        <span className="file-viewer-path" style={{ fontFamily: "var(--font-mono)" }} title={filePath}>
           {getRelativeFilePath(filePath, cwd)}
         </span>
         <span style={{ marginLeft: "auto" }}>{ext || "audio"}</span>
@@ -963,6 +989,7 @@ function AudioViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
           />
           {watching ? "live" : "static"}
         </span>
+        <CopyPathButton filePath={filePath} />
         <FileViewerFileActions filePath={filePath} sourceSessionId={sourceSessionId} />
       </div>
       <div
@@ -1021,6 +1048,8 @@ function VideoViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
         style={{
           display: "flex",
           alignItems: "center",
+          flexWrap: "wrap",
+          rowGap: 4,
           gap: 12,
           padding: "4px 16px",
           borderBottom: "1px solid var(--border)",
@@ -1030,7 +1059,7 @@ function VideoViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
           flexShrink: 0,
         }}
       >
-        <span style={{ fontFamily: "var(--font-mono)" }} title={filePath}>
+        <span className="file-viewer-path" style={{ fontFamily: "var(--font-mono)" }} title={filePath}>
           {getRelativeFilePath(filePath, cwd)}
         </span>
         <span style={{ marginLeft: "auto" }}>{ext || "video"}</span>
@@ -1052,6 +1081,7 @@ function VideoViewer({ filePath, cwd, sourceSessionId, watchEnabled = true }: Pr
           />
           {watching ? "live" : "static"}
         </span>
+        <CopyPathButton filePath={filePath} />
         <DownloadLink filePath={filePath} sourceSessionId={sourceSessionId} />
       </div>
       <div
@@ -1109,6 +1139,8 @@ function DocumentViewer({ filePath, cwd, sourceSessionId, initialPage, watchEnab
         style={{
           display: "flex",
           alignItems: "center",
+          flexWrap: "wrap",
+          rowGap: 4,
           gap: 12,
           padding: "4px 16px",
           borderBottom: "1px solid var(--border)",
@@ -1118,11 +1150,12 @@ function DocumentViewer({ filePath, cwd, sourceSessionId, initialPage, watchEnab
           flexShrink: 0,
         }}
       >
-        <span style={{ fontFamily: "var(--font-mono)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={filePath}>
+        <span className="file-viewer-path" style={{ fontFamily: "var(--font-mono)" }} title={filePath}>
           {getRelativeFilePath(filePath, cwd)}
         </span>
         <span style={{ marginLeft: "auto" }}>{ext === "docx" ? "docx preview" : "pdf"}</span>
         {size != null && <span>{formatSize(size)}</span>}
+        <CopyPathButton filePath={filePath} />
         <FileViewerFileActions filePath={filePath} sourceSessionId={sourceSessionId} />
         <span
           title={watching ? t("i18n.liveSync") : t("i18n.notWatching")}
@@ -1692,6 +1725,7 @@ function TextFileViewer({
     return (
       <div style={{ height: "100%", display: "flex", flexDirection: "column", background: "var(--bg)" }}>
         <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 6, padding: "5px 12px", borderBottom: "1px solid var(--border)" }}>
+          <CopyPathButton filePath={filePath} />
           <FileViewerFileActions filePath={filePath} sourceSessionId={sourceSessionId} />
         </div>
         <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 24, color: "#f87171", fontSize: 13, textAlign: "center" }}>
@@ -1829,7 +1863,8 @@ function TextFileViewer({
             )}
           </div>
 
-          {!isDeletedDiff && <CopyFileButton content={content} />}
+          {!isDeletedDiff && <CopyIconButton text={content} label={t("i18n.copyFileContent")} icon={COPY_CONTENT_ICON} />}
+          <CopyPathButton filePath={filePath} />
           {!isDeletedDiff && <FileViewerFileActions filePath={filePath} sourceSessionId={sourceSessionId} />}
         </div>
       </div>
