@@ -44,3 +44,9 @@ test("通知固定在右上角并提供移动端、安全区和键盘焦点样�
   assert.match(styles, /@media \(max-width: 640px\)/);
   assert.match(styles, /@media \(prefers-reduced-motion: reduce\)/);
 });
+
+test("等用户回答的通知用黄色色条，完成的通知保持强调色", () => {
+  assert.match(source, /data-tone=\{notification\.tone === "attention" \? "attention" : undefined\}/);
+  assert.match(styles, /\.notification::before\s*\{[^}]*background: var\(--accent\)/);
+  assert.match(styles, /\.notification\[data-tone="attention"\]::before\s*\{[^}]*background: #f59e0b/);
+});

@@ -28,6 +28,7 @@ export function useFloatingSessionNotifications(activeSessionId: string | null) 
       title: intent.title,
       body: intent.body,
       folderName: intent.folderName,
+      tone: intent.tone,
       url: intent.url,
     }));
   }, []);

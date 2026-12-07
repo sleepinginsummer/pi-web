@@ -84,6 +84,7 @@ export function useCompletionNotification({ onNotification }: CompletionNotifica
         sessionId,
         url,
         showWhenActive: policy.showWhenActive,
+        tone: policy.tone,
       });
     } catch (error) {
       // 站内观察者异常不能阻断系统通知投递。

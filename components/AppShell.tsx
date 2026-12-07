@@ -542,6 +542,15 @@ export function AppShell() {
   const handleDebugSnapshotReaderChange = useCallback((reader: (() => DebugClientSession) | null) => {
     debugSnapshotReaderRef.current = reader;
   }, []);
+  // 顶栏「刷新」：读取入口登记在 CHAT 子树里，顶栏从这里取——它和回到前台是同一条补读。
+  const sessionRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const handleSessionRefreshChange = useCallback((refresh: (() => Promise<void>) | null) => {
+    sessionRefreshRef.current = refresh;
+  }, []);
+  const handleSessionRefresh = useCallback(
+    () => sessionRefreshRef.current?.() ?? Promise.resolve(),
+    [],
+  );
   // The panel reports the page's visibility history from the first mount on, opened or not.
   useEffect(() => {
     startPageVisibilityTracking();
@@ -1395,6 +1404,7 @@ export function AppShell() {
             messageCount: selectedSession?.messageCount ?? 0,
             onAutoName: () => void handleAutoName(),
             onHistory: handleViewFullHistory,
+            onRefresh: handleSessionRefresh,
             onSystemPromptAddonChange: handleSystemPromptAddonChange,
             shadowControl: activeShadowSessionControl,
             show: showChat,
@@ -1491,6 +1501,7 @@ export function AppShell() {
                   onDebugSnapshotReaderChange={handleDebugSnapshotReaderChange}
                   onSystemPromptLoaderChange={handleSystemPromptLoaderChange}
                   onToolsLoaderChange={handleToolsLoaderChange}
+                  onSessionRefreshChange={handleSessionRefreshChange}
                   onShadowMindControlChange={handleShadowMindControlChange}
                   onSessionStatsChange={handleSessionStatsChange}
                   onSessionStatsPanelOpen={openSessionStatsPanel}

@@ -113,6 +113,8 @@ interface Props {
   onSystemPromptChange?: (prompt: string | null) => void;
   onSystemPromptLoaderChange?: (loader: (() => Promise<void>) | null) => void;
   onToolsLoaderChange?: (loader: (() => Promise<ToolEntry[]>) | null) => void;
+  /** 顶栏「刷新」用的会话重读：读到没有新内容（或读完）才 resolve。 */
+  onSessionRefreshChange?: (refresh: (() => Promise<void>) | null) => void;
   onShadowMindControlChange?: (control: ShadowSessionControl) => void;
   /** Registers the debug panel's read-only reader of this chat's stream and lease. */
   onDebugSnapshotReaderChange?: (reader: (() => DebugClientSession) | null) => void;
@@ -300,7 +302,7 @@ function LiveProcessDetailsGroup({ hiddenCount, renderAll, renderRecent, t }: { 
   );
 }
 
-export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSession, onDebugSnapshotReaderChange, navigationKey, isNavigationActive, session, mobileOutline, mobileWorkspaceTarget, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, newSessionCwd, newSessionWorktrees, pendingNewSessionControl, onPendingNewSessionEvent, notificationController, onAgentEnd, onSessionEnded, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onShadowMindControlChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onFilesUploaded, onOpenSubagent, onOpenServerPreview, onToolEnd, onNewSessionCwdChange, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, worktreeState, onCreateWorktree, onOpenNewSessionInWorktree, onOpenFileDiff, hudSubagents, onGitBranchChanged, suppressCompletionNotifications = false }: Props) {
+export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSession, onDebugSnapshotReaderChange, navigationKey, isNavigationActive, session, mobileOutline, mobileWorkspaceTarget, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, newSessionCwd, newSessionWorktrees, pendingNewSessionControl, onPendingNewSessionEvent, notificationController, onAgentEnd, onSessionEnded, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onSessionRefreshChange, onShadowMindControlChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onFilesUploaded, onOpenSubagent, onOpenServerPreview, onToolEnd, onNewSessionCwdChange, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, worktreeState, onCreateWorktree, onOpenNewSessionInWorktree, onOpenFileDiff, hudSubagents, onGitBranchChanged, suppressCompletionNotifications = false }: Props) {
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
   const [hiddenArtifactIds, setHiddenArtifactIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingWorktreeConfirm, setPendingWorktreeConfirm] = useState<WorktreeInfo | null>(null);
@@ -342,7 +344,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     handleSend, handleAbort, startSideChat, handleFork, forkIntoCwd, handleNavigate, loadEarlierMessages, retryEarlierMessages, loadUntilEntryId,
     handleCompact, handleQueuedSubmit, handleAbortCompaction, dismissCompactError,
     handleRecallQueue, blockedRecall, handleRecallBlockedQueue,
-    externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad,
+    externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad, refreshSession,
     handleBuiltinSlashCommand,
     handleShadowMindToggle, handleToolPresetChange, loadSlashCommands, requestArgumentCompletions,
   } = useAgentSession({
@@ -387,6 +389,11 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       onToggle: handleShadowMindToggle,
     });
   }, [controlSessionId, handleShadowMindToggle, newSessionCwd, onShadowMindControlChange, session, shadowMindAvailable, shadowMindEnabled, shadowMindTogglePending]);
+  // 顶栏的「刷新」在这棵子树之外：把这条读取登记上去，卸载时收回，别让按钮点到旧实例。
+  useEffect(() => {
+    onSessionRefreshChange?.(refreshSession);
+    return () => onSessionRefreshChange?.(null);
+  }, [onSessionRefreshChange, refreshSession]);
   const notificationTitle = compactNotificationText(
     session?.name || (session?.firstMessage !== "(no messages)" && session?.firstMessage) || t("i18n.newSession"),
     NOTIFICATION_TITLE_CHARS,

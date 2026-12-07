@@ -3405,7 +3405,7 @@ span.token.table {
 .mobile-top-bar-menu-rows button > svg { flex-shrink: 0; }
 .mobile-top-bar-menu-rows > div > button:first-child { flex: 1 1 auto; width: auto !important; }
 .mobile-top-bar-menu-rows > div > button + button { flex: 0 0 54px; justify-content: center !important; }
-.mobile-top-bar-menu-rows > button[aria-pressed] > span[aria-hidden="true"]:last-child { margin-inline-start: auto; }
+.mobile-top-bar-menu-rows > button[aria-pressed] > span[aria-hidden="true"]:last-child { margin-inline-start: auto !important; }
 .mobile-top-bar-menu-rows > [data-debug-button] { border-bottom: 1px solid var(--border) !important; }
 .app-top-bar::-webkit-scrollbar {
   display: none;
@@ -4520,7 +4520,9 @@ span.token.table {
   min-width: 0;
   height: 100%;
   padding: 0 8px;
-  overflow: hidden;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
   font-family: inherit;
@@ -4795,7 +4797,8 @@ span.token.table {
 }
 
 /* 移动端顶栏「大纲」按钮：夹在统计/Agents 与「更多」之间的方图标位。 */
-.mobile-top-bar-outline {
+.mobile-top-bar-outline,
+.mobile-top-bar-action {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4803,6 +4806,8 @@ span.token.table {
   min-width: var(--top-bar-height);
   color: var(--text);
 }
+
+.mobile-top-bar-action { background: transparent; border: 0; }
 
 .mobile-top-bar-outline[aria-pressed="true"] { background: var(--bg-selected); }
 

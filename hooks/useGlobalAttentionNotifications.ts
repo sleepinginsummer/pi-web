@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { createStreamSource } from "@/lib/sse-broker-client";
-import type { AttentionEvent } from "@/lib/attention-events";
+import { attentionNeedsReply, type AttentionEvent } from "@/lib/attention-events";
 import { compactNotificationText } from "@/lib/notification-text";
 import type { SessionNotificationOptions } from "@/lib/session-notifications";
 
@@ -61,12 +61,12 @@ export function useGlobalAttentionNotifications({
           : event.kind === "notify"
             ? compactNotificationText(event.body, 120) || attentionBody
             : attentionBody;
-      void notifySessionRef.current(
-        title,
-        body,
-        event.sessionId,
-        event.kind === "notify" ? { showWhenActive: true } : undefined,
-      );
+      // Leader 的主动通知（notify）要在当前会话也弹出来；其余都卡着一轮运行、
+      // 在等用户回答，带黄色色条，和「已经完事」的通知分开。
+      const options: SessionNotificationOptions = attentionNeedsReply(event.kind)
+        ? { tone: "attention" }
+        : { showWhenActive: true };
+      void notifySessionRef.current(title, body, event.sessionId, options);
     };
     eventSource.onerror = (error) => {
       // EventSource 会自动重连；记录异常但不主动关闭。

@@ -68,6 +68,7 @@
 
 ### 移动端输入行与「更多」
 
+- 站内悬浮通知（`components/FloatingSessionNotifications.tsx`）左侧那条 3px 色条由 `tone` 决定：`attention` 是黄色 `#f59e0b`，其余是强调色。判定只看「这条通知是不是在等用户回答」——`attentionNeedsReply()`（`lib/attention-events.ts`）对 ask 问卷、扩展 dialog、custom 界面返回真，因为这三类卡着一轮运行；`notify`（Leader 的汇报或请求决策）不阻塞任何运行，按普通通知显示。`tone` 由 `SessionNotificationOptions` 经 `notifySession` 带到 `FloatingSessionNotification`，只作用于站内卡片，浏览器系统通知没有色条。
 - 输入行只放附件按钮、模型名、思考强度；Stop、压缩、暂存库、提示音、通知都在「更多」里。菜单固定排成**一行**（`width: max-content` + `max-width`，只有窄屏放不下时才折行）——`width: auto` 会按「更多」按钮那 60px 的定位父级算可用宽度，结果每行只排一个按钮。
 - 附件按钮是 `<button>` + `input.click()`，不是 `<label htmlFor>`：原生标签激活会先挪焦点，手机上等于收/开一次键盘，视口一变整棵聊天重排，选择框要等主线程空下来才弹（长会话里几秒甚至弹不出）。`onPointerDown` 上 `preventDefault()` 让焦点留在原处，手势直接交给文件选择。
 - 模型名整段两行（`-webkit-line-clamp: 2`），不要把 `provider/` 单独占一行：移动端 chip 只有 210~240px，第一行只装得下 "magpie/" 就浪费了。
@@ -78,4 +79,6 @@
 - 大纲入口只依赖已选中的持久会话身份（`Boolean(selectedSession)`），不能再用侧栏列表的 `messageCount > 0`：首条消息持久化后，列表计数可能仍是零，按它隐藏会让按钮间歇消失。未创建的新会话不显示。
 - `AppTopBar` 在移动端主操作行提供 `.mobile-workspace-slot`，`AppShell` 将槽位引用交给 `ChatWindow`，由后者通过 `createPortal` 渲染自己持有的 `WorkspaceHud`。工作区与大纲同一行，不额外增加工具行，也不再在聊天正文上方显示悬浮胶囊；状态、轮询和操作仍归原聊天所有。桌面继续原卡片布局。
 - 顶栏只放工作区按钮与 Git 分支，不放 Worktree 选择器。长分支名在自己的区域内裁切并允许横向滚动，其他按钮不收缩；480px 以下工作区和更多只保留图标与读屏名称，360px 以下再省略分支图标。工作区面板点击后在顶栏下展开，受实际可视高度限制。
+- 顶栏控件统一是「图标 + 文字」：桌面（`SessionTopBarControls` 的 `top-bar-controls-row`）不再有只有图标的会话按钮，智能体入口带名称和计数，调试按钮也带文字；图标尺寸随行高变（桌面 14、`更多` 菜单 16）。都带图标之后桌面窄窗口放不下，`.app-top-bar` 改为横向滚动（滚动条仍隐藏），不裁掉右侧控件。移动端主行只留刷新、统计、大纲和「更多」方图标位（`.mobile-top-bar-action` 与 `.mobile-top-bar-outline` 共用样式）。
+- 顶栏「刷新」重读当前会话，走的是回到前台那条补读（`useAgentSession` 的 `refreshSession()` → `resumeForegroundSession()`）：空闲时先读运行态再补历史，运行中补一整页，去重、乐观气泡和流式气泡收尾都不用另写一套。它不重新挂载 `ChatWindow`，所以草稿、滚动位置和已翻出的历史窗口都留着。读取入口在聊天子树里，由 `ChatWindow` 通过 `onSessionRefreshChange` 登记到 `AppShell` 的 `sessionRefreshRef`（卸载时收回，避免按钮点到旧实例）；按钮的转圈等到这次读取的 Promise 结算——包括恰好在途、需要排队再补一轮的那次，最多 15 秒（读接口没有超时，卡住的请求不该让按钮一直转）。刷新状态按操作代号管理：换会话（`session.identityKey`）时推进代号、清掉计时器并复位转圈，收尾与超时只在代号未变时写状态，否则会话 A 在途的那次会让 B 的点击被忽略、迟到的收尾还会提前清掉 B 的转圈。没有已存会话（全新未写盘）时不显示。
 - portal 保留 React 的逻辑父级，点击不会沿顶栏组件冒泡；更多菜单因此在原生 `pointerdown` 捕获阶段识别工作区槽位并关闭。工作区 Esc 先处理自己的菜单或面板，阻止继续触发停止会话，关闭面板后焦点回到工作区按钮。

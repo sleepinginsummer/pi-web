@@ -1,0 +1,924 @@
+import assert from "node:assert/strict";
+import { mock, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { createJiti } from "jiti";
+import { forkAgentHookOptions } from "./__fixtures__/fork-agent-hook-options.mjs";
+
+// 页面被息屏/切到后台再回来：服务端在页面冻结期间可能追加了消息（本轮结束时的重载被
+// 冻结打断、定时任务或后台命令唤醒、另一个窗口，或客户端没见过的运行），而客户端以为
+// 空闲时不会重新读取，事件流也只重放流式状态、不补已完成的记录。回到前台（以及联网后）
+// 要补一次，否则只能切走再切回来才看得到最新消息。
+const shimPath = fileURLToPath(new URL("./__fixtures__/react-hook-shim.mjs", import.meta.url));
+const jiti = createJiti(import.meta.url, { tsconfigPaths: true, alias: { react: shimPath } });
+const { renderHook } = await import(pathToFileURL(shimPath).href);
+const { useAgentSession } = await jiti.import("./useAgentSession.ts");
+const { resetSessionContextCacheForTests } = await jiti.import("@/lib/session-load-client");
+const { resetSessionViewCacheForTests } = await jiti.import("@/lib/session-view-cache");
+
+const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+globalThis.document = page;
+globalThis.window ??= new EventTarget();
+globalThis.requestAnimationFrame ??= (fn) => setTimeout(fn, 0);
+globalThis.cancelAnimationFrame ??= (id) => clearTimeout(id);
+
+const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+const settle = async () => { for (let index = 0; index < 10; index++) await new Promise((resolve) => setImmediate(resolve)); };
+// 每条记录一个不同的时间戳：去重按它判断「是不是同一条已落库的记录」。
+let messageClock = 1;
+const user = (text) => ({ role: "user", content: text, timestamp: ++messageClock });
+const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: ++messageClock });
+const custom = (text) => ({ role: "custom", customType: "watcher", content: text, display: true, timestamp: ++messageClock });
+
+function setVisibility(state) {
+  page.visibilityState = state;
+  page.dispatchEvent(new Event("visibilitychange"));
+}
+
+function goOnline() {
+  globalThis.window.dispatchEvent(new Event("online"));
+}
+
+async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  // 首屏缓存是模块级的：同一进程里的用例必须从同一份空白状态开始。
+  resetSessionContextCacheForTests();
+  resetSessionViewCacheForTests();
+  const sources = [];
+  // 服务端的分支内容和运行状态：`append` 模拟离开期间写入、页面没有收到 SSE 的消息。
+  const server = {
+    entries: entries ?? [["e1", user("one")], ["e2", assistant("two")], ["e3", user("three")], ["e4", assistant("four")]],
+    busy: false,
+    online: true,
+    hold: new Set(),
+    held: [],
+    failPrompt: false,
+    reads: { full: 0, tail: 0, state: 0 },
+  };
+  // 空会话没有末条记录：leaf 是 null，服务端返回的就是空分支。
+  const leaf = () => server.entries.at(-1)?.[0] ?? null;
+  const context = (slice, hasMore) => ({
+    messages: slice.flatMap(([, message]) => message ? [message] : []),
+    entryIds: slice.flatMap(([id, message]) => message ? [id] : []),
+    branchTailEntryIds: slice.map(([id]) => id),
+    oldestEntryId: slice[0]?.[0] ?? null,
+    hasMore,
+    turnsBefore: 0,
+    thinkingLevel: "off",
+    model: null,
+  });
+  // 尾读只返回最近的一小段（tail=1 到最近一条 user/assistant 记录为止，与 sliceActiveBranch 同义）。
+  const tailSlice = (tail) => {
+    if (tail !== 1) return server.entries.slice(Math.max(0, server.entries.length - tailWindow));
+    let start = server.entries.length - 1;
+    while (start > 0 && !["user", "assistant"].includes(server.entries[start][1]?.role)) start--;
+    return server.entries.slice(start);
+  };
+  const answer = async (kind, body) => {
+    if (server.hold.has(kind)) {
+      const gate = Promise.withResolvers();
+      server.held.push({ kind, gate });
+      await gate.promise;
+    }
+    // 响应体在放行之后再构造：同一个 kind 可以先挂起、再决定成功还是失败。
+    const value = body();
+    return value instanceof Response ? value : json(value);
+  };
+  globalThis.EventSource = class {
+    readyState = 0;
+    onmessage = null;
+    onerror = null;
+    constructor(url) { this.url = url; sources.push(this); }
+    close() { this.readyState = 2; }
+    emit(event) { this.readyState = 1; this.onmessage?.({ data: JSON.stringify(event) }); }
+  };
+  globalThis.fetch = async (requestUrl, init = {}) => {
+    const url = new URL(requestUrl, "http://pi.test");
+    if (url.pathname.startsWith("/api/models")) return json({ models: {}, modelList: [] });
+    if (!server.online) throw new TypeError("Failed to fetch");
+    if (url.pathname === "/api/sessions/A/details") {
+      return json({ sessionId: "A", filePath: "/A.jsonl", tree: [], leafId: leaf(), version: `r:${leaf()}` });
+    }
+    if (url.pathname === "/api/sessions/A/context" && url.searchParams.has("before")) {
+      const before = url.searchParams.get("before");
+      const end = server.entries.findIndex(([id]) => id === before);
+      const size = Number(url.searchParams.get("tail")) || 2;
+      const ids = server.entries.map(([id]) => id).join(",");
+      const start = Math.max(0, end - size);
+      return answer("page", () => ({
+        context: context(server.entries.slice(start, end), start > 0),
+        leafId: leaf(),
+        version: `r:${ids}:${leaf()}`,
+      }));
+    }
+    if (url.pathname === "/api/sessions/A/context") {
+      if (url.searchParams.has("tail")) {
+        server.reads.tail++;
+        const slice = tailSlice(Number(url.searchParams.get("tail")));
+        return answer("tail", () => ({ context: context(slice, slice[0]?.[0] !== "e1"), leafId: leaf(), version: `r:${slice.map(([id]) => id).join(",")}` }));
+      }
+      server.reads.full++;
+      const start = Math.max(0, server.entries.length - fullWindow);
+      const ids = server.entries.map(([id]) => id).join(",");
+      return answer("full", () => ({ filePath: "/A.jsonl", leafId: leaf(), tree: [], treeFormat: "summary", version: `r:${ids}:${leaf()}`, context: context(server.entries.slice(start), start > 0) }));
+    }
+    if (url.pathname === "/api/sessions/A/state") {
+      server.reads.state++;
+      return json({ alive: true, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } });
+    }
+    if (url.pathname === "/api/agent/A" && init.body) {
+      const command = JSON.parse(init.body);
+      if (command.type === "prompt") {
+        return answer("prompt", () => (server.failPrompt
+          ? new Response(JSON.stringify({ error: "prompt failed" }), { status: 500, headers: { "Content-Type": "application/json" } })
+          : { success: true, data: { accepted: true } }));
+      }
+      return json({ success: true, data: null });
+    }
+    // 运行态读取（reconcile）与 /state 同一契约：busy 才是「这一轮还在跑」。
+    if (url.pathname === "/api/agent/A") return json({ alive: true, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } });
+    return json({ running: false, state: { isStreaming: false, isPromptRunning: false } });
+  };
+  const hook = renderHook(useAgentSession, forkAgentHookOptions({ session: { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" }, newSessionCwd: null, newSessionDraftKey: null, t: (key) => key }));
+  const flush = async () => { await settle(); hook.flush(); };
+  await flush();
+  for (const source of sources) if (source.readyState === 0) source.emit({ type: "connected", sessionId: "A", isStreaming: false });
+  await flush();
+  const texts = () => hook.result.messages.map((m) => (typeof m.content === "string" ? m.content : m.content[0]?.text));
+  const append = (...entries) => { server.entries.push(...entries); };
+  const emit = async (event) => {
+    sources.filter((source) => source.readyState === 1).at(-1)?.emit(event);
+    await flush();
+  };
+  const release = async (kind) => {
+    const index = server.held.findIndex((held) => held.kind === kind);
+    server.held.splice(index, 1)[0].gate.resolve();
+    await flush();
+  };
+  const teardown = () => {
+    hook.unmount();
+    for (const source of sources) source.close();
+    mock.timers.reset();
+    page.visibilityState = "visible";
+  };
+  return { hook, server, sources, flush, texts, append, emit, release, teardown };
+}
+
+test("回到前台追加离开期间新增的一条扩展消息，不重读整页", async () => {
+  const env = await setup();
+  try {
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    const fullReads = env.server.reads.full;
+
+    env.append(["c1", custom("Build finished")]);
+    setVisibility("hidden");
+    assert.equal(env.server.reads.tail, 0, "隐藏时不读");
+    setVisibility("visible");
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["three", "four", "Build finished"]);
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4", "c1"]);
+    assert.equal(env.server.reads.full, fullReads, "锚点仍在尾页时只追加新增部分");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("顶栏「刷新」走同一条补读：不等切后台也能拉到新消息", async () => {
+  const env = await setup();
+  try {
+    assert.deepEqual(env.texts(), ["three", "four"]);
+
+    env.append(["e5", user("five")], ["e6", assistant("six")]);
+    // 按钮等到读取真正结束才收尾（Promise 结果就是「读完了」）。
+    await env.hook.result.refreshSession();
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["five", "six"]);
+    assert.deepEqual(env.hook.result.entryIds, ["e5", "e6"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("回到前台重读离开期间追加的多条消息", async () => {
+  const env = await setup();
+  try {
+    assert.deepEqual(env.texts(), ["three", "four"]);
+
+    env.append(["e5", user("five")], ["e6", assistant("six")]);
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["five", "six"], "尾页就是最新的一页");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("内容没变时不提交，已翻出的历史窗口保持原样", async () => {
+  const env = await setup();
+  try {
+    await env.hook.result.loadEarlierMessages();
+    await env.flush();
+    assert.deepEqual(env.texts(), ["one", "two", "three", "four"]);
+    const before = env.hook.result.messages;
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+
+    assert.equal(env.hook.result.messages, before, "同一份消息数组");
+    assert.deepEqual(env.texts(), ["one", "two", "three", "four"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("服务端在离开期间自己开了一轮：接回消息与订阅", async () => {
+  const env = await setup();
+  try {
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    const streamCount = env.sources.length;
+    // 息屏期间系统回收了这条连接：连接状态已经不是打开。
+    env.sources.at(-1).close();
+
+    env.server.busy = true;
+    env.append(["e5", user("five")]);
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+
+    assert.equal(env.hook.result.agentRunning, true, "界面重新接管这一轮");
+    assert.equal(env.sources.length, streamCount + 1, "重新订阅会话事件流");
+    assert.deepEqual(env.texts(), ["three", "four", "five"], "接管后补上离开期间的消息，并保留已加载的窗口");
+    assert.equal(env.hook.result.entryIds.at(-1), "e5");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("客户端仍认为运行中时，回到前台补齐冻结期间完成的轮次", async () => {
+  const env = await setup();
+  try {
+    // 息屏前这一轮已经跑起来了（界面在等模型），连接随后失效。
+    await env.emit({ type: "agent_start" });
+    assert.equal(env.hook.result.agentRunning, true);
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    env.sources.at(-1).close();
+
+    // 后台期间服务端完成了工具轮次与回复，这些事件页面一条都没收到。
+    env.server.busy = true;
+    env.append(["e5", assistant("five")], ["e6", assistant("six")]);
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["three", "four", "five", "six"], "漏掉的记录被补上，不是只更新运行状态");
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4", "e5", "e6"]);
+    assert.equal(env.hook.result.agentRunning, true);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("迟到的整页快照不覆盖读取期间落地的实时消息", async () => {
+  const env = await setup({ tailWindow: 2 });
+  try {
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    env.server.busy = true;
+    env.append(["e5", user("five")], ["e6", assistant("six")]);
+    // 尾页只到 e6：锚点 e4 不在里面，补读只能整页重读。
+    env.server.hold.add("full");
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.equal(env.server.held.length, 1, "整页重读已经发出");
+    assert.deepEqual(env.texts(), ["three", "four"], "快照还没回来");
+
+    // 读取还在路上时，事件流先送来一条已经落库的回复。
+    env.append(["e7", assistant("seven")]);
+    await env.emit({ type: "message_end", message: assistant("seven") });
+    assert.deepEqual(env.texts(), ["three", "four", "seven"]);
+
+    // 旧快照（e5、e6）晚到：不能整页替换掉刚到的 seven，而是重读一次。
+    env.server.hold.clear();
+    await env.release("full");
+    mock.timers.tick(200);
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["six", "seven"], "重读后的窗口含最新记录，且没有把 seven 冲掉");
+    assert.deepEqual(env.hook.result.entryIds, ["e6", "e7"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("回到页面时网络还没通：联网后补上那次没读成的消息", async () => {
+  const env = await setup();
+  try {
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    env.server.online = false;
+    env.append(["e5", user("five")], ["e6", assistant("six")]);
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four"], "断网时读不到就停在原处");
+
+    env.server.online = true;
+    goOnline();
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["five", "six"], "联网后补上离开期间的新消息");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("补读先带进界面的记录，迟到的 message_end 不再追加一遍", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    // 冻结期间这条回复写完了，但页面只收到开头，收尾事件还在缓冲里。
+    const missed = assistant("five");
+    env.append(["e5", missed]);
+    // 流式快照就是同一条消息的未完成版（时间戳相同）。
+    await env.emit({ type: "message_start", message: { ...missed, content: [{ type: "text", text: "fi" }] } });
+    assert.ok(env.hook.result.streamingStore.getState().streamingMessage, "界面上还挂着流式气泡");
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "five"], "补读先把它带进界面");
+
+    // 恢复后这条已经过时的事件才送到：不能再追加一次，但流式气泡要收尾。
+    await env.emit({ type: "message_end", message: missed });
+    assert.deepEqual(env.texts(), ["three", "four", "five"], "没有重复");
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4", "e5"]);
+    assert.equal(env.hook.result.streamingStore.getState().streamingMessage, null, "流式气泡已收尾");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("首屏补页期间落地的实时消息不会被补页的合并视图覆盖", async () => {
+  const env = await setup({ tailWindow: 2 });
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    // 分支尾部是一串过程记录：首屏一页没有可见消息，加载会自动往前补页。
+    env.append(["m1", null], ["m2", null]);
+    env.server.hold.add("page");
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.equal(env.server.held.length, 1, "补页请求已经发出");
+
+    // 补页还在路上时，事件流先送来一条已经落库的回复。
+    const live = assistant("seven");
+    env.append(["e7", live]);
+    await env.emit({ type: "message_end", message: live });
+    assert.deepEqual(env.texts(), ["seven"]);
+
+    // 合并后的旧视图晚到：不能把刚到的回复换掉，而是重读一次。
+    env.server.hold.clear();
+    await env.release("page");
+    mock.timers.tick(200);
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["seven"], "实时消息还在，且只出现一次");
+    assert.deepEqual(env.hook.result.entryIds, ["e7"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("发送中的乐观气泡在服务端还没有这条消息时不会被抹掉", async () => {
+  const env = await setup();
+  try {
+    // 发送请求还挂着：界面上只有这张乐观气泡，服务端文件里还没有这条记录。
+    env.server.hold.add("prompt");
+    env.server.busy = true;
+    const sending = env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"]);
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"], "补读照常提交，气泡接回末尾");
+
+    env.server.hold.clear();
+    await env.release("prompt");
+    await sending;
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"], "发送确认后气泡照常在");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("响应还没回来但服务端早已落库：补读照常提交，不漏中间消息也不重复", async () => {
+  const env = await setup();
+  try {
+    // 提交响应被挂起（弱网常见），服务端其实早已受理并继续跑。
+    env.server.hold.add("prompt");
+    env.server.busy = true;
+    const sending = env.hook.result.handleSend("hello");
+    await env.flush();
+    env.append(["e5", user("hello")], ["e6", assistant("six")]);
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["hello", "six"], "按位置认出它已落库，中间的消息也补上了");
+    assert.deepEqual(env.hook.result.entryIds, ["e5", "e6"]);
+
+    // 响应回来之后也不能再冒出一条重复的乐观气泡。
+    env.server.hold.clear();
+    await env.release("prompt");
+    await sending;
+    await env.flush();
+    assert.deepEqual(env.texts(), ["hello", "six"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("补读带进完整回复后，冻结前的半截流式气泡要收尾", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    // 息屏前这条回复正在输出，页面只收到开头；断线期间它写完了，服务端在等工具。
+    const reply = assistant("five");
+    env.append(["e5", reply]);
+    await env.emit({ type: "message_start", message: { ...reply, content: [{ type: "text", text: "fi" }] } });
+    assert.ok(env.hook.result.streamingStore.getState().streamingMessage);
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+
+    // 结束事件不会重放（真正断线重连只重放当前流式快照），补读必须自己收尾。
+    assert.deepEqual(env.texts(), ["three", "four", "five"]);
+    assert.equal(env.hook.result.streamingStore.getState().streamingMessage, null, "旧的半截气泡已清掉");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("回查在途时的第二次刷新不会把气泡弄丢", async () => {
+  const env = await setup();
+  try {
+    env.server.hold.add("prompt");
+    const sending = env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"]);
+
+    // 断线期间又写了四条，服务端还在跑：第一次补读整页重读后越过锚点，触发回查。
+    env.append(
+      ["e5", assistant("five")], ["e6", assistant("six")],
+      ["e7", assistant("seven")], ["e8", assistant("eight")],
+    );
+    env.server.busy = true;
+    env.server.hold.add("page");
+    void env.hook.result.refreshSession();
+    await env.flush();
+    assert.ok(env.server.held.some((held) => held.kind === "page"), "第一次回查在途");
+
+    // 第一次的整页提交已经把气泡清掉；实时消息再落一条，第二次补读就会走整页重读。
+    await env.emit({ type: "message_end", message: assistant("live nine") });
+    assert.notEqual(env.hook.result.messages.length, env.hook.result.entryIds.length, "视图与 entryId 不齐");
+
+    env.server.hold.add("full");
+    void env.hook.result.refreshSession();
+    await env.flush();
+
+    // 先让第一次的回查返回（它会把气泡接回来），再放行第二次的整页提交。
+    await env.release("page");
+    await env.flush();
+    assert.ok(env.server.held.some((held) => held.kind === "full"), "第二次整页读取还在途");
+    await env.release("full");
+    await env.flush();
+
+    assert.equal(env.texts().filter((text) => text === "hello").length, 1, "气泡没有丢，也没有重复");
+
+    env.server.hold.clear();
+    await env.release("prompt");
+    await sending;
+  } finally {
+    env.server.hold.clear();
+    env.teardown();
+  }
+});
+
+test("重试等待期间换了发送：旧读取不再提交，新气泡留着", async () => {
+  const env = await setup();
+  try {
+    // A 发送挂起，界面上是 A 的气泡；随后这一轮真的跑起来了。
+    env.server.hold.add("prompt");
+    const a = env.hook.result.handleSend("hello A");
+    await env.flush();
+    await env.emit({ type: "agent_start" });
+
+    // 断线期间文件里多了四条：运行中的补读要整页重读（气泡让视图与 entryId 不齐）。
+    env.append(
+      ["e5", assistant("five")], ["e6", assistant("six")],
+      ["e7", assistant("seven")], ["e8", assistant("eight")],
+    );
+    env.server.hold.add("full");
+    void env.hook.result.refreshSession();
+    await env.flush();
+    assert.ok(env.server.held.some((held) => held.kind === "full"), "整页读取在途");
+
+    // 读取期间又开了一轮：这次快照作废（stale），隔 150ms 重试。
+    await env.emit({ type: "agent_start" });
+    await env.release("full");
+    await env.flush();
+
+    // 重试等待期间：A 失败，用户改发 B（也还没落库）。
+    env.server.failPrompt = true;
+    env.server.hold.clear();
+    await env.release("prompt");
+    await a;
+    await env.flush();
+    assert.equal(env.texts().includes("hello A"), false, "A 的气泡已经撤掉");
+
+    env.server.failPrompt = false;
+    env.server.hold.add("prompt");
+    const b = env.hook.result.handleSend("hello B");
+    await env.flush();
+    assert.equal(env.texts().at(-1), "hello B");
+
+    // 重试从这里开始：它捕获的是 A 的气泡，不能把 B 盖掉，也不能把 A 接回来。
+    mock.timers.tick(150);
+    await env.flush();
+    assert.equal(env.texts().at(-1), "hello B", "界面仍然是新那一次发送");
+    assert.equal(env.texts().filter((text) => String(text).startsWith("hello")).length, 1);
+
+    env.server.hold.clear();
+    await env.release("prompt");
+    await b;
+  } finally {
+    env.server.hold.clear();
+    env.teardown();
+  }
+});
+
+test("旧回查返回时不认领同一段文字的新一次发送", async () => {
+  const env = await setup();
+  try {
+    // 第一次发送被挂起，随后失败。
+    env.server.failPrompt = true;
+    env.server.hold.add("prompt");
+    const first = env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"]);
+
+    env.append(
+      ["e5", assistant("five")], ["e6", assistant("six")],
+      ["e7", assistant("seven")], ["e8", assistant("eight")],
+    );
+    // 空闲补读也会整页重读并越过锚点（这里不让服务端 busy：发送失败后要能再发一次）。
+    env.server.hold.add("page");
+    void env.hook.result.refreshSession();
+    await env.flush();
+    assert.ok(env.server.held.some((held) => held.kind === "page"), "回查在途");
+
+    await env.release("prompt");
+    await first;
+    await env.flush();
+
+    // 用户又发了同一段文字：正文键相同，但这是另一次发送。
+    env.server.failPrompt = false;
+    env.server.hold.add("prompt");
+    const second = env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.equal(env.texts().filter((text) => text === "hello").length, 1, "界面上只有新那张气泡");
+
+    // 旧回查这时才返回：它属于上一次发送，不能动这一次的气泡。
+    await env.release("page");
+    await env.flush();
+    assert.equal(env.texts().filter((text) => text === "hello").length, 1, "旧回查不许再插一遍，也不许清掉新标记");
+
+    env.server.hold.clear();
+    await env.release("prompt");
+    await second;
+  } finally {
+    env.server.hold.clear();
+    env.teardown();
+  }
+});
+
+test("回查还没回来时消息已送达：不再把乐观气泡插一遍", async () => {
+  const env = await setup();
+  try {
+    // 发送请求挂着：界面上只有这张气泡，文件里还没有这条记录。
+    env.server.hold.add("prompt");
+    const sending = env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"]);
+
+    // 服务端接着往下跑，断线期间又写了四条：补读先按运行中接管，整页重读那页已经越过锚点，
+    // 还得再往前回查。
+    env.append(
+      ["e5", assistant("five")], ["e6", assistant("six")],
+      ["e7", assistant("seven")], ["e8", assistant("eight")],
+    );
+    env.server.busy = true;
+    env.server.hold.add("page");
+    void env.hook.result.refreshSession();
+    await env.flush();
+    assert.ok(env.server.held.some((held) => held.kind === "page"), "回查在途");
+
+    // 回查期间用户消息送达：标记被收掉，正式消息已经追加。
+    const delivered = user("hello");
+    env.append(["e9", delivered]);
+    await env.emit({ type: "message_end", message: { role: "user", content: "hello", timestamp: delivered.timestamp } });
+
+    await env.release("page");
+    await env.flush();
+    assert.equal(env.texts().filter((text) => text === "hello").length, 1, "同一条输入只留一份");
+
+    env.server.hold.clear();
+    await env.release("prompt");
+    await sending;
+    await env.flush();
+    assert.equal(env.texts().filter((text) => text === "hello").length, 1);
+  } finally {
+    env.server.hold.clear();
+    env.teardown();
+  }
+});
+
+test("空会话里发送挂起时补读，气泡不会被当成已落库抹掉", async () => {
+  // 已保存但还没有任何消息的会话（例如空分叉）：读取前窗口一个 entryId 都没有。
+  const env = await setup({ entries: [] });
+  try {
+    assert.deepEqual(env.texts(), []);
+
+    env.server.hold.add("prompt");
+    env.server.busy = true;
+    const sending = env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["hello"]);
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    // 空页已经到分支起点：没有用户消息就是还没落库，气泡得接回来。
+    assert.deepEqual(env.texts(), ["hello"]);
+
+    // 服务端受理之后，气泡被真正落库的那条替换。
+    env.server.hold.clear();
+    await env.release("prompt");
+    env.append(["e1", user("hello")]);
+    await env.emit({ type: "message_end", message: { role: "user", content: "hello", timestamp: 9001 } });
+    await sending;
+    await env.flush();
+    assert.deepEqual(env.texts(), ["hello"]);
+  } finally {
+    env.server.hold.clear();
+    env.teardown();
+  }
+});
+
+test("发送挂起期间连续两次补读，乐观气泡都还在", async () => {
+  const env = await setup();
+  try {
+    env.server.hold.add("prompt");
+    env.server.busy = true;
+    const sending = env.hook.result.handleSend("hello");
+    await env.flush();
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"]);
+
+    // 整页提交会清掉气泡本体：第一次接回时必须把它写回去，否则第二次补读再接不回。
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"], "第二次补读也保住了气泡");
+
+    env.server.hold.clear();
+    await env.release("prompt");
+    await sending;
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("补读之后迟到的 agent_start 不会让同一条 message_end 再追加一遍", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    const reply = assistant("five");
+    env.append(["e5", reply]);
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "five"]);
+
+    // 自动重试或断线缓冲会让已经跑起来的一轮再收到一个 `agent_start`：它属于同一轮，
+    // 不能把补读刚建立起来的去重记录清掉。
+    await env.emit({ type: "agent_start" });
+    await env.emit({ type: "message_end", message: reply });
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["three", "four", "five"], "不再追加一遍");
+    assert.equal(env.hook.result.messages.length, env.hook.result.entryIds.length, "视图仍然对齐");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("补读进行中再点刷新：等排队的那一轮也读完才返回", async () => {
+  const env = await setup();
+  try {
+    // 客户端认为这一轮还在跑：补读读一整页（尾部 50 条），锚点还在页里就只追加。
+    await env.emit({ type: "agent_start" });
+    env.append(["e5", assistant("five")]);
+    env.server.hold.add("tail");
+    const first = env.hook.result.refreshSession();
+    await settle();
+    assert.equal(env.server.held.length, 1, "第一次补读卡在尾部读取上");
+
+    let secondDone = false;
+    const second = env.hook.result.refreshSession().then(() => { secondDone = true; });
+    await settle();
+    assert.equal(secondDone, false, "排队的这一轮还没开始读，不能先收尾");
+
+    await env.release("tail");
+    assert.equal(secondDone, false, "排队的那一轮还在读");
+    await env.release("tail");
+
+    await first;
+    await second;
+    assert.equal(secondDone, true);
+    assert.deepEqual(env.texts(), ["three", "four", "five"]);
+  } finally {
+    env.server.hold.clear();
+    env.teardown();
+  }
+});
+
+test("发送成功但漏收了用户消息的 message_end：恢复时照常补读，乐观气泡不再挡路", async () => {
+  const env = await setup();
+  try {
+    env.server.busy = true;
+    // POST 成功，服务端已经落库并继续跑；页面只发出去了这条消息，没有收到它的 message_end。
+    const sent = user("hello");
+    await env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"]);
+    env.append(["e5", sent], ["e6", assistant("six")]);
+    assert.ok(!env.hook.result.entryIds.includes("e5"), "这条用户消息的落库确认没送到");
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["hello", "six"], "补读认出它早已落库，中间的消息也补上了");
+    assert.deepEqual(env.hook.result.entryIds, ["e5", "e6"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("补读之后同类型同正文的新自定义记录照常显示", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    // 冻结期间写好的扩展消息，它的重放还没送达。
+    const first = custom("Build finished");
+    env.append(["c1", first]);
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "Build finished"]);
+
+    // 同一轮里又来一条类型和正文都一样、记录不同的新消息：不能被当成重复吞掉。
+    const second = custom("Build finished");
+    env.append(["c2", second]);
+    await env.emit({ type: "message_end", message: second });
+    assert.deepEqual(env.texts(), ["three", "four", "Build finished", "Build finished"]);
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4", "c1", "c2"], "新记录从持久化历史补齐");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("用户消息被后台记录挤出尾页后，恢复仍然补读", async () => {
+  const env = await setup();
+  try {
+    env.server.busy = true;
+    // POST 成功、服务端已落库；它的 message_end 没送到。
+    const sent = user("hello");
+    await env.hook.result.handleSend("hello");
+    await env.flush();
+    // 后台跑了很久：这条用户消息已经被挤出一页 50 条的尾页。
+    env.append(["e5", sent]);
+    for (let index = 0; index < 55; index += 1) {
+      env.append([`t${index}`, assistant(`step ${index}`)]);
+    }
+    assert.ok(!env.hook.result.entryIds.includes("e5"), "落库确认没送到");
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["step 53", "step 54"], "补读照常提交到最新一页，没有被过期标记挡住");
+    assert.deepEqual(env.hook.result.entryIds, ["t53", "t54"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("连续两次补读后，第一次的记录仍能拦住迟到的事件", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+
+    const first = assistant("five");
+    env.append(["e5", first]);
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "five"]);
+
+    // 第一条的事件还没送到，又回了一次前台：这次补进 e6。
+    const second = assistant("six");
+    env.append(["e6", second]);
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "five", "six"]);
+
+    // 现在 e5 的 message_end 才到：它在第一次补读时已经进过界面，不能再追加一遍。
+    await env.emit({ type: "message_end", message: first });
+    assert.deepEqual(env.texts(), ["three", "four", "five", "six"], "没有重复");
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4", "e5", "e6"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("发送的内容在历史里被展开或换成 URL 时，恢复照样补读", async () => {
+  const env = await setup();
+  try {
+    env.server.busy = true;
+    await env.hook.result.handleSend("hello");
+    await env.flush();
+    // 服务端展开成了别的内容（`/skill:` / 提示模板），带图时图片也会换成 URL：
+    // 正文与发送时不一致，但这条消息确实已经落库。
+    env.append(["e5", user("EXPANDED: hello")], ["e6", assistant("six")]);
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["EXPANDED: hello", "six"], "按位置判定已落库，补读没有被挡住");
+    assert.deepEqual(env.hook.result.entryIds, ["e5", "e6"]);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("补读带进的自定义消息，其迟到事件（时间戳不同）不再重复显示", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    // 排队投递的自定义消息：事件里是创建时间，文件里是落盘时间，两者不同。
+    const written = custom("Build finished");
+    env.append(["c1", written]);
+
+    setVisibility("hidden");
+    setVisibility("visible");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "Build finished"]);
+
+    // 缓冲中的事件现在才到，携带的是原来的时间戳。
+    const delivered = { ...written, timestamp: written.timestamp + 5 };
+    await env.emit({ type: "message_end", message: delivered });
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["three", "four", "Build finished"], "没有重复");
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4", "c1"]);
+  } finally {
+    env.teardown();
+  }
+});

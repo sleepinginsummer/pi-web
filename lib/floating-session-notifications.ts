@@ -1,8 +1,12 @@
+import type { SessionNotificationTone } from "./session-notifications";
+
 export interface FloatingSessionNotification {
   sessionId: string;
   title: string;
   body: string;
   folderName?: string;
+  /** 左侧色条：`attention` 是正在等用户回答的那类。 */
+  tone?: SessionNotificationTone;
   url: string;
 }
 

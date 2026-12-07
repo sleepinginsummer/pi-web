@@ -111,3 +111,11 @@ test("AppShell only orchestrates the shared system and in-app notification contr
   assert.doesNotMatch(chatWindowSource, /useCompletionNotification\(\)/);
   assert.doesNotMatch(hookSource, /pi-notification-setting-change/);
 });
+
+test("站内通知带上「待回复」色条标记，系统通知不受影响", () => {
+  assert.match(hookSource, /tone: policy\.tone/);
+  assert.match(floatingNotificationsSource, /tone: intent\.tone/);
+  // 系统通知（Notification API）没有色条这一说，投递参数里不该出现它。
+  const systemOptions = hookSource.slice(hookSource.indexOf("const notificationOptions"), hookSource.indexOf("try {", hookSource.indexOf("const notificationOptions")));
+  assert.doesNotMatch(systemOptions, /tone/);
+});

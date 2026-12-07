@@ -23,7 +23,22 @@ test("keeps the system theme subscription mounted at the app root", () => {
 });
 
 test("keeps session switches together after the core actions", () => {
-  assert.match(topBarSource, /showLabel=\{stacked\}[\s\S]*?<ShadowSessionToggle[\s\S]*?<SystemPromptAddonToggle/);
+  assert.match(topBarSource, /<DebugTopBarButton[\s\S]*?<ShadowSessionToggle[\s\S]*?<SystemPromptAddonToggle/);
+});
+
+test("移动端把智能体收进「更多」，主行留给刷新", () => {
+  // 主行不再有智能体按钮，它作为普通菜单行出现在 stacked 列表里（图标 + 文字）。
+  const primary = topBarSource.match(/className="mobile-top-bar-primary"[\s\S]*?className="mobile-top-bar-more"/)?.[0] ?? "";
+  assert.ok(primary.length > 0, "找到移动端主行");
+  assert.doesNotMatch(primary, /<AgentsButton/, "智能体不在主行");
+  assert.match(primary, /<RefreshTopBarButton mobile/, "刷新占原来的智能体位置");
+  assert.doesNotMatch(topBarSource, /hideAgents/, "菜单不再屏蔽智能体");
+});
+
+test("顶栏刷新接到聊天自己的重读，而不是重新挂载", () => {
+  assert.match(appShellSource, /onRefresh: handleSessionRefresh,/);
+  assert.match(appShellSource, /onSessionRefreshChange=\{handleSessionRefreshChange\}/);
+  assert.match(appShellSource, /sessionRefreshRef\.current\?\.\(\) \?\? Promise\.resolve\(\)/);
 });
 
 test("only renders optional Agents and branch actions when available", () => {

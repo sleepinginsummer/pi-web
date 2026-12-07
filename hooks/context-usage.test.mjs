@@ -119,6 +119,8 @@ test("only completed assistant messages trigger an immediate usage read", () => 
     script.runInNewContext({
       event: { type: "message_end", message: { role, content: [] } },
       agentRunningRef: { current: true }, sessionIdRef: { current: "a" }, optimisticUserMessageKeyRef: { current: null }, liveMessageSeqRef: { current: 0 },
+      // 回到前台补读的去重记录：这些用例里为空，message_end 一律照常处理。
+      resyncedMessagesRef: { current: [] }, sameResyncedMessage: () => false,
       optimisticUserMessageRef: { current: null }, deliveredUserMessageRef: { current: null },
       isSystemMessageEvent: (event) => event.message.role === "system",
       flushStreamDeltas() {}, isNew: false, completedDetachedSubagentIds: () => [],

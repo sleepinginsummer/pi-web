@@ -66,6 +66,15 @@ export type AttentionEvent =
       body: string;
     };
 
+/**
+ * 这条交互通知是不是「在等用户回答」：ask（问卷）、dialog（对话框）、custom（扩展自定义界面）
+ * 都卡着一轮运行，用户不回答它就不动；`notify` 只是 Leader 的汇报，不阻塞任何东西。
+ * 通知的黄色色条按它决定（`tone: "attention"`）。
+ */
+export function attentionNeedsReply(kind: AttentionEvent["kind"]): boolean {
+  return kind !== "notify";
+}
+
 type AttentionEventListener = (event: AttentionEvent) => void;
 
 declare global {

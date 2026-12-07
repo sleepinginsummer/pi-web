@@ -33,7 +33,11 @@ export function FloatingSessionNotifications({
       aria-relevant="additions text"
     >
       {notifications.map((notification) => (
-        <article className={styles.notification} key={notification.sessionId}>
+        <article
+          className={styles.notification}
+          data-tone={notification.tone === "attention" ? "attention" : undefined}
+          key={notification.sessionId}
+        >
           <button
             type="button"
             className={styles.contentButton}

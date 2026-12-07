@@ -93,7 +93,7 @@ import {
 } from "@/lib/session-load-client";
 import { backfillFirstPage, mergeOlderPage, sameSessionView } from "@/lib/first-page-backfill";
 import { LatestContextLoader } from "@/lib/latest-context-loader";
-import { createIdleMessageReads, entriesAfter, mergeBranchTailEntryIds } from "@/lib/idle-message-read";
+import { createIdleMessageReads, entriesAfter, mergeBranchTailEntryIds, type IdleMessageReadRequest } from "@/lib/idle-message-read";
 import { SessionContextRefreshScheduler } from "@/lib/session-context-refresh-scheduler";
 import { ShadowLifecycleCoordinator } from "@/lib/shadow-lifecycle";
 import { useShadowSessionSetting } from "@/hooks/useShadowSessionSetting";
@@ -110,6 +110,15 @@ function settingsLevelRevision(control: PendingNewSessionControl | null): number
 }
 
 const SESSION_CONTEXT_PAGE_SIZE = 50;
+/**
+ * 回到前台的补读发现「读取期间又落了一条实时消息」时，隔一小会儿再重读一次：
+ * 那一刻的整页快照已经旧了，但下一份通常就能对齐（流式段落之间没有 message_end）。
+ */
+const IDLE_READ_LIVE_RETRY_MS = 150;
+/** 回到前台补读提交后要记住多少条最近消息：事件流重放时靠它们认出「已经显示过」。 */
+const RESYNC_DEDUPE_LIMIT = 50;
+/** 乐观消息的判断被整页翻过去时，最多往前回查几页（每页 SESSION_CONTEXT_PAGE_SIZE 条）。 */
+const OPTIMISTIC_PROMPT_LOOKBACK_PAGES = 2;
 /** 单页历史的期限：服务端卡住时不能让顶部一直停在「加载中」，超时按失败处理，按钮可重试。 */
 const EARLIER_PAGE_TIMEOUT_MS = 30_000;
 
@@ -302,6 +311,53 @@ function pendingDetachedSubagentIds(messages: AgentMessage[]): Set<string> {
     for (const agentId of completedDetachedSubagentIds(message)) pending.delete(agentId);
   }
   return pending;
+}
+
+/**
+ * 同一条记录从事件流和上下文快照两条路回来时的身份比较。
+ *
+ * 回到前台的补读可能先把页面冻结期间写好的记录带进界面，随后事件流才把它重放一遍；
+ * 这时要认出「已经显示过」。和 `carryMessageKeys` 的对齐规则不同，这里判的是同一条已落库的
+ * 记录，所以用户消息也要比时间戳：同一轮里连发两次一样的文字不能被当成重复。
+ *
+ * 只用于运行中还会实时追加的用户/助手/工具结果消息。自定义消息的 `timestamp` 在事件里是
+ * 创建时间、在文件里是落盘时间，两条路没有共同身份，所以它一律从历史补齐（见 message_end）。
+ */
+function sameResyncedMessage(live: AgentMessage, committed: AgentMessage): boolean {
+  if (live.role !== committed.role) return false;
+  if (live.role === "toolResult") {
+    return (live as ToolResultMessage).toolCallId === (committed as ToolResultMessage).toolCallId;
+  }
+  return live.timestamp === committed.timestamp;
+}
+
+/**
+ * 补读页里能不能确认：发送时那张乐观气泡对应的用户消息已经落库。
+ *
+ * 只按位置判断，不比对内容：带图片的输入在历史里会被换成 URL、`/skill:` 与提示模板会被服务端
+ * 展开，正文本来就对不上；拿内容去比会把「已落库」判成「没落库」，从此挡住整次补读。
+ *
+ * `landed`：窗口锚点之后已经有用户消息（发送的那条，或同一轮里更早投递的一条）。
+ * `missing`：锚点还在本页、其后没有任何用户消息——这几页连起来一直查到分支末端，说明它确实
+ * 还没写进文件。
+ * `unknown`：本页已经翻过锚点，需要再往前回查才能判断（不能当成没落库）。
+ *
+ * 没有锚点（界面还没有任何 entryId）时，只有「这页已经到分支起点」才算扫描完整：空会话、
+ * 只有系统条目的会话都属于这种，没有用户消息就是真的没落库，不能按「翻过锚点」处理，
+ * 否则刚发出去的气泡会在补读提交后凭空消失。
+ */
+function optimisticPromptIn(
+  snapshot: { messages: readonly AgentMessage[]; entryIds: readonly string[]; hasMore?: boolean },
+  anchor: string | null,
+): "landed" | "missing" | "unknown" {
+  const anchorIndex = anchor == null ? -1 : snapshot.entryIds.indexOf(anchor);
+  // 分支摘要也渲染成 user 消息（synthetic 标记），那不是一次发送。
+  const landed = snapshot.messages.some((message, index) => message.role === "user"
+    && !(message as { synthetic?: unknown }).synthetic
+    && (anchorIndex < 0 || index > anchorIndex));
+  if (landed) return "landed";
+  if (anchorIndex >= 0) return "missing";
+  return anchor == null && snapshot.hasMore !== true ? "missing" : "unknown";
 }
 
 function deriveDetachedSubagentStatuses(messages: AgentMessage[]): DetachedSubagentStatus[] {
@@ -687,6 +743,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const entryIdsRef = useRef(entryIds);
   // 仅由发送、主运行与流式追加新消息推进，用于区分历史前插分页，防止迟到的首屏校验覆盖新消息。
   const liveMessageSeqRef = useRef(0);
+  // 回到前台的补读带进界面的最近若干条消息。页面冻结期间已经发出的 message_end 会在恢复后
+  // 才送达，它们对应的记录可能已经在窗口里（同一轮结束时清空）。
+  const resyncedMessagesRef = useRef<readonly AgentMessage[]>([]);
   // 运行中追加的消息没有 entry id；重读文件时把它们的 key 交给同位置的 entry（lib/message-keys.ts），避免整轮消息重挂载。
   const [messageKeyAliases, setMessageKeyAliases] = useState<ReadonlyMap<string, string>>(() => new Map());
   // Entry ids of user messages sent during the run, for their "New session" only (withLiveUserEntryId()).
@@ -1048,6 +1107,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const promptRunIdRef = useRef(0);
   const optimisticUserMessageKeyRef = useRef<string | null>(null);
   const optimisticUserMessageRef = useRef<AgentMessage | null>(null);
+  // 每次发送一个代号：`optimisticUserMessageKeyRef` 只由正文和图片算出，同一段文字再发一次
+  // 键是相等的，回查不能靠它认出「还是那一次发送」。
+  const optimisticSendTokenRef = useRef(0);
   // The last user message_end shown, until the wrapper's user_message_entry names its entry.
   const deliveredUserMessageRef = useRef<DeliveredUserMessage | null>(null);
   // 流式期间本地已收齐的消息条数（在 message_end 的 setMessages updater 内同步），
@@ -1692,8 +1754,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     showLoading = false,
     includeState = false,
     // `reloadedAfterRewrite` 只在内部用：补页发现文件被重写时重读一次首屏，避免无限重读。
-    options: { preserveScroll?: boolean; validateView?: boolean; focusCompaction?: boolean; reloadedAfterRewrite?: boolean } = {},
-  ) => {
+    // `guardLiveMessages` 也只在内部用：读取期间有实时消息先落到界面时放弃这次提交（结果带
+    // `stale`），调用方据此重读，而不是拿旧整页把刚追加的消息替换掉。
+    options: { preserveScroll?: boolean; validateView?: boolean; focusCompaction?: boolean; reloadedAfterRewrite?: boolean; guardLiveMessages?: boolean; guardSendToken?: number } = {},
+  ): Promise<{ loaded: boolean; agentState: AgentRuntimeSnapshot | null; runtimeRead: RuntimeRead | null; stale?: boolean }> => {
+    const liveSeqAtStart = liveMessageSeqRef.current;
+    let liveGuardRefused = false;
     const performancePrefix = `pi-session:${sid}`;
     if (showLoading) {
       performance.clearMarks(`${performancePrefix}:request`);
@@ -1777,6 +1843,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (sessionIdRef.current !== sid) return false;
           // 乐观首屏后若发生发送、主运行或流式新消息，丢弃迟到的旧校验；历史前插分页不递增该代次，仍继续核对版本。
           if (optimisticPainted && liveMessageSeqRef.current !== optimisticPainted.liveSeq) return false;
+          // 回到前台的补读：快照与实时消息的顺序无从得知，读取期间有消息先到就不再整页替换，
+          // 交给调用方重读（提交已经被 LatestContextLoader 的最新性检查保护，这里补的是内容新旧）。
+          if (options.guardLiveMessages && liveMessageSeqRef.current !== liveSeqAtStart) {
+            liveGuardRefused = true;
+            return false;
+          }
+          // 期间用户又发了一条（上一次发送失败后重发同样算）：这次读取捕获的气泡属于上一次
+          // 发送，整页提交会把新那张一起盖掉。放弃提交，界面交给排队的补读。
+          if (options.guardSendToken !== undefined && optimisticSendTokenRef.current !== options.guardSendToken) {
+            liveGuardRefused = true;
+            return false;
+          }
           if (loaded.kind === "missing") {
             if (showLoading) {
               setContextModel(null);
@@ -1838,7 +1916,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           committedSnapshot = loaded.snapshot;
           return loaded;
       });
-      if (!contextResult.committed || !contextResult.value) return { loaded: false, agentState: null, runtimeRead: null };
+      if (!contextResult.committed || !contextResult.value) {
+        return { loaded: false, agentState: null, runtimeRead: null, ...(liveGuardRefused ? { stale: true } : {}) };
+      }
       // 首屏一页可能全是过程记录（见 lib/session-page-budget.ts）：补几页再交给界面，
       // 否则打开会话看到的是空白。翻页只看服务端响应：游标、有没有消息都来自刚拿到的页，
       // 不读 ref 或 state —— 它们在同一个异步续体里可能还是上一帧、甚至上一个会话的值。
@@ -1875,6 +1955,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         },
         commit: (page) => {
           if (sessionIdRef.current !== sid) return false;
+          // 补页是两次独立请求：期间已经有实时消息落到界面时，这份合并视图同样过期。
+          if (options.guardLiveMessages && liveMessageSeqRef.current !== liveSeqAtStart) {
+            liveGuardRefused = true;
+            return false;
+          }
           // 合并时只取旧页的消息、entryId 和游标；模型/思考强度/版本继承自首屏那页，
           // 否则会话尾部改过的设置会被「从 before 往上算」的旧值覆盖。
           // 在 latestSnapshot 上累加：以后补页条件放宽到「已有消息也继续翻」时不会丢中间页。
@@ -1893,6 +1978,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           return loadSession(sid, showLoading, includeState, { ...options, reloadedAfterRewrite: true });
         }
       }
+      // 补页被实时消息挡下：首屏已经提交，但这张更宽的视图已经过期，交给调用方重读。
+      if (liveGuardRefused) return { loaded: false, agentState: null, runtimeRead: null, stale: true };
       if (showLoading) {
         performance.clearMarks(`${performancePrefix}:data`);
         performance.mark(`${performancePrefix}:data`);
@@ -2866,6 +2953,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     backfillRequestRef.current.controller?.abort();
     backfillRequestRef.current.generation += 1;
     if (!agentRunningRef.current) {
+      // 只有真的开始一轮新的本地运行才丢掉补读的去重记录。运行中迟到的 `agent_start`
+      // （自动重试、断线后缓冲的事件）属于同一轮：清了记录，补读已经带进界面的那些消息
+      // 会跟着自己的 `message_end` 再追加一遍，`messages` 与 `entryIds` 还会错开。
+      resyncedMessagesRef.current = [];
       const sid = sessionIdRef.current;
       if (sid) clearManualStopNotificationSuppression(sid);
       resetStreamDeltas();
@@ -2887,6 +2978,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
     // 服务端确认 idle 后立即发布完成事件；消息重载不能阻塞声音和系统通知。
     agentRunningRef.current = false;
+    // 这一轮的 message_end 都已送达（连接按序），补读的去重记录留到下一轮只会误判。
+    resyncedMessagesRef.current = [];
     if (sid) scheduleEventStreamClose(sid);
     optimisticUserMessageKeyRef.current = null;
     setAgentRunning(false);
@@ -3019,19 +3112,180 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [agentRunning]);
 
   const idleReadAfterBashRef = useRef<string | null>(null);
-  const readIdleMessages = useCallback(async (sid: string) => {
+  /**
+   * 判断发送后漏收了 message_end 的那条用户消息是否已经落库。
+   *
+   * 运行中的补读只有一页：后台跑了很久时它可能已经翻过发送点，看不到消息不等于没落库，
+   * 所以再往前回查几页（发送点就在那段里）。回查不到就只能按「已落库」处理——宁可让它先
+   * 消失一次（真没落库时落库后会照常出现），也不能让一个过期标记挡住整轮中间的消息。
+   */
+  const promptLandingVerdict = useCallback(async (
+    sid: string,
+    snapshot: Pick<SessionContextSnapshot, "messages" | "entryIds" | "oldestEntryId" | "hasMore">,
+    anchor: string | null,
+  ): Promise<"landed" | "missing" | "unknown"> => {
+    let verdict = optimisticPromptIn(snapshot, anchor);
+    let before: string | null = verdict === "unknown" ? snapshot.oldestEntryId : null;
+    for (let page = 0; verdict === "unknown" && before && page < OPTIMISTIC_PROMPT_LOOKBACK_PAGES; page += 1) {
+      let older: Awaited<ReturnType<typeof fetchSessionContext>>;
+      try {
+        older = await fetchSessionContext(sid, new AbortController().signal, {
+          before,
+          tail: SESSION_CONTEXT_PAGE_SIZE,
+          skipCache: true,
+        });
+      } catch {
+        // 网络不好时不下结论：按「无法判断」走，别让补读卡在这里。
+        break;
+      }
+      if (sessionIdRef.current !== sid) break;
+      if (older.kind !== "loaded") break;
+      verdict = optimisticPromptIn(older.snapshot, anchor);
+      before = older.snapshot.hasMore ? older.snapshot.oldestEntryId : null;
+    }
+    return verdict;
+  }, []);
+  /**
+   * 记下这次补读真正带进窗口的那些记录：随后送达的同一条记录的 message_end 不再追加。
+   * 只记这些（读取前窗口末端之后的），不记整个窗口——窗口里更早的记录早就送过了，
+   * 再按内容相似去认重放，会把同一轮里后来的新记录当成重复吞掉。
+   *
+   * 和已有记录合并而不是替换：上一次补读进来的记录，它对应的事件可能还没送到，
+   * 连续两次恢复（或随后又一次 online）会把那条记录换掉，迟到的事件就重复追加了。
+   * 已经不在窗口里的记录没有保留价值（即使重放也不该贴到窗口末尾），顺手丢掉。
+   */
+  const rememberResyncedMessages = useCallback((messages: readonly AgentMessage[]) => {
+    const stillShown = (candidate: AgentMessage) => messagesRef.current
+      .some((message) => sameResyncedMessage(message, candidate));
+    const merged = resyncedMessagesRef.current.filter(stillShown);
+    for (const message of messages) {
+      if (!merged.some((known) => sameResyncedMessage(message, known))) merged.push(message);
+    }
+    resyncedMessagesRef.current = merged.slice(-RESYNC_DEDUPE_LIMIT);
+  }, []);
+  /**
+   * 补读把一条回复的完整版带进窗口后，冻结前那条半截的流式气泡要收尾。
+   *
+   * 断线重连只重放当前流式快照、不重放已完成消息的 message_end，工具等待期间也没有新的快照
+   * 替换它。按身份只在「窗口里已经有同一条回复」时才清，正在输出的另一条回复不受影响。
+   */
+  const settleResyncedStreaming = useCallback(() => {
+    const streaming = streamingStore.getState().streamingMessage;
+    if (!streaming) return;
+    if (!messagesRef.current.some((message) => sameResyncedMessage(streaming, message))) return;
+    resetStreamDeltas();
+    dispatch({ type: "end" });
+    setAgentPhase({ kind: "waiting_model" });
+  }, [dispatch, resetStreamDeltas, streamingStore]);
+  /**
+   * 提交后处理发送时那张乐观气泡。
+   *
+   * 不能因为「还在等提交响应」就跳过补读：响应可能只是延迟或丢了，服务端早已落库并往下跑，
+   * 跳过一次就再没有入口，整轮中间的消息会一直缺着。所以补读照常提交，提交后再按位置判断：
+   * 窗口里（锚点之后）已经有用户消息就说明它早已落库，收掉标记；没有就把它接回窗口末尾——
+   * 整页替换只认持久化历史，这条消息眼下只有界面这一份。
+   */
+  const restoreOptimisticBubble = useCallback(async (
+    sid: string,
+    anchor: string | null,
+    bubble: AgentMessage | null,
+    sendToken: number,
+  ) => {
+    const key = optimisticUserMessageKeyRef.current;
+    if (key === null) return;
+    // 气泡与代号是在同一次读取开始时一起捕获的：代号变了说明这条气泡属于上一次发送
+    // （A 失败后用户改发 B），此刻界面上的气泡不是它。
+    if (optimisticSendTokenRef.current !== sendToken) return;
+    if (sessionIdRef.current !== sid || !sessionHookMountedRef.current) return;
+    const page = viewSnapshotRef.current.page;
+    const verdict = await promptLandingVerdict(sid, {
+      messages: messagesRef.current,
+      entryIds: entryIdsRef.current,
+      oldestEntryId: page.oldestEntryId,
+      hasMore: page.hasMore,
+    }, anchor);
+    if (sessionIdRef.current !== sid || !sessionHookMountedRef.current) return;
+    // 回查是网络请求：期间这条消息可能已经送达（`message_end` 收掉标记并追加了正式消息），
+    // 也可能用户又发了一条（标记换成新的，正文相同也算另一次发送）。旧结论不再适用——
+    // 再插一遍就是同一条输入出现两次，清标记则会吞掉新那一次的乐观气泡。
+    if (optimisticSendTokenRef.current !== sendToken || optimisticUserMessageKeyRef.current !== key) return;
+    if (verdict !== "missing") {
+      optimisticUserMessageKeyRef.current = null;
+      optimisticUserMessageRef.current = null;
+      return;
+    }
+    if (!bubble) return;
+    // 提交已经把引用清空了：不写回去的话，下一次补读（再切前台、联网、点刷新）就拿不到
+    // 这张气泡，整页提交之后它会直接消失——直到服务端那条消息真的送达。
+    optimisticUserMessageRef.current = bubble;
+    if (messagesRef.current.includes(bubble)) return;
+    const next = [...messagesRef.current, bubble];
+    messagesRef.current = next;
+    setMessages(next);
+  }, [promptLandingVerdict]);
+  /**
+   * 尾部补读：扩展在空闲时发的消息，以及回到前台时要补的那些。
+   *
+   * `whileRunning` 来自回到前台：此时界面以为自己在运行，而断线期间完成的轮次不会被
+   * 事件流重放，只靠运行态对账补不上。运行中读一整页（空闲时只读到最近一条就够），
+   * 锚点对不上就整页重读并向实时消息设防：快照晚于新消息到达时重读一次，不能整页替换
+   * 掉刚追加的消息。
+   */
+  const readIdleMessages = useCallback(async (sid: string, request: IdleMessageReadRequest = {}) => {
+    const whileRunning = request.whileRunning === true;
     const beforeRead = sessionReadSeqRef.current;
     const versions = contextVersionRef.current;
-    const response = await fetchSessionContext(sid, new AbortController().signal, { tail: 1, skipCache: true });
+    // 这次补读之前窗口的末端：提交后据此认出「哪些记录是这次才带进来的」。
+    const anchorBeforeRead = entryIdsRef.current.at(-1) ?? null;
+    const response = await fetchSessionContext(sid, new AbortController().signal, {
+      tail: whileRunning ? SESSION_CONTEXT_PAGE_SIZE : 1,
+      skipCache: true,
+    });
     if (response.kind !== "loaded" || sessionIdRef.current !== sid || !sessionHookMountedRef.current
-      || agentRunningRef.current || sessionReadSeqRef.current !== beforeRead || contextVersionRef.current !== versions) return;
+      || sessionReadSeqRef.current !== beforeRead || contextVersionRef.current !== versions) return;
+    // 空闲时开始的补读要等这一轮结束：实时追加的消息会让窗口与 entryId 对不齐。
+    if (agentRunningRef.current && !whileRunning) return;
+    // 整页替换只认可持久化历史：发送中那张乐观气泡要记下来，提交后按位置判断是否接回末尾。
+    // 气泡和它的发送代号必须一起捕获：整页读取与重试可能跨过一次新的发送。
+    const pendingBubble = optimisticUserMessageRef.current;
+    const pendingSendToken = optimisticSendTokenRef.current;
     const anchor = entryIdsRef.current.at(-1);
     const page = viewSnapshotRef.current.page;
     const added = anchor && messagesRef.current.length === entryIdsRef.current.length
       ? entriesAfter(anchor, response.snapshot)
       : null;
     if (!anchor || !added || page.sid !== sid) {
-      await loadSession(sid, false, false, { preserveScroll: true });
+      // 尾页接不上就整页重读。必须让服务端复验：模块缓存里的首屏可能是这次变化之前那份，
+      // 直接命中它会把刚追加的消息（或回到前台要看到的那些）又盖回旧内容。
+      const attempts = whileRunning ? 2 : 1;
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        if (attempt > 0) {
+          await delay(IDLE_READ_LIVE_RETRY_MS);
+          if (sessionIdRef.current !== sid || !sessionHookMountedRef.current) return;
+        }
+        // 重试等待期间用户可能已经重新发送：捕获的气泡不再是界面上的那张，这次读取没有
+        // 可提交的东西（`loadSession` 的发送代号守卫会拒绝提交），留给排队的补读。
+        if (pendingBubble && optimisticSendTokenRef.current !== pendingSendToken) return;
+        const reloaded = await loadSession(sid, false, false, {
+          preserveScroll: true,
+          validateView: true,
+          guardLiveMessages: true,
+          guardSendToken: pendingSendToken,
+        });
+        // `stale`：读取期间有实时消息先落到界面，这份快照已经不是最新的，别拿它整页替换。
+        if (reloaded.loaded || !reloaded.stale) {
+          if (reloaded.loaded) {
+            if (whileRunning) {
+              // 读取前的窗口末端若还在这页里，它之后的才是这次新带进来的；整页已经翻过它时全算新增。
+              const anchorIndex = anchorBeforeRead == null ? -1 : entryIdsRef.current.indexOf(anchorBeforeRead);
+              rememberResyncedMessages(messagesRef.current.slice(anchorIndex + 1));
+              settleResyncedStreaming();
+            }
+            await restoreOptimisticBubble(sid, anchorBeforeRead, pendingBubble, pendingSendToken);
+          }
+          return;
+        }
+      }
       return;
     }
     if (added.entryIds.length === 0) return;
@@ -3048,16 +3302,23 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       hasMore: page.hasMore,
       turnsBefore: page.turnsBefore,
     }, response.leafId, { preserveScroll: true });
+    if (whileRunning) {
+      rememberResyncedMessages(added.messages);
+      settleResyncedStreaming();
+    }
+    await restoreOptimisticBubble(sid, anchorBeforeRead, pendingBubble, pendingSendToken);
     loadSessionDetails(sid);
-  }, [commitContextSnapshot, loadSession, loadSessionDetails]);
+  }, [commitContextSnapshot, loadSession, loadSessionDetails, rememberResyncedMessages, restoreOptimisticBubble, settleResyncedStreaming]);
   const readIdleMessagesRef = useRef(readIdleMessages);
   readIdleMessagesRef.current = readIdleMessages;
-  const idleMessageReadsRef = useRef<((sid: string) => void) | null>(null);
+  const idleMessageReadsRef = useRef<((sid: string, request?: IdleMessageReadRequest) => Promise<void>) | null>(null);
   idleMessageReadsRef.current ??= createIdleMessageReads({
     pendingReads: (sid) => [contextLoaderRef.current.whenIdle(sid)],
-    read: (sid) => readIdleMessagesRef.current(sid),
-    wanted: (sid) => sessionHookMountedRef.current && sessionIdRef.current === sid && !agentRunningRef.current,
-    onError: (error) => console.error("[pi-web] 无法读取扩展发送的消息", error),
+    read: (sid, request) => readIdleMessagesRef.current(sid, request),
+    // 回到前台的补读在运行中也要读；普通的空闲消息读取仍让位给正在跑的那一轮。
+    wanted: (sid, request) => sessionHookMountedRef.current && sessionIdRef.current === sid
+      && (request.whileRunning === true || !agentRunningRef.current),
+    onError: (error) => console.error("[pi-web] 无法读取会话新增消息", error),
   });
 
   const handleAgentEvent = useCallback((event: AgentEvent) => {
@@ -3240,6 +3501,54 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             // 这条消息已交给尾部补读；首屏后的全量核对不得抢先裁掉已有历史窗口。
             liveMessageSeqRef.current += 1;
             idleMessageReadsRef.current?.(sessionIdRef.current);
+          }
+          break;
+        }
+        if (completed?.role === "custom") {
+          // 运行中的自定义消息同样从持久化历史补齐：它的 `timestamp` 在事件里是创建时间、
+          // 在文件里是落盘时间（排队投递时差得很远），两条路没有共同身份可比，
+          // 直接追加会让「补读已经带进来的那条」在事件重放时再显示一遍。
+          if (completed.display && sessionIdRef.current) {
+            liveMessageSeqRef.current += 1;
+            idleMessageReadsRef.current?.(sessionIdRef.current, { whileRunning: true });
+          }
+          // 它自己的流式气泡（message_start 建立）要收尾；别结束另一条正在输出的回复。
+          const streaming = streamingStore.getState().streamingMessage;
+          if (!streaming || sameResyncedMessage(streaming, completed)) {
+            dispatch({ type: "end" });
+            setAgentPhase({ kind: "waiting_model" });
+          }
+          break;
+        }
+        const resyncedIndex = completed
+          ? resyncedMessagesRef.current.findIndex((message) => sameResyncedMessage(completed, message))
+          : -1;
+        if (completed && resyncedIndex >= 0) {
+          // 回到前台的补读已经把这批记录带进界面（这些事件是页面冻结前发出的）：不再追加一遍，
+          // 否则对话里出现重复、messages 与 entryIds 再次错开；但这条消息的流式气泡与工具卡片
+          // 仍停在冻结前的样子，收尾要照做。
+          // 命中的记录用完即弃：同一条记录只吸收一次重放，同一轮里再来一条内容相同的新记录照常追加。
+          resyncedMessagesRef.current = [
+            ...resyncedMessagesRef.current.slice(0, resyncedIndex),
+            ...resyncedMessagesRef.current.slice(resyncedIndex + 1),
+          ];
+          if (completed.role === "toolResult") {
+            const callId = (completed as ToolResultMessage).toolCallId;
+            setToolClocks((prev) => withoutToolClock(prev, callId));
+            setActiveToolResults((prev) => {
+              if (!prev.has(callId)) return prev;
+              const next = new Map(prev);
+              next.delete(callId);
+              return next;
+            });
+          }
+          if (completed.role === "user") markPromptLanded();
+          // 只收尾这条消息自己的气泡：另一条回复正在流式输出时（新旧两条连接交错），
+          // 不能把它一起结束掉。
+          const streaming = streamingStore.getState().streamingMessage;
+          if (!streaming || sameResyncedMessage(streaming, completed)) {
+            dispatch({ type: "end" });
+            setAgentPhase({ kind: "waiting_model" });
           }
           break;
         }
@@ -3559,6 +3868,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const sameTextAfterSend = countUserMessages(messagesRef.current.slice(savedViewIds.length), userKey);
     setMessages((prev) => [...prev, userMsg]);
     optimisticUserMessageKeyRef.current = userKey;
+    optimisticUserMessageRef.current = userMsg;
+    optimisticSendTokenRef.current += 1;
     const promptRunId = enterMainRun(isSlashCommandPrompt ? { kind: "running_command" } : { kind: "waiting_model" });
     requestScrollPosition("user");
 
@@ -4509,6 +4820,104 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [connectEvents, enterMainRun, loadTools, requestScrollPosition, waitForBashSettlement]);
 
   /**
+   * 回到前台时补读一次。移动端息屏或切到后台会让页面冻结：期间服务端可能追加了消息
+   * （本轮结束时的重载被打断、定时任务或后台命令唤醒会话、另一个窗口或别的客户端写入，
+   * 以及页面没见过的一轮运行），而事件流只重放当前流式回复和待处理交互，不补已经写进
+   * 会话文件的记录。客户端以为自己空闲时更是没有任何重新读取的入口，只有切走再切回来才
+   * 看得到，所以可见时按挂载的同一套入口补一次。
+   */
+  const foregroundResumePromiseRef = useRef<Promise<void> | null>(null);
+  const foregroundResumeQueuedRef = useRef(false);
+  const resumeForegroundSession = useCallback(async () => {
+    if (!sessionHookMountedRef.current || !sessionIdRef.current) return;
+    const inFlight = foregroundResumePromiseRef.current;
+    if (inFlight) {
+      // 在途那次的读取可能在回来时就没能发出（网络还没通）：排队再来一次，别让失败吞掉恢复。
+      // 等它（含排队的那一轮）走完再返回：顶栏刷新的转圈就是在等这个结论。
+      foregroundResumeQueuedRef.current = true;
+      await inFlight;
+      return;
+    }
+    const run = (async () => {
+      do {
+        foregroundResumeQueuedRef.current = false;
+        // 每次重跑都重新取一次身份：排队期间用户可能已经切走（那个会话的挂载读取会读到最新内容）。
+        const sid: string | null = sessionIdRef.current;
+        // 首屏或切换会话的加载还没落地：它自己读到的就是最新内容。
+        if (!sid || !sessionHookMountedRef.current || viewSnapshotRef.current.page.sid !== sid) return;
+        // 运行中：终止事件的收尾由按 agentRunning 挂载的复核负责（它同样监听前台返回），
+        // 这里只补断线期间已经完成的轮次——那些消息不会被事件流重放。
+        if (agentRunningRef.current) {
+          await idleMessageReadsRef.current?.(sid, { whileRunning: true });
+          continue;
+        }
+        // 读运行态而不是只补消息：服务端可能在我们离开期间自己开了一轮，
+        // 那样界面必须重新接管（订阅事件流），否则这一轮结束也不会刷新。
+        const read = beginRuntimeRead();
+        let snapshot: AgentRuntimeSnapshot | null = null;
+        try {
+          snapshot = await fetchRuntimeState(sid, new AbortController().signal);
+        } catch (error) {
+          // 网络还没恢复：尾读同样会失败，等 online 或下一次回到前台再来。
+          console.error("Failed to read session runtime state on foreground:", error);
+        }
+        if (sessionIdRef.current !== sid || !sessionHookMountedRef.current || agentRunningRef.current) continue;
+        if (snapshot) {
+          applyRuntimeSnapshot(read, snapshot.state);
+          if (snapshot.busy) {
+            // 先接管这一轮（订阅事件流），再按运行中补读：尾部补读会整页复验，并对提交阶段
+            // 已经落地的实时消息设防。
+            restoreRuntimeFromLoad(sid, snapshot, read);
+            await idleMessageReadsRef.current?.(sid, { whileRunning: true });
+            continue;
+          }
+        }
+        // 空闲时做尾部补读：锚点还在尾页就只追加新增部分（内容没变什么都不提交），
+        // 变化太多才整页重读，与扩展在空闲时发消息走同一条路径。
+        await idleMessageReadsRef.current?.(sid);
+      } while (foregroundResumeQueuedRef.current);
+    })();
+    foregroundResumePromiseRef.current = run;
+    try {
+      await run;
+    } finally {
+      foregroundResumePromiseRef.current = null;
+    }
+  }, [applyRuntimeSnapshot, beginRuntimeRead, restoreRuntimeFromLoad]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void resumeForegroundSession();
+    };
+    // 从后台缓存（bfcache）恢复的页面不一定再发 visibilitychange；persisted 才是恢复。
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) void resumeForegroundSession();
+    };
+    // 回到页面时网络可能还没通：那次补读失败后，联网本身不会补历史记录（SSE 重连与
+    // connected 只重放流式状态），页面会一直停在旧内容上。可见时再走同一套补读。
+    const onOnline = () => {
+      if (document.visibilityState === "visible") void resumeForegroundSession();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onPageShow);
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pageshow", onPageShow);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [resumeForegroundSession]);
+
+  /**
+   * 顶栏「刷新」：和回到前台走同一条补读（空闲时先读运行态再补历史，运行中补一整页），
+   * 等这次读取真正结束才返回，按钮的转圈才有意义——不是另开一套读取，
+   * 否则去重、乐观气泡和流式气泡收尾都得再写一遍。
+   */
+  const refreshSession = useCallback(async () => {
+    await resumeForegroundSession();
+  }, [resumeForegroundSession]);
+
+  /**
    * 外部写入把 /context 挡在外面时，队列里只存在服务器内存中的消息先取回来，再重新加载：
    * 队列清空后 wrapper 才能被淘汰，/context 也才能重新读盘。取回的正文与附件进草稿，
    * 所以刷新后输入框里仍有它们。
@@ -5127,7 +5536,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     earlierPageFailed: historyPage.sid === sessionIdRef.current && historyPage.failed,
     earlierTurnCount: historyPage.sid === sessionIdRef.current ? historyPage.turnsBefore : 0,
     missingCwd, canForkMissingCwd, isModelScopeActive: modelSelectionState.isScoped, allModelList, loadAllModels, agentRunning, modelState: modelViewState, modelActions: modelViewActions, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending,
-    externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad,
+    externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad, refreshSession,
     retryInfo, contextUsage, systemPrompt, shadowMindEnabled, shadowMindAvailable, shadowMindTogglePending, forkingEntryId,
     isCompacting, compactError, compactResult, sessionStats,
     slashCommands, slashCommandsLoading, queuedMessages,
@@ -5158,7 +5567,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     details, loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, liveUserEntryIds, streamingStore, historyPage,
     agentRunning, allModelList, loadAllModels, modelSelectionState.isScoped, startSideChat,
     modelViewState, modelViewActions, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending,
-    externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad,
+    externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad, refreshSession,
     retryInfo, contextUsage, systemPrompt, shadowMindEnabled, shadowMindAvailable, shadowMindTogglePending, forkingEntryId,
     isCompacting, compactError, compactResult, sessionStats,
     slashCommands, slashCommandsLoading, queuedMessages,

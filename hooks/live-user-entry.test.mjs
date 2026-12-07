@@ -44,6 +44,9 @@ function setup(messages) {
     normalizeToolCalls: (message) => ({ ...message }),
     liveMessageSeqRef: { current: 0 },
     lastStreamedMessageCountRef: { current: 0 },
+    // 回到前台补读的去重记录：这些用例里为空，message_end 一律照常追加。
+    resyncedMessagesRef: { current: [] },
+    sameResyncedMessage: (live, committed) => live.role === committed.role && live.timestamp === committed.timestamp,
     activeToolsRef: { current: new Map() },
     setActiveTools() {},
     subagentRunsRef: { current: new Map() },
