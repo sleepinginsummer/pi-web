@@ -14,7 +14,8 @@ test("multi-question ask supports previous navigation and final review", () => {
   assert.match(questionnaireSource, /chat\.askPrevious/);
   assert.match(questionnaireSource, /chat\.askReview/);
   assert.match(questionnaireSource, /answers\.some\(\(answer, index\) => !isAnswerComplete\(answer, index\)\)/);
-  assert.match(questionnaireSource, /onSubmit\(answers as AskQuestionnaireAnswer\[\]\)/);
+  // 复核页的提交走 submitAnswers：它要等提交结果再决定是否清掉本地草稿。
+  assert.match(questionnaireSource, /submitAnswers\(answers as AskQuestionnaireAnswer\[\]\)/);
 });
 
 test("单问题结构化 ask 保留问题、描述和预览换行", () => {

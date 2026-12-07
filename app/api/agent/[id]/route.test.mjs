@@ -8,7 +8,8 @@ test("会话写入命令共用唯一发送与缓存失效路径", () => {
   // 导入清单会随功能增减（`openSessionManager` 是观察员面板加的），这里只要求
   // 失效仍走 session-reader 那一个入口。
   assert.match(source, /import \{[^}]*invalidateSessionListCache[^}]*\} from "@\/lib\/session-reader"/);
-  assert.equal((source.match(/const result = await session\.send\(body\)/g) ?? []).length, 1);
+  // send 现在还会带上诊断参数：只要求“全文件只有这一处发送”。
+  assert.equal((source.match(/const result = await session\.send\(body[,)]/g) ?? []).length, 1);
   assert.match(source, /if \(shouldInvalidateSessionList\(body\.type\)\) invalidateSessionListCache\(\);/);
 });
 
@@ -64,5 +65,5 @@ test("发送前拒绝旧 leaf 写入，但放行停止与只读命令", () => {
   assert.match(postSource, /current\.evictIfDiskAhead\(\)/);
   assert.match(postSource, /canRunWithExternalSessionChange\(body\.type\)/);
   assert.match(postSource, /error instanceof SessionFileConflictError/);
-  assert.ok(postSource.indexOf("current.diskFreshness()") < postSource.indexOf("session.send(body)"));
+  assert.ok(postSource.indexOf("current.diskFreshness()") < postSource.indexOf("session.send(body,"));
 });
