@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { newContext } from "./browser-context.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const mode = process.env.E2E_SERVER_MODE || "dev";
@@ -60,7 +61,7 @@ try {
   }
   browser = await chromium.launch();
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
-    const context = await browser.newContext({ viewport, locale: "en-US" });
+    const context = await newContext(browser, { viewport, locale: "en-US" });
     const page = await context.newPage();
     page.setDefaultTimeout(30_000);
     const errors = [];

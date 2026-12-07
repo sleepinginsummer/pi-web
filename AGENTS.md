@@ -25,7 +25,36 @@ Lint: `npm run lint`
 - Restart only after the failure reproduces from a fresh page and the server-side checks also fail. Stop the exact dev process gracefully, move `.next` into a `mktemp -d` backup, and restart with the standard `npm run dev` command.
 - Do not use `next dev --webpack` as a fallback. This repository's development graph can fail on `undici` imports such as `node:console`; development is expected to use Turbopack.
 - Next.js may append a generated `BEGIN:nextjs-agent-rules` block to `AGENTS.md` when `next dev` starts. Treat that as generated tooling output, verify it with `git status`, and do not include it in an unrelated feature commit.
-- e2e 在本机跑：先停掉本检出的 dev 服务，或用一个独立 worktree（`git worktree add <另一目录> <commit>` 再 `ln -s` 共享 `node_modules`），因为 `e2e/run.mjs` 会为同一个构建目录起另一个 `next dev`，并拒绝在用着 `.next/dev/lock` 的检出里跑。`E2E_SERVER_MODE=start`（先 `npm run build`）与 CI 一致，最可信；dev 模式冷编译在外置盘上会超过 e2e 的接口期限，挂了直接重跑一遍（缓存已热）。
+### 测试运行位置（e2e / 单测 / tsc）
+
+**全部在局域网 Windows 机 `syynas` 上跑，本机不要跑 e2e。**
+
+| 项目 | 位置 |
+| --- | --- |
+| 连接（agentsshcli） | `syynas` = `syy@10.0.0.3`，Windows 10，cmd shell |
+| 工作副本（源码 + `node_modules`） | `syynas:E:\project\pi-web-e2e\app` |
+| 整树传输用的临时包 | `syynas:E:\project\pi-web-e2e\src.tgz` |
+| Playwright 浏览器 | 用机器上已装的 Google Chrome（`set E2E_BROWSER_CHANNEL=chrome`），不依赖 `%USERPROFILE%\AppData\Local\ms-playwright` |
+| 测试产物 | `syynas:E:\project\pi-web-e2e\app\test-results\e2e\` |
+
+- 为什么不在本机：主检出经常同时挂着 `npm run dev`、别的会话在改的文件和 `.next/dev/lock`；`e2e/run.mjs` 会自己再起一个 `next dev`，既会被锁挡住，也会被并发保存的文件中途重载页面（表现为「`@` 提及面板、侧栏搜索框找不到」，与产品无关）；本机内存吃紧时 Playwright 的 Chrome 还会中途崩（`Target page, context or browser has been closed`）。
+- 环境：远端 Node 23 / npm 11，`node_modules` 用 `npm ci` 装（postinstall 会跑 `bin/prepare-terminal.js` 与 SDK 补丁）。
+- 同步改动，两条路都要**校验哈希**（`shasum -a 256 <文件>` vs 远端 `certutil -hashfile <file> SHA256`）：
+  - 小文件：`agentsshcli upload syynas <本地绝对路径> E:/project/pi-web-e2e/app/<相对路径>`。实测它会把 300KB 的文件后半段写成全 0 却报 `File uploaded successfully`——不校验就等于没同步。
+  - 稳妥做法（推荐）：`tar czf` 打包（排除 `node_modules`、`.next`、`test-results`、`.git`、`._*`），本机 `python3 -m http.server <端口> --bind 10.0.0.4` 起个临时服务，远端用 Node `fetch` 拉下来再 `tar -xzf ... -C app`，最后按哈希核对。SSH 上传通道在这条链路上很不稳（大文件每次只前进 1~2MB）。
+- 跑（三条都是远端路径 `E:\project\pi-web-e2e\app`）：
+  ```
+  agentsshcli exec --timeout 900000  syynas "cd /d E:\project\pi-web-e2e\app && node node_modules\typescript\bin\tsc --noEmit"
+  agentsshcli exec --timeout 900000  syynas "cd /d E:\project\pi-web-e2e\app && node --test lib\ask-draft-store.test.mjs"
+  agentsshcli exec --timeout 2700000 syynas "cd /d E:\project\pi-web-e2e\app && set E2E_BROWSER_CHANNEL=chrome & node e2e\run.mjs"
+  ```
+- 这台 Windows 上 `npx playwright install chromium` 会卡住（4 分钟 0 字节，但用 Node `fetch` 拉同一个 URL 立刻 200），所以 `e2e/run.mjs` 支持 `E2E_BROWSER_CHANNEL`：设成 `chrome`（或 `msedge`）就驱动机器上已装的浏览器；不设时仍用 Playwright 自带那份，本机与 CI 的默认行为不变。
+- e2e 的浏览器上下文统一用 `e2e/browser-context.mjs` 的 `newContext()` 创建：它会预先关掉「开启完成任务通知」那条提示。那条提示也是 `role="dialog"` 并盖住右下角按钮，在别的机器上（实测 Windows）会让 `getByRole("dialog")` 命中两个元素、点击被它拦截。新写的用例请走这个 helper，别直接 `browser.newContext()`。
+- Windows 侧自带的 `curl` 走不通（一律返回 000），探网络要用 Node 的 `fetch`。远端 `e2e/run.mjs` 自己会给子进程设临时 `PI_CODING_AGENT_DIR`，与本机无关，不要在那里复制 `.env.local`。
+
+- 本机不再常驻验证 worktree：`.worktree/` 已进 `.gitignore`、`tsconfig.json` 的 `exclude` 与 `eslint.config.mjs` 的 `ignores`，临时需要用时就地建，记得同样用真 `node_modules` 副本（软链会让 Turbopack 起不来：`ENOENT .next/dev/server/pages/_app/build-manifest.json`），也别复制 `.env.local`。
+- 任何手动起的 `next dev`（本机临时验证）必须显式带 `PI_CODING_AGENT_DIR=~/.pi-dev/agent`。漏掉时它连的是真实 `~/.pi/agent`，启动时的重启恢复会把 `pi-web:restart-recovery` 消息投进**真实**会话并替用户开回合。
+- `E2E_SERVER_MODE=start`（先 `npm run build`）与 CI 一致，最可信；dev 模式冷编译会超过 e2e 的接口期限，挂了直接重跑一遍（缓存已热）。
 
 ### Upgrading pi
 

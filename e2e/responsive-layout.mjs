@@ -4,6 +4,7 @@ import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import "../public/sse-broker-core.js";
+import { newContext } from "./browser-context.mjs";
 
 export const layoutViewports = [
   { width: 320, height: 568 },
@@ -589,7 +590,7 @@ export async function checkResponsiveLayout(browser, { base, agentDir, project, 
       if (viewport === layoutViewports[0] && (process.env.E2E_SERVER_MODE || "dev") === "dev") {
         await prewarmLayoutEventStream(base, sessionId);
       }
-      const context = await browser.newContext({ viewport, locale: "en-US", isMobile: viewport.width <= 640, hasTouch: viewport.width <= 844 });
+      const context = await newContext(browser, { viewport, locale: "en-US", isMobile: viewport.width <= 640, hasTouch: viewport.width <= 844 });
       await context.tracing.start({ screenshots: true, snapshots: true });
       const page = await context.newPage();
       page.setDefaultTimeout(30_000);

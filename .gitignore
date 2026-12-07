@@ -14,6 +14,9 @@
 /coverage
 /test-results/
 
+# 隔离验证用的 git worktree（e2e 在这里跑，见 AGENTS.md）
+/.worktree/
+
 # next.js
 /.next/
 /out/

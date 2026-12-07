@@ -10,6 +10,12 @@ export const extensionSource = `export default function (pi) {
         result = await ctx.ui.input("E2E after timeout");
       } else if (mode === "select") {
         result = await ctx.ui.select("E2E select", Array.from({ length: 30 }, (_, i) => "Option " + (i + 1)));
+      } else if (mode === "custom") {
+        // 按 rpiv-ask-user-question 的 RPC 协议：最后一项是 "Type something." sentinel，
+        // 选中它之后由宿主补一次 input（pi-web 会把它刚收到的正文直接回送）。
+        const options = ["1. Alpha — first", "2. Beta — second", "3. Type something."];
+        const chosen = await ctx.ui.select("E2E custom", options);
+        result = chosen === options[2] ? await ctx.ui.input("E2E custom answered:", "") : chosen;
       } else if (mode === "prose" || mode === "prose-again") {
         result = await ctx.ui.confirm("E2E prose", "A long sentence that wraps. ".repeat(60));
       } else if (mode === "code") {
@@ -102,9 +108,12 @@ export async function checkExtensionDialogs(page, artifacts, width) {
     const countdown = timed.getByText(/expires in \ds/);
     await countdown.waitFor();
     const initialCountdown = await countdown.innerText();
+    // 页面上不止一个 role="dialog"（例如「开启完成任务通知」的提示），按文本找带倒计时的那个。
     await page.waitForFunction(initial => {
-      const text = document.querySelector('[role="dialog"]')?.textContent;
-      return text?.includes("expires in") && !text.includes(initial);
+      const text = Array.from(document.querySelectorAll('[role="dialog"]'))
+        .map((element) => element.textContent ?? "")
+        .find((value) => value.includes("expires in"));
+      return Boolean(text) && !text.includes(initial);
     }, initialCountdown);
     const before = commands.length;
     await timed.getByRole("button", { name: "Collapse question", exact: true }).click({ force: true });
@@ -135,7 +144,90 @@ export async function checkExtensionDialogs(page, artifacts, width) {
     await finish("editor-text", "false");
     assert.equal(await composer.inputValue(), "E2E one two", "An empty pasteToEditor leaves a selection in place");
     await composer.fill("");
-    console.log(`PASS: ${width}px extension keyboard navigation, cancel, draft preservation, server expiry, and editor text`);
+
+    // 首屏加载结束时 ask 浮层会从加载态搬到正常态的另一棵树（重新挂载一次）。正在输入的内容、
+    // 焦点和收起状态都不能跟着没掉。用一条显式的闸门把 /context 按住，确定地停在加载态。
+    const CONTEXT_ROUTE = "**/api/sessions/**/context**";
+    const holdContext = async () => {
+      let release = () => {};
+      const gate = new Promise((resolve) => { release = resolve; });
+      const handler = async (route) => {
+        await gate;
+        // 收尾时这条请求可能已经被处理过：继续失败不该冒成未捕获异常。
+        await route.continue().catch(() => {});
+      };
+      await page.route(CONTEXT_ROUTE, handler);
+      return {
+        release,
+        async done() {
+          release();
+          await page.unroute(CONTEXT_ROUTE, handler).catch(() => {});
+        },
+      };
+    };
+    const loadingText = page.getByText("Loading session", { exact: false });
+
+    // ① 加载态里输入 → 首屏落地后正文、焦点、光标都在，可以接着打。
+    await start("custom");
+    let hold = await holdContext();
+    try {
+      await page.reload({ waitUntil: "commit" });
+      const dialog = page.getByRole("dialog", { name: "E2E custom", exact: true });
+      await dialog.waitFor();
+      await loadingText.first().waitFor();
+      await dialog.getByRole("button", { name: "3. Type something." }).click();
+      const typed = dialog.getByRole("textbox");
+      await typed.fill("E2E half");
+      await typed.press("End");
+      assert.ok(await loadingText.first().isVisible(), "输入时页面必须还在加载态");
+      hold.release();
+      // 首屏落地：正常分支的输入框出现，浮层换了挂载位置。
+      await page.locator("textarea").last().waitFor();
+      const landed = page.getByRole("dialog", { name: "E2E custom", exact: true }).getByRole("textbox");
+      assert.equal(await landed.inputValue(), "E2E half", "加载态里输入的自定义答案必须保留");
+      assert.ok(
+        await landed.evaluate((element) => element === document.activeElement),
+        "首屏落地后焦点要回到刚才那个输入框",
+      );
+      await page.keyboard.type(" typed");
+      assert.equal(await landed.inputValue(), "E2E half typed", "落地后应当能接着往下打");
+      await landed.press("Enter");
+      await finish("custom", "E2E half typed");
+    } finally {
+      await hold.done();
+    }
+
+    // ② 加载态里收起 → 首屏落地后仍然收起，不是又弹开。
+    await start("custom");
+    hold = await holdContext();
+    try {
+      await page.reload({ waitUntil: "commit" });
+      const dialog = page.getByRole("dialog", { name: "E2E custom", exact: true });
+      await dialog.waitFor();
+      await loadingText.first().waitFor();
+      await dialog.getByRole("button", { name: "Collapse question", exact: true }).click({ force: true });
+      const collapsedBar = page.getByRole("button", { name: "Expand question", exact: true });
+      await collapsedBar.waitFor();
+      hold.release();
+      await page.locator("textarea").last().waitFor();
+      assert.ok(await collapsedBar.isVisible(), "首屏落地后问卷应保持收起");
+      assert.equal(
+        await page.getByRole("dialog", { name: "E2E custom", exact: true }).isVisible(),
+        false,
+        "收起状态下卡片本体不该显示",
+      );
+      // 展开后换个答案收尾，确认收起没有把这条请求弄丢。
+      await collapsedBar.click();
+      const reopened = page.getByRole("dialog", { name: "E2E custom", exact: true });
+      await reopened.waitFor();
+      // 选项行是 role=button + inert 的 Markdown 容器，accessible name 不可靠：按属性点。
+      await reopened.locator('[data-ask-option="2. Beta — second"]').click();
+      await finish("custom", "2. Beta — second");
+    } finally {
+      await hold.done();
+    }
+
+    console.log(`PASS: ${width}px extension keyboard navigation, cancel, draft preservation, server expiry, editor text, the ask draft, and its collapsed state across a slow first paint`);
   } finally {
     page.off("request", onRequest);
   }
@@ -179,7 +271,11 @@ export async function checkExtensionDialogSizing(page, width) {
     await page.locator("[data-minimap-preview-box]").waitFor({ state: "hidden" });
     await page.locator("textarea").last().fill(`/e2e-dialog ${mode}`);
     await page.getByRole("button", { name: "Send", exact: true }).click();
-    const dialog = page.getByRole("dialog", name === null ? undefined : { name, exact: true });
+    // 不按标题取的时候（custom panel）要排掉通知权限提示：它同样是 role="dialog"，
+    // 混进来会让后续的宽度测量命中两个元素。
+    const dialog = name === null
+      ? page.locator('[role="dialog"]:not([aria-labelledby="completion-notification-title"])')
+      : page.getByRole("dialog", { name, exact: true });
     await dialog.waitFor();
     return dialog;
   };

@@ -2795,7 +2795,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const submitAskQuestionnaire = useCallback(async (answers: AskQuestionnaireAnswer[]) => {
     const questionnaire = askQuestionnaireRef.current;
-    if (!questionnaire || answers.length !== questionnaire.questions.length) return;
+    // 没有可提交的问卷时什么都没发出去：调用方据此保留草稿。
+    if (!questionnaire || answers.length !== questionnaire.questions.length) return false;
     const markSubmitting = { ...questionnaire, submitting: true, error: undefined };
     askQuestionnaireRef.current = markSubmitting;
     setAskQuestionnaire(markSubmitting);
@@ -2835,9 +2836,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       submittedAskToolCallIdsRef.current.add(questionnaire.toolCallId);
       clearAskQuestionnaire();
+      // 只有真的交上去了才算答完：调用方据此清理本地草稿。
+      return true;
     } catch (error) {
       // 中止或工具已结束时不要让迟到的超时回调重新弹出已关闭问卷。
-      if (askQuestionnaireRef.current?.toolCallId !== questionnaire.toolCallId) return;
+      // 拿不准这次到底有没有送到：一律按未成功处理，草稿保留。
+      if (askQuestionnaireRef.current?.toolCallId !== questionnaire.toolCallId) return false;
       const failed = {
         ...questionnaire,
         submitting: false,
@@ -2845,6 +2849,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       };
       askQuestionnaireRef.current = failed;
       setAskQuestionnaire(failed);
+      return false;
     }
   }, [clearAskQuestionnaire, sendExtensionUiResponse, takeAskQuestionnaireRequest]);
 

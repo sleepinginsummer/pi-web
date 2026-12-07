@@ -17,6 +17,7 @@ import { checkCodeBackground } from "./code-background.mjs";
 import { checkModelDiscovery } from "./model-discovery.mjs";
 import { checkModelContext } from "./model-context.mjs";
 import { checkResponsiveLayout } from "./responsive-layout.mjs";
+import { newContext } from "./browser-context.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const mode = process.env.E2E_SERVER_MODE || "dev";
@@ -268,9 +269,12 @@ try {
     assert.equal(compiledPage.status, 200);
     await api(`/api/sessions/${LONG}/state`);
   }
-  browser = await chromium.launch();
+  // 默认用 Playwright 自带的 Chromium；某些机器（Windows 上 `playwright install` 走不动下载）
+  // 可以用已装的 Google Chrome / Edge：E2E_BROWSER_CHANNEL=chrome|msedge。
+  const browserChannel = process.env.E2E_BROWSER_CHANNEL?.trim();
+  browser = await chromium.launch(browserChannel ? { channel: browserChannel } : {});
   for (const viewport of (process.argv.includes("--layout-only") ? [] : [{ width: 1280, height: 800 }, { width: 390, height: 844 }])) {
-    context = await browser.newContext({ viewport, locale: "en-US" });
+    context = await newContext(browser, { viewport, locale: "en-US" });
     await context.tracing.start({ screenshots: true, snapshots: true });
     page = await context.newPage();
     page.setDefaultTimeout(30_000);

@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, realpathSync, symlinkSync } from "node:fs";
 import { join, sep } from "node:path";
 import { showSidebarFiles } from "./sidebar.mjs";
+import { newContext } from "./browser-context.mjs";
 
 /** Two sibling folders with distinct children, outside every session's cwd. */
 export function createDirectoryPickerFixtures(agentDir) {
@@ -27,7 +28,7 @@ export function createDirectoryPickerFixtures(agentDir) {
 
 /** Its own context: the refused path's 404 is a console error the main pages count. */
 export async function checkDirectoryPicker({ browser, base, fixture }) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
+  const context = await newContext(browser, { viewport: { width: 1280, height: 800 }, locale: "en-US" });
   const errors = [];
   context.on("page", (page) => {
     page.on("pageerror", (error) => errors.push(error.message));

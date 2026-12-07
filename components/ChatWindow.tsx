@@ -306,6 +306,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
   const [hiddenArtifactIds, setHiddenArtifactIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingWorktreeConfirm, setPendingWorktreeConfirm] = useState<WorktreeInfo | null>(null);
+  // 收起的 ask（按 ask id 记）。放在这里而不是浮层里：首屏加载结束时浮层会重新挂载，
+  // 自己的 state 会复位，用户刚收起的问卷就会又弹开。
+  const [collapsedAskId, setCollapsedAskId] = useState<string | null>(null);
   const handleChatToolEnd = useCallback((toolName: string) => {
     setGitRefreshTick((n) => n + 1);
     onToolEnd?.(toolName);
@@ -1386,10 +1389,15 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     : selectAskRequest
       ? { kind: "select" as const, value: selectAskRequest }
       : null;
+  const askFlyoutId = askFlyoutRequest
+    ? askFlyoutRequest.kind === "questionnaire" ? askFlyoutRequest.value.toolCallId : askFlyoutRequest.value.id
+    : null;
   const askDialogElement = askFlyoutRequest ? (
     <AskInputFlyout
       ask={askFlyoutRequest}
       isMobile={isMobile}
+      collapsed={askFlyoutId !== null && collapsedAskId === askFlyoutId}
+      onCollapsedChange={(nextCollapsed) => setCollapsedAskId(nextCollapsed ? askFlyoutId : null)}
       actions={{
         submitQuestionnaire: submitAskQuestionnaire,
         cancelQuestionnaire: cancelAskQuestionnaire,
@@ -1406,12 +1414,23 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       }}
     />
   ) : null;
-
+  // 首屏加载中或加载失败时整块聊天区被空状态替换，输入框也还没挂载；但 ask 问卷与待处理
+  // 选择只依赖事件流（服务端按连接重放），与 /context 的进度无关。把它单独锚在面板底部，
+  // 切换到一个很长的会话、慢网，或首屏被外部写入挡住时，用户不必等首屏落地（或刷新）才看到。
+  const pendingAskSlot = askDialogElement ? (
+    <div className="chat-main-pane relative flex flex-shrink-0 flex-col pb-4">
+      <div className="relative">{askDialogElement}</div>
+    </div>
+  ) : null;
 
   if (loading) {
+    // 面板结构照常保留，ask 浮层才能按输入框的位置定位（它读的是最近的 .chat-window）。
     return (
-      <div className="flex h-full items-center justify-center text-text-muted">
-         {t("chat.loadingSession")}
+      <div className="chat-window chat-content flex h-full min-w-0 flex-col overflow-hidden">
+        <div className="flex flex-1 items-center justify-center text-text-muted">
+          {t("chat.loadingSession")}
+        </div>
+        {pendingAskSlot}
       </div>
     );
   }
@@ -1421,43 +1440,48 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     // 否则刷新后聊天区只剩这句话，输入框和「移回」一起消失。
     const recallable = blockedRecall ? blockedRecall.steering.length + blockedRecall.followUp.length : 0;
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-        {externalWriteBlocked && recalledPending ? (
-          // 服务端那句是「等写入完成后刷新」，可这时刷新正好丢掉刚取回的消息：换成应用内提示。
-          <div className="text-text-muted">{t("chat.externalWriteBlockedTitle")}</div>
-        ) : (
-          <div className="text-red-400">{error}</div>
-        )}
-        {recallError && <div className="text-red-400">{recallError}</div>}
-        {recallable > 0 ? (
-          <div className="flex flex-col items-center gap-2">
-            <p className="text-sm text-text-muted">
-              {/* 只有外部写入冲突才提「另一个程序写入了」：普通 500 也能让队列里剩下可取回的消息。 */}
-              {externalWriteBlocked
-                ? t("chat.externalWriteRecallHint", { count: recallable })
-                : t("chat.queuedRecallHint", { count: recallable })}
-            </p>
-            <button
-              type="button"
-              className="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-hover"
-              onClick={() => { void handleRecallBlockedQueue(); }}
-            >
-              {t("chat.externalWriteRecall")}
-            </button>
-          </div>
-        ) : recalledPending ? (
-          // 取回的消息现在只在页面内存的草稿里：刷新就真丢了，所以只让他在本页重试。
-          <p className="text-sm text-text-muted">{t("chat.externalWriteRecalled")}</p>
-        ) : null}
-        {/* 加载错误页始终给一个应用内重试：错误会变（外部写入 → 普通 500），而刷新会丢掉
-            内存里的草稿。文案仍按 externalWriteBlocked 区分是哪一种。 */}
-        <button
-          type="button"
-          className="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-hover"
-          onClick={handleRetryBlockedLoad}
-        >
-          {t("chat.externalWriteRetry")}
-        </button>
+      <div className="chat-window chat-content flex h-full min-w-0 flex-col overflow-hidden">
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+          {externalWriteBlocked && recalledPending ? (
+            // 服务端那句是「等写入完成后刷新」，可这时刷新正好丢掉刚取回的消息：换成应用内提示。
+            <div className="text-text-muted">{t("chat.externalWriteBlockedTitle")}</div>
+          ) : (
+            <div className="text-red-400">{error}</div>
+          )}
+          {recallError && <div className="text-red-400">{recallError}</div>}
+          {recallable > 0 ? (
+            <div className="flex flex-col items-center gap-2">
+              <p className="text-sm text-text-muted">
+                {/* 只有外部写入冲突才提「另一个程序写入了」：普通 500 也能让队列里剩下可取回的消息。 */}
+                {externalWriteBlocked
+                  ? t("chat.externalWriteRecallHint", { count: recallable })
+                  : t("chat.queuedRecallHint", { count: recallable })}
+              </p>
+              <button
+                type="button"
+                className="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-hover"
+                onClick={() => { void handleRecallBlockedQueue(); }}
+              >
+                {t("chat.externalWriteRecall")}
+              </button>
+            </div>
+          ) : recalledPending ? (
+            // 取回的消息现在只在页面内存的草稿里：刷新就真丢了，所以只让他在本页重试。
+            <p className="text-sm text-text-muted">{t("chat.externalWriteRecalled")}</p>
+          ) : null}
+          {/* 加载错误页始终给一个应用内重试：错误会变（外部写入 → 普通 500），而刷新会丢掉
+              内存里的草稿。文案仍按 externalWriteBlocked 区分是哪一种。 */}
+          <button
+            type="button"
+            className="rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-hover"
+            onClick={handleRetryBlockedLoad}
+          >
+            {t("chat.externalWriteRetry")}
+          </button>
+        </div>
+        {/* 外部写入时回答会被服务端拒绝（磁盘超前不允许派发命令），挂出来只会变成死路；
+            其余失败（500、断网）弹窗照常能答，别让首屏失败把它一起藏掉。 */}
+        {externalWriteBlocked ? null : pendingAskSlot}
       </div>
     );
   }

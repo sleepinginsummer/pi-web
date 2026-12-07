@@ -5,6 +5,29 @@ import { ChevronDown } from "lucide-react";
 import { useI18n } from "@/hooks/useI18n";
 import type { AskQuestionnaireAnswer, AskQuestionnaireState } from "@/hooks/useAgentSession";
 import { normalizeAskQuestionnairePreview } from "@/lib/ask-questionnaire-preview";
+import { dropAskDraft, readAskDraft, writeAskDraft } from "@/lib/ask-draft-store";
+
+/**
+ * 首屏加载中与首屏落地后是两棵不同的树：ask 卡片会在加载结束那一刻重新挂载一次；切走会话、
+ * 刷新页面也一样。已选答案与当前题号按工具调用 id 存在浏览器里（`lib/ask-draft-store.ts`），
+ * 提交或取消时清掉，别让用户刚点的选项（或填的自定义答案）白填。
+ */
+
+/** 已完成的答案快照（题目数量对得上才用）：重新挂载不该把用户的选择清掉。 */
+function restoredAnswers(
+  toolCallId: string,
+  questions: AskQuestionnaireState["questions"],
+): Array<AskQuestionnaireAnswer | null> {
+  const fresh = questions.map(() => null);
+  const draft = readAskDraft(toolCallId)?.answers;
+  return draft && draft.length === fresh.length ? draft : fresh;
+}
+
+/** 重新挂载时回到原来那一题（含末尾的复核页），不把用户从第 3 题拽回第 1 题。 */
+function restoredPage(toolCallId: string, questionCount: number): number {
+  const page = readAskDraft(toolCallId)?.page ?? 0;
+  return Number.isInteger(page) && page >= 0 && page <= questionCount ? page : 0;
+}
 
 export function AskQuestionnaire({
   questionnaire,
@@ -13,29 +36,53 @@ export function AskQuestionnaire({
   onCollapse,
 }: {
   questionnaire: AskQuestionnaireState;
-  onSubmit: (answers: AskQuestionnaireAnswer[]) => void;
+  /** 返回 `true` 表示服务端已经收下答案；失败时调用方会保留问卷并给出错误。 */
+  onSubmit: (answers: AskQuestionnaireAnswer[]) => void | Promise<boolean>;
   onCancel: () => void;
   onCollapse?: () => void;
 }) {
   const { t } = useI18n();
-  const [page, setPage] = useState(0);
+  const [page, setPage] = useState(() => restoredPage(questionnaire.toolCallId, questionnaire.questions.length));
   const bodyRef = useRef<HTMLDivElement>(null);
   const [answers, setAnswers] = useState<Array<AskQuestionnaireAnswer | null>>(
-    () => questionnaire.questions.map(() => null),
+    () => restoredAnswers(questionnaire.toolCallId, questionnaire.questions),
   );
   const isSingleQuestion = questionnaire.questions.length === 1;
   const question = questionnaire.questions[page];
   const isReview = !isSingleQuestion && page === questionnaire.questions.length;
 
+  // 重新挂载（首屏落地）或换回同一个问卷（SSE 重连重建）都从暂存里恢复当前题与已选答案。
   useEffect(() => {
-    setPage(0);
-    setAnswers(questionnaire.questions.map(() => null));
+    setPage(restoredPage(questionnaire.toolCallId, questionnaire.questions.length));
+    setAnswers(restoredAnswers(questionnaire.toolCallId, questionnaire.questions));
   }, [questionnaire.toolCallId, questionnaire.questions]);
+  useEffect(() => {
+    writeAskDraft(questionnaire.toolCallId, { page, answers });
+  }, [answers, page, questionnaire.toolCallId]);
 
   useLayoutEffect(() => {
     // 切题从正文顶部开始，底部按钮与收起按钮不随正文滚动。
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
   }, [page]);
+  /**
+   * 答案真的交出去之后这份草稿才没用了。提交是异步的，失败时问卷会留在原地
+   * （`submitting: false` + 错误提示），所以必须等成功回执再清，否则切走一次就丢光了。
+   */
+  const submitAnswers = (value: AskQuestionnaireAnswer[]) => {
+    const result = onSubmit(value);
+    void Promise.resolve(result).then(
+      (accepted) => {
+        if (accepted !== false) dropAskDraft(questionnaire.toolCallId);
+      },
+      () => {
+        // 提交直接抛错：同样保留草稿。
+      },
+    );
+  };
+  const cancel = () => {
+    dropAskDraft(questionnaire.toolCallId);
+    onCancel();
+  };
   const setAnswer = (answer: AskQuestionnaireAnswer) => {
     setAnswers((current) => current.map((value, index) => index === page ? answer : value));
   };
@@ -138,7 +185,7 @@ export function AskQuestionnaire({
                         if (!question.multiSelect) {
                           const answer: AskQuestionnaireAnswer = { kind: "options", optionIndexes: [optionIndex] };
                           if (isSingleQuestion) {
-                            onSubmit([answer]);
+                            submitAnswers([answer]);
                           } else {
                             setAnswer(answer);
                           }
@@ -161,6 +208,7 @@ export function AskQuestionnaire({
                   );
                 })}
                 <textarea
+                  data-ask-focus="custom-answer"
                   value={currentAnswer?.kind === "custom" ? currentAnswer.text : ""}
                   onChange={(event) => setAnswer({ kind: "custom", text: event.target.value })}
                   placeholder={t("chat.askCustomPlaceholder")}
@@ -174,7 +222,7 @@ export function AskQuestionnaire({
         </div>
 
         <div className="ask-questionnaire-actions">
-          <button type="button" onClick={onCancel} disabled={questionnaire.submitting}>{t("chat.cancel")}</button>
+          <button type="button" onClick={cancel} disabled={questionnaire.submitting}>{t("chat.cancel")}</button>
           <div>
             {page > 0 && <button type="button" onClick={() => setPage((value) => value - 1)} disabled={questionnaire.submitting}>{t("chat.askPrevious")}</button>}
             {isReview ? (
@@ -182,7 +230,7 @@ export function AskQuestionnaire({
                 type="button"
                 className="is-primary"
                 disabled={questionnaire.submitting || answers.some((answer, index) => !isAnswerComplete(answer, index))}
-                onClick={() => onSubmit(answers as AskQuestionnaireAnswer[])}
+                onClick={() => submitAnswers(answers as AskQuestionnaireAnswer[])}
               >
                 {questionnaire.submitting ? t("chat.askSubmitting") : t("chat.askSubmit")}
               </button>
@@ -191,7 +239,7 @@ export function AskQuestionnaire({
                 type="button"
                 className="is-primary"
                 disabled={questionnaire.submitting || !canContinue}
-                onClick={() => currentAnswer && onSubmit([currentAnswer])}
+                onClick={() => currentAnswer && submitAnswers([currentAnswer])}
               >
                 {questionnaire.submitting ? t("chat.askSubmitting") : t("chat.askSubmit")}
               </button>

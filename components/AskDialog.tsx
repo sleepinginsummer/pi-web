@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent }
 import { useI18n } from "@/hooks/useI18n";
 import type { ExtensionUiRequest } from "@/lib/types";
 import styles from "./AskDialog.module.css";
+import { dropAskDraft, readAskDraft, writeAskDraft } from "@/lib/ask-draft-store";
 import { MarkdownBody } from "./MarkdownBody";
 import { ChevronDown } from "lucide-react";
 
@@ -16,29 +17,54 @@ function findCustomOptionIndex(options: string[]): number {
   return lastIndex >= 0 && /^\d+\.\s/.test(lastOption) && !lastOption.includes(" — ") ? lastIndex : -1;
 }
 
+/**
+ * 首屏加载中与首屏落地后是两棵不同的树：选择弹窗会在加载结束那一刻重新挂载一次；切走会话、
+ * 刷新页面也一样。「Type something.」里敲了一半的答案按请求 id 存在浏览器里
+ * （`lib/ask-draft-store.ts`），选答案或取消时清掉。
+ */
+
 function useAskDialogInteraction(
   request: AskDialogRequest,
   onSelect: (request: AskDialogRequest, value: string) => void,
   onCustomSubmit: (request: AskDialogRequest, sentinelText: string, text: string) => void,
 ) {
   const optionsRef = useRef<HTMLDivElement>(null);
-  const [customOpen, setCustomOpen] = useState(false);
-  const [customValue, setCustomValue] = useState("");
+  const [customOpen, setCustomOpen] = useState(() => readAskDraft(request.id)?.customOpen ?? false);
+  const [customValue, setCustomValue] = useState(() => readAskDraft(request.id)?.customText ?? "");
   const customOptionIndex = findCustomOptionIndex(request.options);
 
+  // 换了一条请求就把状态切到那条请求自己的草稿（重新挂载时则是恢复刚才的输入）。
   useEffect(() => {
+    const draft = readAskDraft(request.id);
+    setCustomOpen(draft?.customOpen ?? false);
+    setCustomValue(draft?.customText ?? "");
+  }, [request.id]);
+
+  useEffect(() => {
+    // 重新挂载时「Type something.」可能还开着：把焦点抢回选项会让输入框失焦，
+    // onBlur 会关掉它并清空正文，刚恢复的草稿就白存了。
+    if (customOpen) return;
     const frame = requestAnimationFrame(() => {
       optionsRef.current?.querySelector<HTMLElement>("[data-ask-option]")?.focus();
     });
     return () => cancelAnimationFrame(frame);
-  }, [request.id]);
+  }, [request.id, customOpen]);
+  // 点开「Type something.」时把上次没写完的正文接回来：失焦只是收起输入框，不是放弃输入。
   const openCustom = () => {
-    setCustomValue("");
+    const stored = readAskDraft(request.id)?.customText ?? "";
+    setCustomValue(stored);
     setCustomOpen(true);
+    writeAskDraft(request.id, { customOpen: true, customText: stored });
   };
   const closeCustom = () => {
     setCustomOpen(false);
-    setCustomValue("");
+    // 失焦（点侧栏、点收起按钮、点别处）会把输入框收起，但正文要留着：
+    // 用户可能只是切走看一眼，回来还要接着写。真正丢弃只在取消或回答之后。
+    writeAskDraft(request.id, { customOpen: false, customText: customValue });
+  };
+  const updateCustomValue = (value: string) => {
+    setCustomValue(value);
+    writeAskDraft(request.id, { customOpen: true, customText: value });
   };
   const submitCustom = () => {
     const text = customValue.trim();
@@ -46,6 +72,7 @@ function useAskDialogInteraction(
       closeCustom();
       return;
     }
+    dropAskDraft(request.id);
     onCustomSubmit(request, request.options[customOptionIndex], text);
   };
 
@@ -61,7 +88,10 @@ function useAskDialogInteraction(
       if (activeIndex < 0) return;
       event.preventDefault();
       if (activeIndex === customOptionIndex) openCustom();
-      else onSelect(request, buttons[activeIndex].dataset.askOption ?? "");
+      else {
+        dropAskDraft(request.id);
+        onSelect(request, buttons[activeIndex].dataset.askOption ?? "");
+      }
       return;
     }
     event.preventDefault();
@@ -80,7 +110,7 @@ function useAskDialogInteraction(
     customOpen,
     customValue,
     customOptionIndex,
-    setCustomValue,
+    setCustomValue: updateCustomValue,
     openCustom,
     closeCustom,
     submitCustom,
@@ -115,6 +145,7 @@ function CustomAnswerOption({
   }
   return (
     <input
+      data-ask-focus="custom-answer"
       autoFocus
       value={value}
       onChange={(event) => onChange(event.target.value)}
@@ -155,6 +186,7 @@ export function AskDialog({ request, remainingSeconds, onSelect, onCancel, onCus
       if (event.key === "Escape" && !event.nativeEvent.isComposing) {
         event.preventDefault();
         event.stopPropagation();
+        dropAskDraft(request.id);
         onCancel(request);
         return;
       }
@@ -190,7 +222,10 @@ export function AskDialog({ request, remainingSeconds, onSelect, onCancel, onCus
             role="button"
             tabIndex={0}
             data-ask-option={option}
-            onClick={() => onSelect(request, option)}
+            onClick={() => {
+              dropAskDraft(request.id);
+              onSelect(request, option);
+            }}
             className={styles.option}
           >
             <div inert><MarkdownBody>{stripAnsi(option)}</MarkdownBody></div>
