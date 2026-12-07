@@ -50,6 +50,7 @@ Lint: `npm run lint`
   ```
 - 这台 Windows 上 `npx playwright install chromium` 会卡住（4 分钟 0 字节，但用 Node `fetch` 拉同一个 URL 立刻 200），所以 `e2e/run.mjs` 支持 `E2E_BROWSER_CHANNEL`：设成 `chrome`（或 `msedge`）就驱动机器上已装的浏览器；不设时仍用 Playwright 自带那份，本机与 CI 的默认行为不变。
 - e2e 的浏览器上下文统一用 `e2e/browser-context.mjs` 的 `newContext()` 创建：它会预先关掉「开启完成任务通知」那条提示。那条提示也是 `role="dialog"` 并盖住右下角按钮，在别的机器上（实测 Windows）会让 `getByRole("dialog")` 命中两个元素、点击被它拦截。新写的用例请走这个 helper，别直接 `browser.newContext()`。
+- 需要复现「CI(ubuntu) 才出现」的问题时，用 syynas 上停着的容器 `pi-web-linux`（`node:22-bookworm`，容器内 `/work` 已经 `npm ci` 过，`/src` 挂 `E:\project\pi-web-linux`）：`docker start pi-web-linux` 之后 `docker exec pi-web-linux bash -lc "cd /work && PI_WEB_TEST_CONCURRENCY=4 node scripts/run-tests.mjs"`，659 个文件约 2 分钟。容器以 root 运行，所以 `chmod` 类（只读目录）、SIGKILL/进程组、npm 网络相关的用例会假失败，别当成真 bug。
 - **syynas 上只跑 e2e，不跑全量单测**：Windows 的文件权限（`chmod` 不生效，实测 0600 断言拿到 0666）与路径语义让 659 个文件里有 77 条必然失败，那是环境差异不是代码问题。单测与 `tsc` 的权威关卡仍是 CI（ubuntu）与本机 macOS 手动跑；syynas 只负责 e2e。
 - Windows 侧自带的 `curl` 走不通（一律返回 000），探网络要用 Node 的 `fetch`。远端 `e2e/run.mjs` 自己会给子进程设临时 `PI_CODING_AGENT_DIR`，与本机无关，不要在那里复制 `.env.local`。
 
