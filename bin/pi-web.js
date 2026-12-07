@@ -20,7 +20,7 @@ const { getHelpText, parseCommandLine } = require("./pi-web-options");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { getNextNodeArgs } = require("./pi-web-node-args");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { ignoreClosedOutput, wireChildProcessLifecycle } = require("./process-lifecycle");
+const { ignoreClosedOutput, wireChildProcessLifecycle, exitAfterFlush } = require("./process-lifecycle");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { rotatePreviewSecrets, getRotationWarning } = require("./rotate-preview-secrets");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -31,6 +31,8 @@ const { createRunRecordTracker, getOpenUrl, getRunDir } = require("./run-records
 const { getPackageVersion, runCommand } = require("./pi-web-commands");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { formatReachableAddresses } = require("./network-addresses");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const { installRuntimeLogging } = require("./runtime-log");
 
 let launchOptions;
 try {
@@ -73,6 +75,7 @@ function exitWhenIdle(code) {
 function startServer({ port, hostname, openBrowser }) {
   ignoreClosedOutput();
 
+  const runtimeLogging = installRuntimeLogging();
   const pkgDir = path.join(__dirname, "..");
   const nextDir = path.join(pkgDir, ".next");
 
@@ -96,7 +99,7 @@ function startServer({ port, hostname, openBrowser }) {
 
   if (!fs.existsSync(nextDir)) {
     console.error("Build artifacts not found. Please report this issue.");
-    process.exit(1);
+    return exitAfterFlush(1, () => runtimeLogging?.flush());
   }
 
   // Replace the published preview-mode secrets with fresh random values so the
@@ -106,7 +109,7 @@ function startServer({ port, hostname, openBrowser }) {
   if (!rotation.ok) {
     // 轮换失败时不能带着公开构建包内的密钥启动，否则 Next 会跳过登录代理。
     console.error(getRotationWarning(rotation.reason));
-    process.exit(1);
+    return exitAfterFlush(1, () => runtimeLogging?.flush());
   }
 
   if (!loopbackHostnames.has(hostname)) {
@@ -131,10 +134,11 @@ function startServer({ port, hostname, openBrowser }) {
   // instead of running on with nobody to stop it (lib/server-process.ts).
   const child = spawn(process.execPath, getNextNodeArgs(nextBin, nextArgs), {
     cwd: pkgDir,
-    stdio: ["inherit", "pipe", "inherit", "ipc"],
+    stdio: ["inherit", "pipe", "pipe", "ipc"],
     env: { ...process.env, PI_WEB_HOSTNAME: hostname, PI_WEB_LAUNCHER_IPC: "1" },
   });
-  wireChildProcessLifecycle(child);
+  child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+  wireChildProcessLifecycle(child, process, undefined, console.error, () => runtimeLogging?.flush());
 
   // Port 0 lets the OS pick a port we never learn, so such a server gets no record.
   const runRecord = createRunRecordTracker({

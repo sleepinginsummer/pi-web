@@ -88,18 +88,20 @@ start_service() {
     return 1
   fi
   mkdir -p "$RUNTIME_ROOT"
-  if [ -s "$SERVICE_LOG" ]; then mv -f "$SERVICE_LOG" "$SERVICE_LOG.1"; fi
+  # prod.log 由 launcher 按天/大小轮转，不再把旧日志固定覆盖为 .1。
 
   # 固定为本版本的真实安装路径，切换 current 不会改变在运行实例读取的 chunk。
   {
     printf '#!/bin/bash\nset -euo pipefail\n'
     printf 'export PATH=%q\n' "$HOME/.local/bin:$PATH"
     printf 'set -a\nsource %q\nset +a\n' "$SERVICE_CONFIG"
+    printf 'export PI_WEB_LOG_FILE=%q\n' "$SERVICE_LOG"
     printf 'cd %q\n' "$PACKAGE_ROOT"
     printf 'exec %q %q -H 0.0.0.0 -p %q --no-open\n' "$NODE_BINARY" "$PACKAGE_ROOT/bin/pi-web.js" "$SERVICE_PORT"
   } > "$RUNTIME_ROOT/run.sh"
   chmod 700 "$RUNTIME_ROOT/run.sh"
-  launchctl submit -l "$SERVICE_LABEL" -o "$SERVICE_LOG" -e "$SERVICE_LOG" -- /bin/bash "$RUNTIME_ROOT/run.sh"
+  # launcher 接管 stdout/stderr 落盘；launchctl 不持有旧日志 inode，轮转后才能真正释放空间。
+  launchctl submit -l "$SERVICE_LABEL" -o /dev/null -e /dev/null -- /bin/bash "$RUNTIME_ROOT/run.sh"
 
   local service_pid health_host
   health_host="${PI_WEB_ALLOWED_HOSTS:-127.0.0.1}"

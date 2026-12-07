@@ -27,6 +27,7 @@ export const STREAM_CLOSED = 2;
  */
 export interface StreamEventSource {
   readonly readyState: number;
+  readonly transport?: "broker" | "direct" | "closed";
   onopen: ((event: Event) => void) | null;
   /** 后接入共享上游时需要自行补一次服务端状态重放（待处理问卷/审批）。 */
   onNeedsReplay?: ((url: string) => void) | null;
@@ -242,6 +243,7 @@ function buildStreamSource(url: string, priority: StreamPriority): { source: Str
     get readyState() {
       return direct ? direct.readyState : readyState;
     },
+    get transport() { return transport; },
     onopen: null,
     onmessage: null,
     onerror: null,

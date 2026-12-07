@@ -6,6 +6,7 @@ import {
 } from "./agent-event-wire";
 import type { DebugEventStream } from "./debug-types";
 import { errorMessage } from "./errors";
+import type { RequestDiagnostics } from "./request-diagnostics";
 
 export interface AgentEventStreamSession {
   readonly isStreaming: boolean;
@@ -16,6 +17,7 @@ export interface AgentEventStreamSession {
 }
 
 export interface AgentEventStreamOptions {
+  diagnostics?: RequestDiagnostics;
   /** 只用于调试面板标记连接来源，不影响会话存活。 */
   holder?: string | null;
   address?: string | null;
@@ -216,6 +218,7 @@ export function createAgentEventStream(
       const cleanup = (closeController: boolean | "error", reason?: Error) => {
         if (closed) return;
         closed = true;
+        options.diagnostics?.finish("closed_before_ready");
         activeStreamClosers.delete(cleanup);
         streamInfos.delete(cleanup);
         if (heartbeat !== null) clearInterval(heartbeat);
@@ -323,6 +326,7 @@ export function createAgentEventStream(
             return;
           }
 
+          options.diagnostics?.stage("replay_subscription");
           const bufferedEvents: AgentEventLike[] = [];
           let snapshotPublished = false;
           const handleEvent = (event: AgentEventLike) => {
@@ -355,6 +359,7 @@ export function createAgentEventStream(
           }
           unsubscribe = stopListening;
 
+          options.diagnostics?.stage("replay_preparation");
           const snapshot = session.streamingMessage;
           // 初始批次先合并工具更新，结束事件会撤销对应进度；过期副本不进入投影和序列化。
           const latestToolUpdates = new Map<unknown, AgentEventLike>();
@@ -439,6 +444,7 @@ export function createAgentEventStream(
           // 所有可失败准备均已完成，保持就绪、普通回放、快照、已合并工具进度的线序。
           enqueuePayload(connectedData);
           info.connectedAt = Date.now();
+          options.diagnostics?.finish("connected");
           for (const prepared of replay) if (prepared) enqueuePayload(prepared.data, { droppable: prepared.droppable });
           if (preparedSnapshot) enqueuePayload(preparedSnapshot.data);
           for (const prepared of preparedToolUpdates) enqueuePayload(prepared.data, { droppable: true });
@@ -449,6 +455,7 @@ export function createAgentEventStream(
           snapshotPublished = true;
         } catch (error) {
           if (closed) return;
+          options.diagnostics?.finish("startup_failed", error);
           encode({
             type: "startup_error",
             errorMessage: `Failed to start agent: ${errorMessage(error)}`,

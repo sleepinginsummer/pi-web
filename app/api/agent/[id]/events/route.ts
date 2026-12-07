@@ -4,6 +4,7 @@ import { createAgentEventStream } from "@/lib/agent-event-stream";
 import type { AgentEventLike } from "@/lib/agent-event-wire";
 import { isValidLivenessHolder } from "@/lib/session-liveness";
 import { describeStreamClient } from "@/lib/stream-client";
+import { traceRequest } from "@/lib/request-diagnostics";
 
 export const dynamic = "force-dynamic";
 
@@ -29,6 +30,7 @@ export async function GET(
   if (req.signal.aborted) return new Response(null, { status: 204 });
   const holderParam = new URL(req.url).searchParams.get("holder");
   const holder = isValidLivenessHolder(holderParam) ? holderParam : null;
+  const diagnostics = traceRequest("event_stream", { sessionId: id, holder, ...describeStreamClient(req.headers) }, req.signal);
 
   // Fast path: already-running session. The cold start remains a promise so
   // the SSE transport can flush headers and heartbeat before SDK startup.
@@ -41,14 +43,18 @@ export async function GET(
   if (existingSession?.isAlive()) {
     sessionPromise = Promise.resolve(existingSession);
   } else {
-    const filePath = await resolveSessionPath(id);
+    diagnostics.stage("resolve_session");
+    const filePath = await resolveSessionPath(id).catch((error) => { diagnostics.finish("failed", error); throw error; });
     if (!filePath) {
+      diagnostics.finish("not_found");
       return new Response("Session not found", { status: 404 });
     }
+    diagnostics.stage("runtime_start");
     sessionPromise = startRpcSession(id, filePath, undefined).then(({ session: started }) => started);
   }
 
   const stream = createAgentEventStream(req, id, sessionPromise, {
+    diagnostics,
     holder,
     ...describeStreamClient(req.headers),
     onEvent: (event) => {

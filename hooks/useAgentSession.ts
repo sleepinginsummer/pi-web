@@ -45,6 +45,7 @@ import { getPreferredCustomTools, getPreferredToolPreset, setPreferredCustomTool
 import type { ToolPreset } from "@/lib/tool-presets";
 import { AgentCommandError, EXTENSION_REPORTED_CODE, agentStatusUrl, isPromptRejectedError, sendAgentCommand } from "@/lib/agent-client";
 import { peekPageId } from "@/lib/page-debug";
+import { reportConnectionOutcome } from "@/lib/connection-diagnostics-client";
 import { commandNameOf, runStatePhase } from "@/lib/chat-phase-label";
 import { SESSION_LEASE_TIMEOUT_MS, type SessionLeaseReply } from "@/lib/agent-event-connection";
 import type { DebugClientLease, DebugClientSession } from "@/lib/debug-types";
@@ -582,8 +583,8 @@ function setPendingHistoryEdit(sessionId: string, entryId: string | null): void 
 const EVENT_STREAM_IDLE_GRACE_MS = 30_000;
 const AGENT_STATE_RECONCILE_MS = 15_000;
 const BASH_STATE_RECONCILE_MS = 1_000;
-// AgentSession 冷启动可能包含模型、扩展和资源初始化，5 秒不足以覆盖正常启动耗时。
-const EVENT_STREAM_CONNECT_TIMEOUT_MS = 15_000;
+// 冷启动、回放准备和共享连接排队可能超过 15 秒；只延长握手期限，收到 connected 即继续。
+const EVENT_STREAM_CONNECT_TIMEOUT_MS = 45_000;
 const NOTICE_EXIT_ANIMATION_MS = 180;
 
 type EventStreamConnectionStatus = "connected" | "timeout" | "closed" | "startup_error";
@@ -2253,6 +2254,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       && (existing.recovering || existing.source.readyState === STREAM_OPEN || !existing.settled)) return existing.promise;
     closeEvents();
     // 长连接经由同源 SharedWorker broker：连接数与窗口数解耦（不可用时自动直连）。
+    const connectionStartedAt = Date.now();
     const es = createStreamSource(`/api/agent/${encodeURIComponent(sid)}/events`);
     // 共享上游只对第一个订阅者重放待处理问卷/审批；后接入的窗口自己补一次，
     // 否则第二个窗口看不到正在等的问卷，也无法接手回答。
@@ -2271,6 +2273,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         settled = true;
         if (eventStreamConnectionRef.current?.source === es) eventStreamConnectionRef.current.settled = true;
         clearTimeout(timeout);
+        reportConnectionOutcome(sid, connectionStartedAt, status, es);
         resolve({ status, source: es, errorMessage, retryable });
       };
       const timeout = setTimeout(() => settle("timeout"), EVENT_STREAM_CONNECT_TIMEOUT_MS);
@@ -2316,6 +2319,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               // 第一次等待已向调用方报告失败，恢复后更新缓存结果，后续发送不再拿到旧失败。
               if (settled) connection.promise = Promise.resolve({ status: "connected", source: es });
             }
+            if (settled) reportConnectionOutcome(sid, connectionStartedAt, "connected", es);
             settle("connected");
             // /state 可能早于冷启动完成返回；建连后重新读取扩展状态。
             // 与预读共用同一个入口：坐标在发请求前取，回来后按同一序号规则投影，

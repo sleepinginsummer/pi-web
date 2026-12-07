@@ -1,3 +1,4 @@
+import type { RequestDiagnostics } from "./request-diagnostics";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAgentSessionFromServices, createAgentSessionServices, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
@@ -2634,7 +2635,7 @@ export class AgentSessionWrapper {
     return release;
   }
 
-  async send(command: Record<string, unknown>): Promise<unknown> {
+  async send(command: Record<string, unknown>, diagnostics?: RequestDiagnostics): Promise<unknown> {
     // `steer` / `follow_up` 就是带 `streamingBehavior` 的提示，在入口一次归一：每条提交只做一次
     // 启动等待、只经过一个提交锁入口。递归回 `send()` 会让它多等一次扩展绑定与模型初始化，
     // 后到的普通提示反而先拿到锁（流式回合里 B 会插到先提交的 A 前面）。
@@ -2663,13 +2664,16 @@ export class AgentSessionWrapper {
     if (waitsForPromptStartup) this.preparingPrompts += 1;
     try {
       if (this.shouldWaitForExtensions(type)) {
+        diagnostics?.stage("extension_binding");
         await this.waitForExtensionsBound();
+        diagnostics?.stage("startup_model");
         await this.waitForStartupModelSwitch();
       }
     } finally {
       if (waitsForPromptStartup) this.preparingPrompts -= 1;
     }
     // 扩展初始化可能跨越外部写入；实际 dispatch 前再次校验。
+    diagnostics?.stage("dispatch_disk_freshness");
     if (!canRunWithExternalSessionChange(type) && this.diskFreshness() !== "current") {
       throw new SessionFileConflictError();
     }
@@ -2690,6 +2694,7 @@ export class AgentSessionWrapper {
         // Serialize only admission. Once the preceding prompt has either
         // passed or failed preflight, the SDK can atomically decide whether
         // this submission starts a run or joins its streaming queue.
+        diagnostics?.stage("admission_lock");
         const releaseAdmission = await this.acquirePromptAdmission();
         try {
           // Stop 落在等待期间（启动、提交锁）时，这条提交是 Stop 之前发的，不该再当作新提交开一轮：
@@ -2707,6 +2712,7 @@ export class AgentSessionWrapper {
           // (inside code or escaped) stay as text. After admission, so a prompt
           // whose referenced file is still being read is never overtaken by one
           // sent after it; inside the try, so a failed read releases admission.
+          diagnostics?.stage("session_references");
           const promptMessage = await expandSessionReferences(
             command.message as string,
             (id, maxChars) => resolveSessionReferenceForSend(
@@ -2785,6 +2791,7 @@ export class AgentSessionWrapper {
             ? mcpPromptPreparation(typeof command.message === "string" ? command.message : "", this.extensionCommandCandidates())
             : "none";
           if (this.mcpHost && mcpPreparation !== "none") {
+            diagnostics?.stage("mcp_preparation");
             const controller = new AbortController();
             const waited = this.mcpHost.prepareForPrompt(controller.signal, { wait: mcpPreparation === "wait" })
               .catch((error: unknown) => {
@@ -2877,6 +2884,7 @@ export class AgentSessionWrapper {
           let stopSwallowed = false;
           const stopEpochAtDispatch = this.stopEpoch;
           const guardTicket = this.submitGuard?.begin(stopEpochAtDispatch);
+          diagnostics?.stage("sdk_preflight");
           try {
             prompt = this.inner.prompt(multiSkill.text, {
               ...(multiSkill.expanded ? { expandPromptTemplates: false } : {}),

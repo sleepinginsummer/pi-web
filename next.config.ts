@@ -4,6 +4,8 @@ import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 
 const configDir = dirname(fileURLToPath(import.meta.url));
+// Next 按传入的项目目录加载配置；进程 cwd 可以是别处。只写运行时环境，不烘焙构建机绝对路径。
+process.env.PI_WEB_RUNTIME_PACKAGE_ROOT = configDir;
 const { version } = JSON.parse(readFileSync(join(configDir, "package.json"), "utf8")) as { version: string };
 let piVersion = "unknown";
 try {

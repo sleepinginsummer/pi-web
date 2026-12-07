@@ -1,5 +1,12 @@
 # Sessions, branching and live events
 
+## 连接与发送诊断日志
+
+- `lib/request-diagnostics.ts` 为事件连接和消息提交生成 traceId，记录收到请求、固定阶段名、阶段/总耗时、每 5 秒的等待状态、客户端取消和最终结果；异常只记类型，不记消息正文、图片或任意上游错误文本。提交保留浏览器 requestId，与原有接受日志关联。
+- `hooks/useAgentSession.ts` 在事件握手结束时上报浏览器结果，45 秒超时与提交的 60 秒超时分开。`POST /api/diagnostics/connection` 只接受最多 2KB 的固定状态字段，记录原始客户端时间、页面 ID、broker/direct 传输、readyState、页面可见性与联网状态；上报失败只写控制台，不影响发送或自动重发。服务端 `event_stream` 阶段覆盖路径解析、runtime 创建、订阅回放与回放准备，`connected` 表示已将就绪帧入队，不等同于浏览器已收到。
+- `bin/runtime-log.js` 捕获运行进程 stdout/stderr，`bin/async-runtime-log.js` 只负责有界投递，所有落盘、轮转和清理都在 `bin/runtime-log-worker.js` 工作线程内执行。未确认队列（含线程消息队列）最多 4MiB/1024 条，单次投递最多 256KiB；超限省略并在恢复后写省略量，线程或磁盘失败不回退主线程同步写入。正式 launcher 在 Next 的 exit 后最多等 2 秒排空 stdout/stderr，超时主动关闭管道，再经统一 exitAfterFlush 最多等 2 秒排空日志；正常 close、排空超时和启动失败都只退出一次。强制退出可能丢最后一段。
+- 工作线程按 UTC 日期或 10MiB 轮转，每分钟清理，最多保留 7 天，总预算 300MiB，超量从最旧归档删除。只管理指定日志及同名前缀的轮转文件（兼容旧 `.1`），不跟随符号链接。默认 `<agentDir>/logs/pi-web.log`，`PI_WEB_LOG_FILE` 可指定路径。正式 launcher 接管 Next 子进程 stdout/stderr，Next 配置在运行时将自己的 configDir 登记为 PI_WEB_RUNTIME_PACKAGE_ROOT，开发 instrumentation 据此从项目 bin 原样加载，不依赖调用者 cwd 或构建机路径；日志模块加载失败只警告，不中断服务初始化；须在 `exitWithLauncher()` 删除环境标记前记住是否由 launcher 启动，以免父子进程双写。
+
 ## AgentSession lifecycle (`lib/rpc-manager.ts`)
 - One `AgentSessionWrapper` per session id in `globalThis.__piSessions` (`globalThis` survives Next.js hot reload; a module-level Map does not). Concurrent `startRpcSession()` calls share one start Promise (`globalThis.__piStartLocks`). Idle timeout: 10 minutes (`PI_WEB_IDLE_TIMEOUT_MS`, `0` disables).
 - Stop cannot cancel a run awaiting a promise that ignores the abort signal (a third-party extension handler or tool): `inner.abort()` never returns. So Stop (`abort`, `abort_bash`) sets `forceShutdownOnIdle` and arms the idle timer, shutting the wrapper down one idle timeout after the first Stop even while it runs. Later commands (a reload's `get_tools`, Stop again) must not push that deadline back; with `PI_WEB_IDLE_TIMEOUT_MS=0` it still arms, at 10 minutes.

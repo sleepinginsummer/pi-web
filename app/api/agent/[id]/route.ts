@@ -15,6 +15,7 @@ import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
 import { EXTENSION_REPORTED_CODE } from "@/lib/agent-client";
 import { readSessionMcpSnapshot } from "@/lib/session-mcp";
 import { errorMessage } from "@/lib/errors";
+import { traceRequest, type RequestDiagnostics } from "@/lib/request-diagnostics";
 
 /**
  * 会话列表只依赖会话文件中的持久化数据。查询类命令不需要淘汰缓存，
@@ -78,6 +79,7 @@ export async function POST(
   const { id } = await params;
   let commandType: string | undefined;
   let promptAccepted = false;
+  let diagnostics: RequestDiagnostics | undefined;
 
   try {
     const body = await req.json() as { type: string; [key: string]: unknown };
@@ -85,11 +87,14 @@ export async function POST(
 
     const identityMode = getSubmitMode(body.type);
     if (identityMode) {
+      diagnostics = traceRequest("message_submit", { sessionId: id, mode: identityMode,
+        requestId: typeof body.requestId === "string" ? body.requestId.slice(0, 64) : null }, req.signal);
       const identityError = submitIdentityError(id, body);
       if (identityError) return identityError;
     }
 
     // 运行中仍允许 Stop 和只读状态命令；不可确认完整性的文件禁止再写入。
+    diagnostics?.stage("disk_freshness");
     const current = getRpcSession(id);
     const currentFreshness = current?.isAlive() ? current.diskFreshness() : null;
     if (current?.isAlive() && currentFreshness !== "current") {
@@ -117,6 +122,7 @@ export async function POST(
       });
     }
 
+    diagnostics?.stage("runtime_start");
     let session = getRpcSession(id);
     if (!session?.isAlive()) {
       const filePath = await resolveSessionPath(id);
@@ -131,7 +137,8 @@ export async function POST(
       if (identityError) return identityError;
     }
 
-    const result = await session.send(body);
+    const result = await session.send(body, diagnostics);
+    diagnostics?.finish("accepted");
     promptAccepted = body.type === "prompt";
     if (shouldInvalidateSessionList(body.type)) invalidateSessionListCache();
     if (isShadowSettingCommandResult(result)) {
@@ -152,6 +159,7 @@ export async function POST(
 
     return NextResponse.json({ success: true, data: result });
   } catch (error) {
+    diagnostics?.finish("failed", error);
     if (error instanceof SessionFileConflictError) {
       return NextResponse.json(
         { ...sessionExternalWritePayload(error.message), accepted: false },
@@ -170,6 +178,8 @@ export async function POST(
         ? { code: "prompt_rejected", accepted: false }
         : {}),
     }, { status: status === 404 ? status : 500 });
+  } finally {
+    diagnostics?.finish("rejected");
   }
 }
 

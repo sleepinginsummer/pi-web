@@ -34,7 +34,9 @@ function setup(t) {
   let noticeState = { visible: [], pending: [] };
   let noticeSequence = 0;
   const sandbox = {
-    STREAM_CLOSED: 2, STREAM_OPEN: 1, EVENT_STREAM_CONNECT_TIMEOUT_MS: 15000,
+    STREAM_CLOSED: 2, STREAM_OPEN: 1,
+    EVENT_STREAM_CONNECT_TIMEOUT_MS: Number(source.match(/const EVENT_STREAM_CONNECT_TIMEOUT_MS = ([\d_]+);/)[1].replaceAll("_", "")),
+    reportConnectionOutcome() {},
     setTimeout, clearTimeout, AbortController, console,
     eventSourceRef: { current: null }, eventStreamConnectionRef: { current: null },
     eventStreamStartupFailureRef: { current: null }, sessionIdRef: { current: "a" },
@@ -202,12 +204,29 @@ test("HTTP 已打开但没有 connected 时，超时不能当作就绪", async t
   const env = setup(t);
   let outcome;
   const waiting = env.ensureEventsConnected("a").then(() => { outcome = "ready"; }, error => { outcome = error.status; });
-  t.mock.timers.tick(15000);
+  t.mock.timers.tick(15_000);
+  await settle();
+  assert.equal(outcome, undefined, "超过旧的 15 秒期限仍应继续等待");
+  t.mock.timers.tick(29_999);
+  await settle();
+  assert.equal(outcome, undefined);
+  t.mock.timers.tick(1);
   await settle();
   assert.equal(outcome, "timeout");
   await waiting;
 });
 
+test("慢连接在 30 秒收到 connected 即继续，不必等满 45 秒", async t => {
+  const env = setup(t);
+  let outcome;
+  const waiting = env.ensureEventsConnected("a").then(() => { outcome = "ready"; }, error => { outcome = error.status; });
+  t.mock.timers.tick(30_000);
+  await settle();
+  assert.equal(outcome, undefined);
+  env.sources[0].emit({ type: "connected" });
+  await waiting;
+  assert.equal(outcome, "ready");
+});
 test("切换会话后可以重新连接，不继承先前的超限失败", async t => {
   const env = setup(t);
   const first = env.connectEvents("a");

@@ -2,12 +2,26 @@ import { configureHttpDispatcherFromSettings } from "@/lib/http-dispatcher";
 import { closeAllAgentEventStreams } from "@/lib/agent-event-stream";
 import { applyCodemodeWorkerDefault } from "@/lib/codemode-workers";
 import { exitWithLauncher, ignoreClosedOutput } from "@/lib/server-process";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 
 export async function registerNodeInstrumentation(): Promise<void> {
   // Before anything else: a dead stdout or stderr must not become an
   // uncaughtException loop, and a server whose launcher is gone shuts down.
   ignoreClosedOutput();
+  const hasLauncher = process.env.PI_WEB_LAUNCHER_IPC === "1";
   exitWithLauncher();
+  if (!hasLauncher) {
+    try {
+      // 配置文件在运行时登记真实项目根；不依赖调用者 cwd 或构建产物中的源码绝对路径。
+      const packageRoot = process.env.PI_WEB_RUNTIME_PACKAGE_ROOT;
+      if (!packageRoot) throw new Error("运行日志未取得项目根目录");
+      const { installRuntimeLogging } = createRequire(join(packageRoot, "package.json"))("./bin/runtime-log.js");
+      installRuntimeLogging();
+    } catch (error) {
+      console.warn("[pi-web] 运行日志初始化失败，继续启动服务", error instanceof Error ? error.message : String(error));
+    }
+  }
   // Before any session can run a codemode script (lib/codemode-workers.ts).
   applyCodemodeWorkerDefault();
 
