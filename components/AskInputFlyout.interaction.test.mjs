@@ -52,9 +52,14 @@ function mount(t, questions = [question]) {
   const ask = { kind: "questionnaire", value: { toolCallId: "ask-mobile", questions, submitting: false, error: null } };
   const submitted = [];
   const actions = { submitQuestionnaire: (answers) => submitted.push(answers), cancelQuestionnaire() {}, select() {}, cancelSelect() {}, submitCustom() {}, stop() {} };
+  // 收起状态由父级持有（首屏重挂载时不会复位），所以这里也得给它一个状态容器。
+  const Harness = () => {
+    const [collapsed, setCollapsed] = React.useState(false);
+    return React.createElement(AskInputFlyout, { ask, actions, isMobile: true, collapsed, onCollapsedChange: setCollapsed });
+  };
   const view = render(React.createElement(I18nProvider, null,
     React.createElement("div", { className: "chat-window" },
-      React.createElement("div", { className: "composer-anchor" }, React.createElement(AskInputFlyout, { ask, actions, isMobile: true })))));
+      React.createElement("div", { className: "composer-anchor" }, React.createElement(Harness)))));
   const chat = view.container.querySelector(".chat-window");
   return { view, chat, bounds, submitted };
 }
