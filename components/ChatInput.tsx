@@ -2554,6 +2554,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     || compactResultText
     || compactError
     || textAttachment
+    // 引用会话的 chip 和附件、排队消息一样占着输入框上方的一行；工具条一旦浮起来
+    // （行高 0、内容绝对定位）就会和这一行叠在同一块区域，左侧上下文胶囊被压住。
+    || attachedReferences.length > 0
+    || retryInfo
   );
   const floatTopToolbar = !compact && attachedImages.length === 0 && !hasTopStackContent;
   return (

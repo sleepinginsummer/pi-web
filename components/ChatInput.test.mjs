@@ -364,6 +364,31 @@ test("renders the compact composer with the standard Send button and no session 
   assert.doesNotMatch(html, /type="file"|Attach files|Change tool preset/);
 });
 
+test("引用会话的 chip 把工具条从悬浮状态推回正常行", () => {
+  const draftKey = "new:/tmp/session-reference-float";
+  const render = (references) => {
+    if (references) setDraft(draftKey, { value: "", images: [], references });
+    else clearDraft(draftKey);
+    return renderToStaticMarkup(
+      React.createElement(I18nProvider, null, React.createElement(ChatInput, {
+        onSend() {}, onAbort() {}, isStreaming: false, draftKey,
+        modelState: emptyModelState, modelActions: emptyModelActions,
+      })),
+    );
+  };
+
+  try {
+    // 输入框上方没有东西时工具条浮在消息区里：行高 0、内容绝对定位，不占整行白底。
+    assert.match(render(null), /composer-top-row--floating/);
+    // 引用 chip 占掉这一行后必须回到正常行，否则两侧胶囊会被 chip 压住。
+    const html = render([{ id: "01a24f88-924c-738f-951e-cbb2d84fa826", title: "被引用的会话" }]);
+    assert.match(html, /被引用的会话/);
+    assert.doesNotMatch(html, /composer-top-row--floating/);
+  } finally {
+    clearDraft(draftKey);
+  }
+});
+
 test("the attach button always takes any file (#1101)", () => {
   const render = (props) => renderToStaticMarkup(
     React.createElement(I18nProvider, null, React.createElement(ChatInput, {
