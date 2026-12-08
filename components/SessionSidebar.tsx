@@ -1156,7 +1156,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                     return;
                   }
                   // 刚创建的成员会话可能尚未被列表扫描到，先查一次列表再打开。
-                  void fetch("/api/sessions", { cache: "no-store" })
+                  void fetch(`/api/sessions?id=${encodeURIComponent(sessionId)}`, { cache: "no-store" })
                     .then((res) => (res.ok ? res.json() : null))
                     .then((data: { sessions?: SessionInfo[] } | null) => {
                       const match = data?.sessions?.find((s) => s.id === sessionId);
@@ -1174,7 +1174,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                   void loadTeams();
                   void loadSessions(false);
                   if (openSession) {
-                    void fetch("/api/sessions", { cache: "no-store" })
+                    void fetch(`/api/sessions?id=${encodeURIComponent(openSession.sessionId)}`, { cache: "no-store" })
                       .then((res) => (res.ok ? res.json() : null))
                       .then((data: { sessions?: SessionInfo[] } | null) => {
                         const match = data?.sessions?.find((s) => s.id === openSession.sessionId);

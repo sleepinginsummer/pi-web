@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
 import { homedir } from "os";
+import { Readable } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import {
   allowFileRoot,
   getAllowedFileRoots,
@@ -308,13 +310,8 @@ export async function POST(
         continue;
       }
 
-      let bytes: Buffer;
-      try {
-        bytes = Buffer.from(await file.arrayBuffer());
-      } catch (error) {
-        errors.push({ name: uploadPath, error: errorMessage(error) });
-        continue;
-      }
+      // 每次重试重新打开 Blob 流，避免 arrayBuffer 再复制整份 100MiB 文件。
+      const content = () => Readable.fromWeb(file.stream() as NodeReadableStream<Uint8Array>);
 
       try {
         const destination = prepareUploadDestination(directory, uploadPath);
@@ -327,7 +324,7 @@ export async function POST(
           for (let attempt = 0; attempt < MAX_RENAME_ATTEMPTS && written === null; attempt += 1) {
             const candidate = uniqueUploadName(directory, file.name);
             try {
-              await fs.promises.writeFile(path.join(directory, candidate), bytes, { flag: "wx" });
+              await fs.promises.writeFile(path.join(directory, candidate), content(), { flag: "wx" });
               written = candidate;
             } catch (error) {
               if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
@@ -341,9 +338,9 @@ export async function POST(
 
         // `wx` refuses whatever appeared there since, a link included.
         if (strategy === "overwrite" && conflictSet.has(uploadPath)) {
-          await replaceUploadFile(destination, bytes);
+          await replaceUploadFile(destination, content());
         } else {
-          await fs.promises.writeFile(destination, bytes, { flag: "wx" });
+          await fs.promises.writeFile(destination, content(), { flag: "wx" });
         }
         uploaded.push(uploadPath);
         paths.push(destination);

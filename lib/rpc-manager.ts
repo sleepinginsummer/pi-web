@@ -27,6 +27,7 @@ import { isShadowMindSource, restoreShadowSessionSettingSafely, ShadowSessionSet
 import { parseShadowMindToggleCommand, SHADOW_MIND_SESSION_STATE } from "./shadow-session-protocol";
 import { createClonedSession, createForkedSession, forkLeafFor } from "./session-fork";
 import { forkPlanFor } from "./session-fork-truncate";
+import { attachRuntimeEntryStorage, getRuntimeEntryStorage, openRuntimeSessionManager } from "./runtime-entry-storage";
 import { markSessionRunSettled, markSessionRunStarted, noteSessionStopped } from "./restart-recovery";
 import { generateTitleForSessionFile } from "./session-file-title";
 import { recordSessionArtifactTargets } from "./session-artifact-targets";
@@ -110,7 +111,7 @@ import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./c
 import { createExactSystemPromptExtension } from "./exact-system-prompt";
 import { SubmitGuard, createSubmitGuardExtension } from "./submit-guard";
 import { isSystemPromptAddonExtension, projectEffectiveSystemPromptAddon } from "./system-prompt-addon";
-import { findMembershipBySession, listTeams } from "./teams";
+import { findMembershipBySession, listTeamMemberSessionIds } from "./teams";
 import { createPiWebBuiltinExtensions, createSubagentCodemodeExtension, createSubagentMcpExtensions } from "./builtin-extensions";
 import type { McpHost, McpMenuServerStatus } from "./mcp-host";
 import { readMcpAdapterCounts, type SessionMcpCounts } from "./session-mcp";
@@ -353,6 +354,8 @@ export function resolveEffectiveIdleTimeoutMs(baseTimeoutMs: number, sessionFile
 
 /** 同时保留在内存里的空闲 AgentSession 上限（运行中/有子代理/有活跃租约的会话不计入，也绝不回收）。 */
 export const MAX_IDLE_SESSIONS = 6;
+/** 文件字节仅作 SDK 常驻历史的容量代理；运行中、有租约等受保护会话可以超过预算。 */
+export const MAX_RETAINED_SESSION_BYTES = 256 * 1024 * 1024;
 
 const DEFAULT_EXTENSION_BINDING_WAIT_TIMEOUT_MS = 20_000;
 
@@ -431,6 +434,9 @@ export interface RpcSessionStartOptions {
 
 interface RpcStartupTimings {
   services?: number;
+  servicesConfigBefore?: number;
+  servicesSdk?: number;
+  servicesConfigAfter?: number;
   modelScope?: number;
   sessionCreate?: number;
   preferences?: number;
@@ -4533,18 +4539,40 @@ function registerRpcWrapper(wrapper: AgentSessionWrapper): void {
 export function evictExcessIdleSessions(
   excludeSessionId?: string,
   maxIdle = MAX_IDLE_SESSIONS,
+  maxRetainedBytes = MAX_RETAINED_SESSION_BYTES,
 ): string[] {
   if (SESSION_IDLE_TIMEOUT_MS === 0 || maxIdle < 0) return [];
   const candidates: AgentSessionWrapper[] = [];
+  const sizes = new Map<AgentSessionWrapper, number>();
+  let retainedBytes = 0;
   for (const wrapper of getRegistry().values()) {
-    if (excludeSessionId && wrapper.sessionId === excludeSessionId) continue;
-    if (typeof wrapper.isIdleEvictable === "function" && wrapper.isIdleEvictable()) {
-      candidates.push(wrapper);
+    if (typeof wrapper.isAlive === "function" && !wrapper.isAlive()) continue;
+    let bytes = 0;
+    if (wrapper.sessionFile) {
+      try {
+        bytes = statSync(wrapper.sessionFile).size;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.warn("[pi-web] 读取会话容量失败", { sessionId: wrapper.sessionId, error });
+        }
+      }
     }
+    const storage = wrapper.inner?.sessionManager ? getRuntimeEntryStorage(wrapper.inner.sessionManager) : undefined;
+    if (storage?.isActive) bytes = storage.estimatedRetainedBytes();
+    retainedBytes += bytes;
+    sizes.set(wrapper, bytes);
+    if (excludeSessionId && wrapper.sessionId === excludeSessionId) continue;
+    if (typeof wrapper.isIdleEvictable === "function" && wrapper.isIdleEvictable()) candidates.push(wrapper);
   }
-  if (candidates.length <= maxIdle) return [];
   candidates.sort((a, b) => a.getIdleActivityAt() - b.getIdleActivityAt());
-  const toEvict = candidates.slice(0, candidates.length - maxIdle);
+  const toEvict: AgentSessionWrapper[] = [];
+  let idleCount = candidates.length;
+  for (const wrapper of candidates) {
+    if (idleCount <= maxIdle && (maxRetainedBytes < 0 || retainedBytes <= maxRetainedBytes)) break;
+    toEvict.push(wrapper);
+    idleCount -= 1;
+    retainedBytes -= sizes.get(wrapper) ?? 0;
+  }
   const evictedIds: string[] = [];
   for (const wrapper of toEvict) {
     evictedIds.push(wrapper.sessionId);
@@ -5204,11 +5232,7 @@ export function getCompletionNotificationSuppressedRpcSessionIds(): string[] {
     }
   }
   // 团队普通成员完成任务后只需汇报给 Leader 或相关成员，不触发 pi-web 浏览器/声音完成通知。
-  for (const team of listTeams()) {
-    for (const member of team.members) {
-      if (member.role === "member") ids.add(member.sessionId);
-    }
-  }
+  for (const sessionId of listTeamMemberSessionIds()) ids.add(sessionId);
   return [...ids];
 }
 
@@ -5304,11 +5328,12 @@ export async function startRpcSession(
       invalidateSessionListCache();
       throw Object.assign(new Error("Session not found"), { status: 404 });
     }
-    sessionManager = SessionManager.open(sessionFile, undefined);
+    sessionManager = openRuntimeSessionManager(sessionFile);
   } else {
     if (!cwd) throw new Error("cwd is required for a new session");
     sessionManager = SessionManager.create(cwd, undefined);
   }
+  attachRuntimeEntryStorage(sessionManager);
   isolateSessionEntryPersistence(sessionManager);
   const sessionCwd = sessionManager.getCwd();
   const sessionEntries = sessionManager.getEntries() as unknown as SessionEntry[];
@@ -5382,7 +5407,9 @@ export async function startRpcSession(
     });
     startupStage = "services";
     let stageStartedAt = performance.now();
+    const configBeforeStartedAt = performance.now();
     const modelConfigSnapshot = await readModelsConfigSnapshot();
+    startupTimings.servicesConfigBefore = elapsedMs(configBeforeStartedAt);
     // Here the allow-list is the point: extensions stay loaded, their tools and what
     // the parent did not have stay out of the registry.
     if (sideChatTools) toolsOption = resolveShellTools(selectedToolNames ?? [], settingsManager.getDefaultTools());
@@ -5429,6 +5456,7 @@ export async function startRpcSession(
       ...(skillsBinding?.loaderOptions.extensionFactories ?? []),
     ];
     let loadedServices: Awaited<ReturnType<typeof createAgentSessionServices>> | null = null;
+    const servicesSdkStartedAt = performance.now();
     const services = await createAgentSessionServices({
       cwd: sessionCwd,
       agentDir,
@@ -5495,12 +5523,16 @@ export async function startRpcSession(
           },
       ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
     });
+    startupTimings.servicesSdk = elapsedMs(servicesSdkStartedAt);
     loadedServices = services;
     if (subagentResources?.codemode
       && !services.resourceLoader.getExtensions().extensions.some((extension) => extension.tools.has("codemode"))) {
       throw new Error("Code mode is unavailable: builtin:codemode was not registered");
     }
+    // 第二次读取用于检测 SDK 初始化期间的并发配置变更，不能省略或跨初始化持锁。
+    const configAfterStartedAt = performance.now();
     const modelConfigAfterServices = await readModelsConfigSnapshot();
+    startupTimings.servicesConfigAfter = elapsedMs(configAfterStartedAt);
     if (modelConfigSnapshot.generation !== modelConfigAfterServices.generation) {
       throw new Error("模型配置在 runtime 创建期间发生变化，请重试");
     }

@@ -44,6 +44,14 @@ jobs:
         env:
           NODE_ENV: development
       - run: npm run build
+      - name: 验证中文生产首屏与大会话存储
+        run: node e2e/performance-loading.mjs && node e2e/runtime-entry-storage.mjs && node e2e/launcher-lifetime.mjs
+        env:
+          E2E_SERVER_MODE: start
+      - name: 构建历史英文 E2E 使用的测试词典
+        run: npm run build
+        env:
+          PI_WEB_E2E_ENGLISH_FIXTURE: "1"
       - run: npm run test:e2e
         env:
           E2E_SERVER_MODE: start

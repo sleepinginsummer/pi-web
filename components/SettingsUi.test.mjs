@@ -60,8 +60,10 @@ test("provides one template for config layout and controls", () => {
   assert.match(cssSource, /@media \(max-width: 640px\)[\s\S]*?\.config-detail \{[\s\S]*?padding: 14px/);
 });
 
-test("loads settings presentation from its dedicated stylesheet", () => {
-  assert.match(layoutSource, /import "\.\/globals\.css";\s*import "\.\/settings\.css";/);
+test("loads settings presentation from its dedicated stylesheet", async () => {
+  assert.doesNotMatch(layoutSource, /import "\.\/settings\.css";/);
+  const panel = await readFile(new URL("./SettingsPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /import "@\/app\/settings\.css";/);
   assert.match(cssSource, /\.config-panel-root \{/);
   assert.match(cssSource, /\.settings-dialog-backdrop \{/);
   assert.doesNotMatch(globalCssSource, /\.config-panel-root \{/);

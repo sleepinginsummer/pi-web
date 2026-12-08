@@ -1,8 +1,8 @@
 import type { Content, Link, Parent, Root } from "mdast";
 import type { Element as HastElement, Root as HastRoot, RootContent as HastContent } from "hast";
 import { defaultUrlTransform, type Options as ReactMarkdownOptions } from "react-markdown";
-import rehypeKatex from "rehype-katex";
-import rehypeRaw from "rehype-raw";
+import { rehypeLazyKatex } from "./markdown-math";
+import { rehypeLazyRaw } from "./markdown-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
@@ -599,7 +599,8 @@ export function remarkAnswerHeadingMarkers() {
       if (node.type !== "heading" || typeof node.depth !== "number" || node.depth > 2) continue;
       node.data = {
         ...node.data,
-        hProperties: { ...node.data?.hProperties, "data-answer-heading": "1" },
+        // 使用 HAST 的规范属性名，不能依赖可选的 rehype-raw 替我们归一化。
+        hProperties: { ...node.data?.hProperties, dataAnswerHeading: "1" },
       };
     }
   };
@@ -848,11 +849,11 @@ function rehypeDisplayMathSource() {
 }
 
 export const markdownRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
-  rehypeRaw,
+  rehypeLazyRaw,
   ...markdownSanitizePlugins,
   rehypeMatchClobberedIds,
   rehypeDisplayMathSource,
-  [rehypeKatex, { throwOnError: false, strict: false }],
+  [rehypeLazyKatex, { throwOnError: false, strict: false }],
 ];
 
 /** GitHub's heading slugs for `#fragment` links, as a data attribute: two rendered documents never share an id. */
@@ -881,16 +882,16 @@ function markdownHeadingAnchors() {
 // A document whose `#fragment` links lead to its headings (Settings › Skills).
 // Anchors come before KaTeX, which writes each formula's text twice.
 export const markdownDocumentRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
-  rehypeRaw,
+  rehypeLazyRaw,
   ...markdownSanitizePlugins,
   markdownHeadingAnchors,
   rehypeDisplayMathSource,
-  [rehypeKatex, { throwOnError: false, strict: false }],
+  [rehypeLazyKatex, { throwOnError: false, strict: false }],
 ];
 
 export const markdownPreviewRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
-  rehypeRaw,
+  rehypeLazyRaw,
   ...markdownSanitizePlugins,
   rehypeMatchClobberedIds,
-  [rehypeKatex, { throwOnError: false, strict: false }],
+  [rehypeLazyKatex, { throwOnError: false, strict: false }],
 ];

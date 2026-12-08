@@ -12,7 +12,9 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 const { CompactionSummaryDetails, MessageView, ThinkingBlock, formatToolDuration, getTokenEstimateText, getToolCallInputText, replaceUserMessageText } = await jiti.import("./MessageView.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const { StreamingReply } = await jiti.import("./StreamingReply.tsx");
 const { createStreamingStore } = await jiti.import("../lib/streaming-message.ts");
 const { splitFinalAssistantBlocks } = await jiti.import("../lib/message-display.ts");

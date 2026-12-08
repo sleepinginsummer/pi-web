@@ -11,7 +11,9 @@ const jiti = createJiti(import.meta.url, {
 });
 const { InputControls, MobileComposerMenu, PreferenceToggles } = await jiti.import("./InputControls.tsx");
 const { InputControlsMenu } = await jiti.import("./InputControlsMenu.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 
 const modelState = {
   names: {},

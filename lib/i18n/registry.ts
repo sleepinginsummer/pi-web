@@ -1,8 +1,8 @@
-import { enLocale } from "./messages/en";
 import { zhCNLocale } from "./messages/zh-CN";
 import type { Locale, LocalePlugin } from "./types";
 
-const localePlugins: LocalePlugin[] = [enLocale, zhCNLocale];
+// 暂时只启用中文，避免英文消息进入页面的静态依赖。
+const localePlugins: LocalePlugin[] = [zhCNLocale];
 
 /**
  * 根据标识获取已注册的语言包。
@@ -21,13 +21,12 @@ export function getSupportedLocales(): string[] {
 /**
  * 将浏览器语言列表解析为 Pi Web 内置语言。
  * @param languages 浏览器按优先级排列的语言列表
- * @returns 匹配的内置语言，无法匹配时返回英语
+ * @returns 匹配的内置语言，无法匹配时返回简体中文
  */
 export function resolveBrowserLocale(languages: readonly string[]): Locale {
   for (const language of languages) {
     const normalized = language.toLowerCase();
-    if (normalized === "en" || normalized.startsWith("en-")) return "en";
     if (normalized === "zh" || normalized.startsWith("zh-")) return "zh-CN";
   }
-  return "en";
+  return "zh-CN";
 }

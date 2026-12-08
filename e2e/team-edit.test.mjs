@@ -14,7 +14,9 @@ dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; 
 const { cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { TeamSidebarSection } = await jiti.import("../components/TeamSidebarSection.tsx");
-const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
+const { I18nContext } = await jiti.import("../hooks/useI18n.tsx");
+const { createEnglishTestProvider } = await import("../components/__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 
 // 使用真实 React 表单检查确认流程；真实 Chromium 检查侧栏 transform 下的模态布局。
 test("团队编辑回填、二次确认、取消保留草稿、错误可见及目录展示", async (t) => {

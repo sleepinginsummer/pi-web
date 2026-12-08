@@ -126,3 +126,22 @@ test("弱网请求未完成时，重复可见事件复用同一轮读取", async
   await React.act(async () => t.mock.timers.tick(5_000));
   assert.equal(requests.length, 2, "完成后再等待完整间隔开始下一轮");
 });
+
+test("退避间隔使用刚返回的快照，回到前台仍立即刷新", async (t) => {
+  const { requests, root, respond } = await setup(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await React.act(() => root.render(React.createElement(Probe, {
+    url: "/api/test-idle", intervalMs: (snapshot) => snapshot?.value === "idle" ? 30_000 : 1_000,
+  })));
+  await respond(requests[0], { value: "idle" });
+  await React.act(async () => t.mock.timers.tick(29_999));
+  assert.equal(requests.length, 1);
+  await React.act(async () => t.mock.timers.tick(1));
+  assert.equal(requests.length, 2);
+  await respond(requests[1], { value: "running" });
+  await React.act(async () => t.mock.timers.tick(1_000));
+  assert.equal(requests.length, 3);
+  await respond(requests[2], { value: "idle" });
+  await React.act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+  assert.equal(requests.length, 4);
+});

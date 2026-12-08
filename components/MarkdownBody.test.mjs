@@ -11,7 +11,12 @@ const jiti = createJiti(import.meta.url, {
 });
 const { MarkdownBody } = await jiti.import("./MarkdownBody.tsx");
 const { normalizeDisplayMath, markdownPreviewRemarkPlugins, markdownPreviewRehypePlugins } = await jiti.import("../lib/markdown.ts");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+// SSR 断言针对按需资源已就绪的最终渲染。
+await (await jiti.import("../lib/markdown-math.ts")).loadMarkdownMath();
+await (await jiti.import("../lib/markdown-raw.ts")).loadMarkdownHtml();
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 
 function renderMarkdown(markdown, props = {}) {
   return renderToStaticMarkup(

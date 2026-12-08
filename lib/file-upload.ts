@@ -183,7 +183,7 @@ export function prepareUploadDestination(directory: string, uploadPath: string):
 }
 
 /** Keep the old entry intact until its complete replacement can be renamed over it. */
-export async function replaceUploadFile(destination: string, bytes: Buffer): Promise<void> {
+export async function replaceUploadFile(destination: string, bytes: Buffer | AsyncIterable<Uint8Array>): Promise<void> {
   const stat = await fs.promises.lstat(destination);
   if (!stat.isFile() || stat.isSymbolicLink()) {
     throw new Error("Cannot replace a directory or symbolic link");

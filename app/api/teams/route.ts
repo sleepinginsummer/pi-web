@@ -1,17 +1,15 @@
 import { NextResponse } from "next/server";
 import { createHash } from "node:crypto";
 import { provisionTeam } from "@/lib/team-runtime";
-import { listTeamsAsync } from "@/lib/teams";
-import { summarizeTeam } from "@/lib/team-types";
+import { listTeamsAsync, readTeamSummaryResponse } from "@/lib/teams";
 import { isThinkingLevel } from "@/lib/thinking-levels";
 
 export async function GET(req: Request) {
   try {
-    const teams = await listTeamsAsync();
-    // 侧栏不消费看板正文和备注；保留默认完整响应供既有调用方使用。
     const summary = new URL(req.url).searchParams.get("summary") === "1";
-    const payload = JSON.stringify({ teams: summary ? teams.map(summarizeTeam) : teams });
-    const etag = `"${createHash("sha256").update(payload).digest("base64url")}"`;
+    const snapshot = summary ? await readTeamSummaryResponse() : null;
+    const payload = snapshot?.payload ?? JSON.stringify({ teams: await listTeamsAsync() });
+    const etag = snapshot?.etag ?? ('"' + createHash("sha256").update(payload).digest("base64url") + '"');
     const headers = { "Cache-Control": "no-store", ETag: etag };
     if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
     return new Response(payload, { headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } });

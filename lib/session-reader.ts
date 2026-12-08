@@ -312,8 +312,14 @@ async function loadAllSessions(): Promise<SessionInfo[]> {
  */
 /** One session's catalogue row, read from its file: as GET /api/sessions will list it. */
 export async function readSessionInfo(filePath: string): Promise<SessionInfo | null> {
-  const scanned = await scanSessionFileInfo(filePath);
-  return scanned ? (await buildSessionList([scanned]))[0] ?? null : null;
+  const scanned = await scanSessionFileInfo(filePath, { cached: true });
+  if (!scanned) return null;
+  const pathToId = new Map([[sessionPathKey(scanned.path), scanned.id]]);
+  if (scanned.parentSessionPath) {
+    const parentId = findSessionIdByPath(scanned.parentSessionPath);
+    if (parentId) pathToId.set(sessionPathKey(scanned.parentSessionPath), parentId);
+  }
+  return (await attachSessionProjectInfo([mapScannedSession(scanned, pathToId)]))[0] ?? null;
 }
 
 export async function listSessionSummaries(): Promise<SessionInfo[]> {

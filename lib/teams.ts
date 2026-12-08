@@ -1,12 +1,13 @@
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { withPrivateFileLock, writePrivateFileAtomicSync } from "./atomic-file";
 import { hasTeamRebuildSessionCommit, persistTeamRebuildSessionCommit } from "./team-rebuild-session-commit";
 import {
   TEAM_CARD_STATUSES,
+  summarizeTeam,
   type Team,
   type TeamCard,
   type TeamCardStatus,
@@ -294,6 +295,36 @@ export function listTeams(path = getTeamsPath()): Team[] {
   return readTeams(path).sort((a, b) => a.createdAt - b.createdAt);
 }
 
+/** 轮询只需要成员 ID；缓存小投影，避免共享可变的团队/看板对象。 */
+const memberSessionCache = new Map<string, { signature: string; ids: string[] }>();
+
+function teamQuerySignature(path: string): string | null {
+  try {
+    return [path, rebuildJournalPath(path)].map((file) => {
+      const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+      return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":") : "missing";
+    }).join("|");
+  } catch {
+    // stat 失败时仍走原读取路径，由存储读取逻辑报告错误，不复用旧名单。
+    return null;
+  }
+}
+
+export function listTeamMemberSessionIds(path = getTeamsPath()): string[] {
+  const signature = teamQuerySignature(path);
+  const cached = memberSessionCache.get(path);
+  if (signature !== null && cached?.signature === signature) return [...cached.ids];
+  const ids = [...new Set(readTeams(path).flatMap((team) => team.members
+    .filter((member) => member.role === "member").map((member) => member.sessionId)))];
+  // 读取期间发生发布时不缓存混合版本；下一次查询重新读取两份文件。
+  if (signature !== null && teamQuerySignature(path) === signature) {
+    memberSessionCache.delete(path);
+    memberSessionCache.set(path, { signature, ids });
+    if (memberSessionCache.size > 32) memberSessionCache.delete(memberSessionCache.keys().next().value!);
+  }
+  return [...ids];
+}
+
 /** HTTP 列表读取异步等待磁盘；只读路径保持恢复日志优先、不修复或改写存储。 */
 export async function listTeamsAsync(path = getTeamsPath()): Promise<Team[]> {
   let journal: RebuildJournal | undefined;
@@ -314,6 +345,39 @@ export async function listTeamsAsync(path = getTeamsPath()): Promise<Team[]> {
     }
     return [];
   }
+}
+
+const teamSummaryCache = new Map<string, { signature: string; payload: string; etag: string }>();
+
+async function teamQuerySignatureAsync(path: string): Promise<string | null> {
+  try {
+    return (await Promise.all([path, rebuildJournalPath(path)].map(async (file) => {
+      try {
+        const info = await stat(file, { bigint: true });
+        return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+        throw error;
+      }
+    }))).join("|");
+  } catch {
+    return null; // 保留 listTeamsAsync 的错误报告与恢复规则，不在 stat 失败时复用快照。
+  }
+}
+
+/** 摘要缓存只保留序列化的小投影；304 不再读取和归一化整块看板。 */
+export async function readTeamSummaryResponse(path = getTeamsPath()): Promise<{ payload: string; etag: string }> {
+  const signature = await teamQuerySignatureAsync(path);
+  const cached = teamSummaryCache.get(path);
+  if (signature !== null && cached?.signature === signature) return { payload: cached.payload, etag: cached.etag };
+  const payload = JSON.stringify({ teams: (await listTeamsAsync(path)).map(summarizeTeam) });
+  const etag = '"' + createHash("sha256").update(payload).digest("base64url") + '"';
+  if (signature !== null && await teamQuerySignatureAsync(path) === signature) {
+    teamSummaryCache.delete(path);
+    teamSummaryCache.set(path, { signature, payload, etag });
+    if (teamSummaryCache.size > 32) teamSummaryCache.delete(teamSummaryCache.keys().next().value!);
+  }
+  return { payload, etag };
 }
 
 export function getTeam(teamId: string, path = getTeamsPath()): Team | undefined {

@@ -33,16 +33,13 @@ export function useDevServers(cwd: string | null | undefined) {
   // 操作可能在切项目之后才完成：错误提示只能落在发起它的那个项目上。
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
-  // 轮询快慢看最近一次结果：ref 每次渲染更新，poller 的下一拍读它，
-  // 于是「有服务在启动」时不必重启轮询、也不会多发一次请求。
-  const latestRef = useRef<DevServerListResponse | null>(null);
-  const busy = (data: DevServerListResponse | null) => pending.size > 0
-    || Boolean(data?.servers.some((server) => server.status === "starting" || server.status === "stopping"));
+  // 下一周期直接读取刚收到的快照，空闲时退避，启动/停止期间保持快速刷新。
   const { data, error, refresh, setError } = usePolledJson<DevServerListResponse>(
     cwd ? `/api/servers?cwd=${encodeURIComponent(cwd)}` : null,
-    () => (busy(latestRef.current) ? BUSY_POLL_MS : IDLE_POLL_MS),
+    (snapshot) => pending.size > 0 || snapshot?.servers.some((server) => server.status === "starting" || server.status === "stopping")
+      ? BUSY_POLL_MS
+      : snapshot && !snapshot.errors.length && !snapshot.servers.some(isDevServerActive) ? 30_000 : IDLE_POLL_MS,
   );
-  latestRef.current = data;
 
   const run = useCallback(async (key: string, action: () => Promise<void>) => {
     setPending((current) => new Set(current).add(key));

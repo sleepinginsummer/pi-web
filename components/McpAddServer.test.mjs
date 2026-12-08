@@ -8,7 +8,9 @@ const jiti = createJiti(import.meta.url, {
 });
 const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const { McpAddServer } = await jiti.import("./McpAddServer.tsx");
 const { McpConfigView } = await jiti.import("./McpConfig.tsx");
 const { EMPTY_MCP_ADD_DRAFT } = await jiti.import("./mcp-add-helpers.ts");

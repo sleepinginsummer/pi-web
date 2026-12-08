@@ -15,13 +15,11 @@ export function useBackgroundCommands(cwd: string | null | undefined) {
   // 操作可能在切项目之后才完成：错误提示只能落在发起它的那个项目上。
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
-  const latestRef = useRef<BackgroundCommandListResponse | null>(null);
-  const busy = Boolean(latestRef.current?.commands.some((command) => command.status === "running" || command.status === "stopping"));
   const { data, error, refresh } = usePolledJson<BackgroundCommandListResponse>(
     cwd ? `/api/background-commands?cwd=${encodeURIComponent(cwd)}` : null,
-    () => (busy ? BUSY_POLL_MS : IDLE_POLL_MS),
+    (snapshot) => snapshot?.commands.some((command) => command.status === "running" || command.status === "stopping")
+      ? BUSY_POLL_MS : snapshot ? 30_000 : IDLE_POLL_MS,
   );
-  latestRef.current = data;
 
   useEffect(() => {
     setActionError(null);

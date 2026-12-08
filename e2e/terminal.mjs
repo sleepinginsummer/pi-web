@@ -43,9 +43,9 @@ const port = probe.address().port;
 await new Promise((resolve) => probe.close(resolve));
 const base = `http://127.0.0.1:${port}`;
 const log = createWriteStream(join(artifacts, "server.log"));
-const server = spawn(process.execPath, [join(root, "node_modules/next/dist/bin/next"), mode, "-H", "127.0.0.1", "-p", String(port)], {
+const server = spawn(process.execPath, [mode === "start" ? join(root, "bin/production-server.js") : join(root, "node_modules/next/dist/bin/next"), mode, "-H", "127.0.0.1", "-p", String(port)], {
   cwd: root,
-  env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1", HISTFILE: process.platform === "win32" ? "NUL" : "/dev/null", BASH_SILENCE_DEPRECATION_WARNING: "1", SHELL: process.platform === "win32" ? process.env.SHELL : "/bin/bash" },
+  env: { ...process.env, PI_WEB_E2E_ENGLISH_FIXTURE: mode === "dev" ? "1" : process.env.PI_WEB_E2E_ENGLISH_FIXTURE, PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1", HISTFILE: process.platform === "win32" ? "NUL" : "/dev/null", BASH_SILENCE_DEPRECATION_WARNING: "1", SHELL: process.platform === "win32" ? process.env.SHELL : "/bin/bash" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 server.stdout.pipe(log, { end: false });
@@ -156,11 +156,18 @@ try {
       await waitOutput(`SESSION:alive:${pid}`);
 
       // The terminal's own theme swaps xterm's palette in place and survives a reload.
-      const terminalBackground = () => page.locator(".terminal-panel:visible .xterm-viewport").evaluate((el) => getComputedStyle(el).backgroundColor);
+      const waitForTerminalBackground = async (color) => {
+        // xterm 6 将可见滚动区域迁至新容器，旧 viewport 不再承载调色板。
+        const element = await page.locator(".terminal-panel:visible .xterm-scrollable-element").elementHandle();
+        try {
+          // 面板属性先提交，xterm 再在后续绘制中应用调色板，等待最终可见样式。
+          await page.waitForFunction(({ element, color }) => getComputedStyle(element).backgroundColor === color, { element, color });
+        } finally { await element.dispose(); }
+      };
       const appTheme = await page.evaluate(() => document.documentElement.dataset.theme);
       await page.getByRole("button", { name: "Switch terminal to light theme", exact: true }).click();
       await page.locator('.terminal-panel:visible[data-terminal-theme="light"]').waitFor();
-      assert.equal(await terminalBackground(), "rgb(251, 251, 252)");
+      await waitForTerminalBackground("rgb(251, 251, 252)");
       assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), appTheme);
       await run("printf '\\nTHEME:%s:%s\\n' \"$PR695_TOKEN\" \"$$\"");
       await waitOutput(`THEME:alive:${pid}`);
@@ -172,9 +179,9 @@ try {
       await page.reload();
       await ready();
       await page.locator('.terminal-panel:visible[data-terminal-theme="light"]').waitFor();
-      assert.equal(await terminalBackground(), "rgb(251, 251, 252)");
+      await waitForTerminalBackground("rgb(251, 251, 252)");
       await page.getByRole("button", { name: "Switch terminal to dark theme", exact: true }).click();
-      assert.equal(await terminalBackground(), "rgb(17, 19, 24)");
+      await waitForTerminalBackground("rgb(17, 19, 24)");
       assert.equal(await page.evaluate(() => localStorage.getItem("pi-web:terminal-theme")), "dark");
       await run("printf '\\nREFRESH:%s:%s\\n' \"$PR695_TOKEN\" \"$$\"");
       // The history drawn after the reload holds the question asked above. Its answer typed at

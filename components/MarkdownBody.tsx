@@ -9,6 +9,8 @@ import { encodeFilePathForApi } from "@/lib/file-paths";
 import { isAudioPath, isVideoPath } from "@/lib/file-types";
 import { markdownTextLayoutRemarkPlugins, isExternalMarkdownHref, jumpToMarkdownFragment, markdownAppUrlTransform, markdownDocumentRehypePlugins, markdownRehypePlugins, markdownRemarkPlugins, markdownUrlTransform, markdownUserRemarkPlugins, normalizeDisplayMath, remarkAnswerHeadingMarkers } from "@/lib/markdown";
 import { splitStreamingMarkdown } from "@/lib/streaming-markdown-blocks";
+import { useMarkdownMath } from "@/hooks/useMarkdownMath";
+import { useMarkdownHtml } from "@/hooks/useMarkdownHtml";
 import { isPlantUmlLang } from "@/lib/plantuml";
 import { ImagePreview } from "./ImagePreview";
 import { MermaidBlock, CodeBlock } from "./MermaidBlock";
@@ -17,7 +19,7 @@ import { SvgBlock } from "./SvgBlock";
 
 const MarkdownLinkContext = createContext(false);
 
-type MarkdownRenderConfig = Pick<ReactMarkdownOptions, "remarkPlugins" | "rehypePlugins" | "urlTransform" | "components">;
+type MarkdownRenderConfig = Pick<ReactMarkdownOptions, "remarkPlugins" | "rehypePlugins" | "urlTransform" | "components"> & { mathReady: boolean; htmlReady: boolean };
 
 /** 代码块渲染：已解析的围栏与流式中未闭合的围栏共用同一分支，避免样式与行为分叉。 */
 function renderCodeBlock(raw: string, lang: string, isStreaming?: boolean) {
@@ -155,6 +157,8 @@ function renderListItems(children: ReactNode, ordered: boolean, start = 1) {
 // 整体 memo：父组件因无关状态重渲染时，相同正文不再重新解析。
 export const MarkdownBody = memo(function MarkdownBody({ children, className, isStreaming, cwd, sessionId, onOpenFile, onNavigateLink, keepLineBreaks, keepTextLayout, markAnswerHeadings, answerBlockIndex }: MarkdownBodyProps) {
   const normalizedMarkdown = useMemo(() => normalizeDisplayMath(children), [children]);
+  const mathReady = useMarkdownMath(normalizedMarkdown);
+  const htmlReady = useMarkdownHtml(normalizedMarkdown);
   // 回调和配置都通过 ref 读取，让 components 只随 cwd / 流式状态 / 是否有打开文件
   // 能力变化，块级 memo 才能在上游回调换身份时依然命中。
   const onOpenFileRef = useRef(onOpenFile);
@@ -284,8 +288,11 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
       // 没有文件打开回调时仍需保留 obsidian://、vscode:// 等桌面应用链接。
       urlTransform: hasOnOpenFile ? markdownUrlTransform : markdownAppUrlTransform,
       components,
+      // 公式就绪后使冻结块的 memo 失效一次，随后配置继续保持稳定。
+      mathReady,
+      htmlReady,
     };
-  }, [components, hasOnNavigateLink, hasOnOpenFile, keepLineBreaks, keepTextLayout, markAnswerHeadings]);
+  }, [components, hasOnNavigateLink, hasOnOpenFile, keepLineBreaks, keepTextLayout, markAnswerHeadings, mathReady, htmlReady]);
   // 流式期间把累积文本切成可缓存前缀块，每帧只重新解析仍在增长的尾部。
   const streamingSplit = useMemo(
     () => (isStreaming ? splitStreamingMarkdown(normalizedMarkdown) : null),

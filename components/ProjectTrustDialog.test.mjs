@@ -9,7 +9,9 @@ const jiti = createJiti(import.meta.url, {
 });
 const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const {
   ProjectTrustDialog,
   ProjectTrustDialogView,
@@ -20,7 +22,7 @@ const {
 const { enLocale } = await jiti.import("@/lib/i18n/messages/en.ts");
 const source = await readFile(new URL("./ProjectTrustDialog.tsx", import.meta.url), "utf8");
 const apiTypesSource = await readFile(new URL("../lib/api-types.ts", import.meta.url), "utf8");
-const settingsCss = await readFile(new URL("../app/settings.css", import.meta.url), "utf8");
+const trustCss = await readFile(new URL("../app/project-trust.css", import.meta.url), "utf8");
 const appShellSource = await readFile(new URL("./AppShell.tsx", import.meta.url), "utf8");
 
 const h = React.createElement;
@@ -333,7 +335,7 @@ test("the dialog takes focus when it opens and Escape closes it alone, even abov
   // Focus goes to the dialog itself: a screen reader reads its title, and no stray Enter trusts the folder.
   assert.match(html, /<div role="dialog" aria-modal="true" aria-labelledby="project-trust-title" aria-describedby="project-trust-description" tabindex="-1" class="project-trust-dialog">/);
   assert.match(source, /ref=\{dialogRef\}/);
-  assert.match(settingsCss, /\.project-trust-dialog:focus \{\s*outline: none;\s*\}/);
+  assert.match(trustCss, /\.project-trust-dialog:focus \{\s*outline: none;\s*\}/);
   // One listener for the dialog's life, in the capture phase (lib/stacked-dialog.ts), which
   // also hands focus back on close. While trusting, Escape is ignored like Cancel and the
   // backdrop, yet still stopped before Settings could close under the dialog.
@@ -378,18 +380,26 @@ test("every string the dialog shows is translated", async () => {
 });
 
 test("the dialog body scrolls inside a safe-area-aware backdrop", () => {
-  assert.match(settingsCss, /\.project-trust-backdrop \{[^}]*position: fixed;[^}]*padding: max\(16px, env\(safe-area-inset-top\)\) max\(16px, env\(safe-area-inset-right\)\) max\(16px, env\(safe-area-inset-bottom\)\) max\(16px, env\(safe-area-inset-left\)\);/);
-  assert.match(settingsCss, /\.project-trust-dialog \{[^}]*flex-direction: column;[^}]*max-width: 100%;[^}]*max-height: 100%;/);
-  assert.match(settingsCss, /\.project-trust-body \{[^}]*min-height: 0;[^}]*overflow: auto;/);
-  assert.match(settingsCss, /\.project-trust-footer \{[^}]*flex-shrink: 0;/);
+  assert.match(trustCss, /\.project-trust-backdrop \{[^}]*position: fixed;[^}]*padding: max\(16px, env\(safe-area-inset-top\)\) max\(16px, env\(safe-area-inset-right\)\) max\(16px, env\(safe-area-inset-bottom\)\) max\(16px, env\(safe-area-inset-left\)\);/);
+  assert.match(trustCss, /\.project-trust-dialog \{[^}]*flex-direction: column;[^}]*max-width: 100%;[^}]*max-height: 100%;/);
+  assert.match(trustCss, /\.project-trust-body \{[^}]*min-height: 0;[^}]*overflow: auto;/);
+  assert.match(trustCss, /\.project-trust-footer \{[^}]*flex-shrink: 0;/);
   // Repository text never keeps its own line breaks or runs of spaces, which could push a value's tail out of view.
   for (const selector of [".project-trust-mcp-target", ".project-trust-mcp-detail"]) {
-    const block = settingsCss.slice(settingsCss.indexOf(`${selector} {`));
+    const block = trustCss.slice(trustCss.indexOf(`${selector} {`));
     assert.match(block.slice(0, block.indexOf("}")), /white-space: normal;/, selector);
   }
   // iOS standalone can report env() as 0; the dialog gets the same fallback as Settings.
-  const standalone = settingsCss.slice(settingsCss.indexOf("@supports (-webkit-touch-callout: none)"));
-  assert.equal((standalone.match(/\.settings-dialog-backdrop,\s*\.project-trust-backdrop,\s*\.config-panel-root\.is-modal \{/g) ?? []).length, 2);
+  const standalone = trustCss.slice(trustCss.indexOf("@supports (-webkit-touch-callout: none)"));
+  assert.equal((standalone.match(/\.project-trust-backdrop \{/g) ?? []).length, 2);
+});
+
+// 冷打开必须具备布局，不能依靠先访问设置才加载共享规则。
+test("project trust styles load independently of Settings", async () => {
+  const layout = await readFile(new URL("../app/layout.tsx", import.meta.url), "utf8");
+  const settings = await readFile(new URL("../app/settings.css", import.meta.url), "utf8");
+  assert.match(layout, /import "\.\/project-trust\.css";/);
+  assert.doesNotMatch(settings, /\.project-trust-/);
 });
 
 test("the page keeps a refusal's reason for the dialog and follows the status the dialog read", async () => {

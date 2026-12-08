@@ -8,7 +8,9 @@ import { createJiti } from "jiti";
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { MessageView } = await jiti.import("../components/MessageView.tsx");
 const { CodemodeCallList } = await jiti.import("../components/CodemodeToolView.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("../components/__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const h = React.createElement;
 
 test("长工具名在窄屏上截断，普通卡片和子调用的开始时间、耗时保持可见", async () => {

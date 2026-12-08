@@ -32,6 +32,7 @@ const helperSource = await readFile(new URL("./mcp-add-helpers.ts", import.meta.
 const paneSource = await readFile(new URL("./McpAddServer.tsx", import.meta.url), "utf8");
 
 const messages = Object.fromEntries(getSupportedLocales().map((id) => [id, getLocalePlugin(id).messages]));
+messages.en = (await jiti.import("@/lib/i18n/messages/en.ts")).enLocale.messages;
 const translator = (locale) => (key, params) => translateMessage(locale, key, messages, params);
 const t = translator("en");
 

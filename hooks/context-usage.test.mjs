@@ -27,6 +27,7 @@ function setup() {
     setExtensionStatuses() {}, setExtensionWidgets() {}, filterVisibleExtensionWidgets: (widgets) => widgets,
     fetch: (url) => { const request = Promise.withResolvers(); requests.push({ ...request, url }); return request.promise; },
     agentStatusUrl: (sid) => `/api/agent/${sid}?systemPrompt=0`, setLiveTotalActiveMs() {},
+    setSessionThroughput() {},
     syncLiveModel() {}, setIsCompacting() {}, setAutoCompactionEnabled() {}, setQueuedMessages() {},
     // 队列显示走唯一写入口（界面状态 + 错误页读的镜像）。
     updateQueuedMessages() {},

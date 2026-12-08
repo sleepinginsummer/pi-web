@@ -22,7 +22,7 @@ export const layoutViewports = [
 
 const saveSuccessScreenshots = process.env.E2E_LAYOUT_SCREENSHOTS === "1";
 // 模型只连本地假服务；发送、真实 SSE、队列、Stop 和扩展弹窗都走实际产品入口。
-async function startLayoutModel(agentDir) {
+export async function startLayoutModel(agentDir, { onRequest } = {}) {
   const pending = new Map();
   const arrivals = new Map();
   const seen = [];
@@ -37,7 +37,9 @@ async function startLayoutModel(agentDir) {
     let body = "";
     req.on("data", chunk => { body += chunk; });
     req.on("end", () => {
-      const last = JSON.parse(body).messages?.at(-1)?.content;
+      const parsed = JSON.parse(body);
+      onRequest?.(parsed);
+      const last = parsed.messages?.at(-1)?.content;
       const text = typeof last === "string" ? last : last?.filter(block => block.type === "text").map(block => block.text).join("");
       seen.push(text?.split("\n")[0]);
       res.writeHead(200, { "Content-Type": "text/event-stream" });

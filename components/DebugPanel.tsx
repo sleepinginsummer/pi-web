@@ -126,6 +126,12 @@ function sessionRowTitle(session: SessionInfo): string {
   return session.name || session.firstMessage || session.id;
 }
 
+/** 连同错误边界一起延迟加载，主页面不静态引用调试模块。 */
+export function DebugPanelWithBoundary(props: Props) {
+  const { t } = useI18n();
+  return <DebugPanelBoundary fallback={t("debug.failed")}><DebugPanel {...props} /></DebugPanelBoundary>;
+}
+
 export function DebugPanel({ readerRef, selectedSessionId, sessions, onClose }: Props) {
   const { t } = useI18n();
   const selectedRef = useRef(selectedSessionId);

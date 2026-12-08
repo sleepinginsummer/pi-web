@@ -50,6 +50,7 @@ function setup({ deferUiUpdates = false } = {}) {
     setIsCompacting() {}, updateQueuedMessages() {}, normalizeQueuedMessages: value => value,
     setRunningCommands() {}, setFastEnabled() {}, setRuntimeFastAvailable() {}, applyShadowRuntimeState() {},
     applyContextUsage() {}, setContextUsage() {}, setSystemPrompt() {}, setLiveTotalActiveMs() {},
+    setSessionThroughput() {},
     modelSelectionActions: { setThinkingLevel: value => levels.push(value) },
     newSessionCwd: null, onPendingNewSessionEvent() {},
   });

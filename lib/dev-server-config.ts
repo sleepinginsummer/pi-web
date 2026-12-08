@@ -1,5 +1,5 @@
-import { readFile } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 
 /**
  * Dev servers are declared per project in a launch file, in the same format as
@@ -129,19 +129,49 @@ export function parseLaunchConfig(text: string, source: string): LaunchConfigRes
   return { configs, errors };
 }
 
+const launchFileCache = new Map<string, { signature: string; parsed: LaunchConfigResult }>();
+
+async function launchFileSignature(path: string): Promise<string | null> {
+  try {
+    const info = await stat(path, { bigint: true });
+    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function readLaunchConfigFile(path: string, source: string): Promise<LaunchConfigResult | null> {
+  const signature = await launchFileSignature(path);
+  if (signature === null) {
+    launchFileCache.delete(path);
+    return null;
+  }
+  const cached = launchFileCache.get(path);
+  if (cached?.signature === signature) return structuredClone(cached.parsed);
+  const parsed = parseLaunchConfig(await readFile(path, "utf8"), source);
+  if (await launchFileSignature(path) === signature) {
+    launchFileCache.delete(path);
+    launchFileCache.set(path, { signature, parsed });
+    if (launchFileCache.size > 128) launchFileCache.delete(launchFileCache.keys().next().value!);
+  }
+  // 启动流程会读取 env / args；调用方不能通过修改返回值污染后续配置。
+  return structuredClone(parsed);
+}
+
 export async function readLaunchConfigs(projectDir: string): Promise<LaunchConfigResult> {
   const configs: DevServerConfig[] = [];
   const errors: string[] = [];
   for (const source of LAUNCH_CONFIG_FILES) {
-    let text: string;
+    let parsed: LaunchConfigResult | null;
     try {
-      text = await readFile(join(projectDir, source), "utf8");
+      parsed = await readLaunchConfigFile(resolve(projectDir, source), source);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      errors.push(`${source}: ${error instanceof Error ? error.message : String(error)}`);
+      errors.push(source + ": " + (error instanceof Error ? error.message : String(error)));
       continue;
     }
-    const parsed = parseLaunchConfig(text, source);
+    if (!parsed) continue;
     errors.push(...parsed.errors);
     for (const config of parsed.configs) {
       if (!configs.some((existing) => existing.name === config.name)) configs.push(config);

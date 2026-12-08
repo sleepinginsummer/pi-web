@@ -5,6 +5,7 @@ import { getRpcSession } from "./rpc-manager";
 import { resolveSessionPath } from "./session-reader";
 import { projectSessionTree } from "./session-tree-projection";
 import type { SessionEntry, SessionTreeNode } from "./types";
+import { getRuntimeEntryStorage } from "./runtime-entry-storage";
 
 export interface SessionBrowseSnapshot {
   entries: SessionEntry[];
@@ -107,7 +108,8 @@ export async function readSessionBrowseSnapshot(sessionId: string): Promise<Sess
     return {
       entries,
       leafId,
-      tree: projectSessionTree(manager.getTree() as unknown as SessionTreeNode[]),
+      tree: projectSessionTree(getRuntimeEntryStorage(manager)?.browseTree(manager.getTree() as unknown as SessionTreeNode[])
+        ?? manager.getTree() as unknown as SessionTreeNode[]),
       filePath: liveRpc.sessionFile || manager.getSessionFile() || "",
       version: liveVersion(entries, leafId),
       cacheStatus: "live",

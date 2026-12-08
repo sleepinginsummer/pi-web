@@ -304,6 +304,7 @@ function LiveProcessDetailsGroup({ hiddenCount, renderAll, renderRecent, t }: { 
 
 export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSession, onDebugSnapshotReaderChange, navigationKey, isNavigationActive, session, mobileOutline, mobileWorkspaceTarget, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, newSessionCwd, newSessionWorktrees, pendingNewSessionControl, onPendingNewSessionEvent, notificationController, onAgentEnd, onSessionEnded, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onSessionRefreshChange, onShadowMindControlChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onFilesUploaded, onOpenSubagent, onOpenServerPreview, onToolEnd, onNewSessionCwdChange, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, worktreeState, onCreateWorktree, onOpenNewSessionInWorktree, onOpenFileDiff, hudSubagents, onGitBranchChanged, suppressCompletionNotifications = false }: Props) {
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
+  const activityRefreshRef = useRef<(toolName: string) => void>(() => {});
   const [hiddenArtifactIds, setHiddenArtifactIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingWorktreeConfirm, setPendingWorktreeConfirm] = useState<WorktreeInfo | null>(null);
   // 收起的 ask（按 ask id 记）。放在这里而不是浮层里：首屏加载结束时浮层会重新挂载，
@@ -311,6 +312,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const [collapsedAskId, setCollapsedAskId] = useState<string | null>(null);
   const handleChatToolEnd = useCallback((toolName: string) => {
     setGitRefreshTick((n) => n + 1);
+    activityRefreshRef.current(toolName);
     onToolEnd?.(toolName);
   }, [onToolEnd]);
   const { t } = useI18n();
@@ -920,6 +922,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       sessionStats.tokens.cacheWrite,
       sessionStats.tokens.total,
       sessionStats.cost ?? 0,
+      // 压缩会重置吞吐口径，所以这两个数也必须进 key，否则顶栏读不到新值。
+      sessionStats.throughput?.outputTokens ?? 0,
+      sessionStats.throughput?.generationMs ?? 0,
     ].join("|")
     : null;
   const sessionStatsRef = useRef(sessionStats);
@@ -1144,6 +1149,13 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const sharedDevServers = useDevServers(panel ? null : messageCwd);
   const sharedScheduled = useScheduledTasks(panel ? null : messageCwd);
   const sharedBackground = useBackgroundCommands(panel ? null : messageCwd);
+  activityRefreshRef.current = (toolName) => {
+    // 工具创建的活动立即补读；其他页面/进程创建的活动由可见页轮询发现。
+    const bundled = toolName === "codemode" || toolName === "mcp";
+    if (bundled || toolName.startsWith("server_")) void sharedDevServers.refresh();
+    if (bundled || toolName.startsWith("schedule_")) void sharedScheduled.refresh();
+    if (bundled || toolName.startsWith("bash_background")) void sharedBackground.refresh();
+  };
 
   const todoWidget = useMemo(
     () => displayExtensionWidgets.find((widget) => widget.key === TODO_WIDGET_KEY),

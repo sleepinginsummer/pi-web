@@ -78,7 +78,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
   }, [selectedSession]);
 
   const hydrateSelectedSession = useCallback((sessionId: string) => {
-    void fetch("/api/sessions")
+    void fetch(`/api/sessions?id=${encodeURIComponent(sessionId)}`, { cache: "no-store" })
       .then((response) => response.ok ? response.json() as Promise<{ sessions: SessionInfo[] }> : null)
       .then((data) => {
         const full = data?.sessions.find((session) => session.id === sessionId);
@@ -312,7 +312,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     const rememberedSessionId = getLastOpenSession(workspaceKey);
     if (!rememberedSessionId) return;
 
-    void fetch("/api/sessions", { cache: "no-store" })
+    void fetch(`/api/sessions?id=${encodeURIComponent(rememberedSessionId)}`, { cache: "no-store" })
       .then((response) => response.ok ? response.json() as Promise<{ sessions: SessionInfo[] }> : null)
       .then((data) => {
         if (token !== workspaceRestoreTokenRef.current) return;

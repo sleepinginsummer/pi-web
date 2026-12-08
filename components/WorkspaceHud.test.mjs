@@ -9,7 +9,9 @@ const jiti = createJiti(import.meta.url, {
   jsx: { runtime: "automatic" },
   tsconfigPaths: true,
 });
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const { WorkspaceHud, parseTodoWidgetLines } = await jiti.import("./WorkspaceHud.tsx");
 const { ComposerContextPill } = await jiti.import("./ComposerContextPill.tsx");
 const { countSessionFileMutations } = await jiti.import("@/lib/session-artifacts");

@@ -29,7 +29,9 @@ const jiti = createJiti(import.meta.url, {
   virtualModules: { "./AskDialog.module.css": new Proxy({}, { get: (_target, key) => String(key) }) },
 });
 const { AskInputFlyout } = await jiti.import("./AskInputFlyout.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 afterEach(() => { cleanup(); viewport.offsetTop = 0; });
 
 const question = {

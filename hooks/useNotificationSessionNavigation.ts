@@ -33,7 +33,7 @@ export function useNotificationSessionNavigation({
         requestSidebarLocate(sessionId);
         return;
       }
-      void fetch("/api/sessions", { cache: "no-store" })
+      void fetch(`/api/sessions?id=${encodeURIComponent(sessionId)}`, { cache: "no-store" })
         .then(async (response) => {
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           const data = await response.json() as { sessions?: SessionInfo[] };

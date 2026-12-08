@@ -11,39 +11,20 @@ function declaredContentLength(request: Request): number | null {
   return Number.isSafeInteger(length) ? length : null;
 }
 
-/**
- * Parse multipart data only after constraining the complete wire body. This
- * bounds chunked requests too, where Content-Length is unavailable or false.
- */
+/** 同时限制声明长度和真实流量，再交给原生 multipart 解析器，避免额外组装整份 Blob。 */
 export async function parseFormDataWithinLimit(request: Request, maxBytes: number): Promise<FormData> {
   const declared = declaredContentLength(request);
-  if (declared !== null && declared > maxBytes) {
-    throw new RequestBodyTooLargeError();
-  }
-
-  const reader = request.body?.getReader();
-  if (!reader) return request.formData();
-
-  const chunks: BlobPart[] = [];
+  if (declared !== null && declared > maxBytes) throw new RequestBodyTooLargeError();
+  if (!request.body) return request.formData();
   let size = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (size + value.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new RequestBodyTooLargeError();
-      }
-      size += value.byteLength;
-      const chunk = new Uint8Array(value.byteLength);
-      chunk.set(value);
-      chunks.push(chunk);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
+  const bounded = request.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      size += chunk.byteLength;
+      if (size > maxBytes) throw new RequestBodyTooLargeError();
+      controller.enqueue(chunk);
+    },
+  }));
   const contentType = request.headers.get("content-type");
   const headers = contentType ? { "content-type": contentType } : undefined;
-  return new Response(new Blob(chunks), { headers }).formData();
+  return new Response(bounded, { headers }).formData();
 }

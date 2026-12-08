@@ -35,14 +35,15 @@
     "public",
     "scripts",
     "lib/pi-sdk-extension-cache-patch.mjs",
+    "lib/pi-sdk-entry-storage-patch.mjs",
     "next.config.ts",
     "package.json"
   ],
   "scripts": {
-    "postinstall": "node bin/prepare-terminal.js && node scripts/patch-pi-sdk-extension-cache.mjs",
+    "postinstall": "node bin/prepare-terminal.js && node scripts/patch-pi-sdk-extension-cache.mjs && node scripts/patch-pi-sdk-entry-storage.mjs",
     "dev": "next dev -H 127.0.0.1 -p 30141",
     "dev:lan": "next dev -H 0.0.0.0 -p 30141",
-    "build": "next build --webpack",
+    "build": "next build --webpack && node scripts/precompress-static.mjs",
     "start": "node bin/pi-web.js -H 127.0.0.1 -p 30141 --no-open",
     "start:lan": "node bin/pi-web.js -H 0.0.0.0 -p 30141 --no-open",
     "lint": "eslint .",

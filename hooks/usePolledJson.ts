@@ -56,7 +56,7 @@ export function resetPolledJsonCacheForTests(): void {
   polledUrlSeq.clear();
 }
 
-export function usePolledJson<T extends object>(url: string | null, intervalMs: number | (() => number)) {
+export function usePolledJson<T extends object>(url: string | null, intervalMs: number | ((data: T | null) => number)) {
   const [data, setData] = useState<T | null>(() => readPolledCache<T>(url)?.data ?? null);
   const [error, setError] = useState<string | null>(null);
   const requestRef = useRef(0);
@@ -71,7 +71,7 @@ export function usePolledJson<T extends object>(url: string | null, intervalMs: 
   delayRef.current = intervalMs;
   const nextDelay = useCallback(() => {
     const value = delayRef.current;
-    return typeof value === "function" ? value() : value;
+    return typeof value === "function" ? value(readPolledCache<T>(urlRef.current)?.data ?? null) : value;
   }, []);
 
   useEffect(() => {

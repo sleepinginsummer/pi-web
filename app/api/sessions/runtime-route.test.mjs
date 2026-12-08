@@ -76,6 +76,36 @@ test("list versions expose idle session creation, rename and deletion to other w
   assert.equal((await (await getRunningSessions()).json()).sessionListVersion, deleted.sessionListVersion);
 });
 
+test("按 ID 查询返回完整单行、保留父关系，且不发布局部目录版本", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-web-targeted-list-"));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  invalidateSessionListCache();
+  t.after(async () => {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    invalidateSessionListCache();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const parent = SessionManager.create(dir);
+  parent.appendMessage({ role: "user", content: "Parent", timestamp: Date.now() });
+  parent.appendMessage({ role: "assistant", content: [{ type: "text", text: "Answer" }], timestamp: Date.now() });
+  const child = SessionManager.create(dir);
+  child.appendMessage({ role: "user", content: "Targeted lookup", timestamp: Date.now() });
+  child.appendMessage({ role: "assistant", content: [{ type: "text", text: "Answer" }], timestamp: Date.now() });
+  const childPath = child.getSessionFile();
+  const rows = (await readFile(childPath, "utf8")).trimEnd().split("\n");
+  rows[0] = JSON.stringify({ ...JSON.parse(rows[0]), parentSession: parent.getSessionFile() });
+  await writeFile(childPath, rows.join("\n") + "\n");
+  const query = (suffix) => getSessionList(new Request("http://localhost/api/sessions" + suffix)).then((response) => response.json());
+  const full = await query("");
+  const targeted = await query("?id=" + child.getSessionId());
+  assert.deepEqual(targeted.sessions, full.sessions.filter((session) => session.id === child.getSessionId()));
+  assert.equal(targeted.sessions[0].parentSessionId, parent.getSessionId());
+  assert.deepEqual((await query("?since=" + full.sessionDirectoryVersion)).upserts, []);
+  assert.deepEqual((await query("?id=missing-session")).sessions, []);
+});
+
 test("session listing merges live registry snapshots and honors force refresh", () => {
   assert.match(listRoute, /searchParams\.get\("force"\) === "1"/);
   assert.match(listRoute, /listAllSessions\(\{ force \}\)/);

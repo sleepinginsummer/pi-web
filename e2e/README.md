@@ -8,11 +8,19 @@ npm run test:e2e:layout  # 单独运行多分辨率交互与高度回归
 E2E_LAYOUT_SCREENSHOTS=1 npm run test:e2e:layout  # 按需保存成功路径截图
 npm run test:terminal
 node --test e2e/terminal-replay.test.mjs  # 独立验证真实 xterm 的回放、输入就绪与设备应答
+E2E_BROWSER_CHANNEL=chrome node e2e/performance-loading.mjs  # 中文首屏、退避轮询、面板和公式按需加载
+E2E_SERVER_MODE=start node e2e/performance-loading.mjs --assets-only  # 独立构建目录：首屏依赖和 gzip 统计，不启动浏览器
+E2E_SERVER_MODE=start node e2e/performance-loading.mjs --upload-memory  # Linux：实际 br/gzip/缓存与 100MiB 上传 RSS 峰值
+E2E_SERVER_MODE=start node e2e/runtime-entry-storage.mjs  # 大于32MiB：真实发送、手动压缩及源文件前缀校验
+node e2e/launcher-lifetime.mjs  # 实际生产 launcher：status、Stop、IPC 关闭与子进程回收
 ```
 
 `test:e2e` 和 `test:terminal` 默认在空闲的当前 checkout 启动独立 Turbopack 测试服务，并使用临时 `PI_CODING_AGENT_DIR`，不读取用户模型凭据或已有会话。两者须依次运行，不能与同一 checkout 的 `next dev` 竞争 `.next/dev/lock`；其它 worktree 的开发服务不受影响。Git 用于工作目录测试，终端测试还需要可用的 node-pty。两套入口均支持 `E2E_SERVER_MODE=start`，用于在独立构建目录中验证生产服务。
 
 CI 在独立 checkout 构建后，以 `E2E_SERVER_MODE=start npm run test:e2e` 验证生产页面。在开发 checkout 不要运行 `next build`。正式部署使用 `npm start`、`npm run start:lan` 或 `bin/pi-web.js`，先轮换构建包中的 preview 密钥；测试的 `start` 模式只读取本次 CI 独立构建产物。
+
+历史主套件与终端用英文定位器，生产模式先在独立测试检出运行 `PI_WEB_E2E_ENGLISH_FIXTURE=1 npm run build`。这只在构建配置中把语言注册表替换为 `e2e/i18n-registry-fixture.ts`；正式构建不要设置该变量。中文生产依赖与交互由 `performance-loading.mjs` 和 `runtime-entry-storage.mjs` 在普通 `npm run build` 后验证。开发模式的历史入口会自行给测试子进程设置词典开关。
+
 终端生产回归使用同一份独立构建：`E2E_SERVER_MODE=start npm run test:terminal`；它与主套件依次运行，各自使用临时数据目录和空闲端口。
 
 主入口在开发模式先请求页面和只读状态路由，让 Turbopack 冷编译在浏览器断言前完成；外置盘上曾测得首次状态路由 14.7s，超过客户端 10s 的请求期限。布局用例在开发模式还会预热首个会话的事件流至 `connected` 后关闭预热连接，避免 SSE 路由冷编译触发客户端连接期限。预热复用 broker 的增量解析器，按完整 SSE 帧处理，`startup_error` 报告保留会话 ID 和服务端 `errorMessage`。生产模式不预热，浏览器控制台错误仍全部检查。

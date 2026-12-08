@@ -93,6 +93,8 @@ function startServer({ port, hostname, openBrowser }) {
       nextBin = path.join(pkgDir, "node_modules", "next", "dist", "bin", "next");
     }
   }
+  // 新构建在原生 HTTP 入口传预压缩资源，避免 Next 过滤压缩响应头。
+  if (fs.existsSync(path.join(nextDir, "static-brotli.cjs"))) nextBin = path.join(pkgDir, "bin", "production-server.js");
 
   const loopbackHostnames = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
   const passwordEnabled = Boolean(process.env.PI_WEB_PASSWORD);

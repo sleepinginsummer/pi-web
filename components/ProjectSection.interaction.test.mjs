@@ -16,7 +16,9 @@ Object.defineProperties(globalThis, {
 const { act, cleanup, fireEvent, render, screen } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { PinnedSessionsSection, ProjectSection } = await jiti.import("./ProjectSection.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const { sidebarProjectPath, groupSidebarProjects, resolveSidebarProjectMove, expandSidebarProject } = await jiti.import("@/lib/project-groups");
 const { emptySidebarPreferences, orderProjectsByPreference, reduceSidebarPreferences } = await jiti.import("@/lib/sidebar-preference-state");
 

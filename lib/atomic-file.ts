@@ -1,5 +1,6 @@
 import { randomUUID } from "crypto";
 import { chmodSync, linkSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
+import { open, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "path";
 import lockfile from "proper-lockfile";
 
@@ -64,6 +65,36 @@ function writeFileViaAtomicPublishSync(
  */
 export function writePrivateFileAtomicSync(path: string, contents: string): void {
   writeFileViaAtomicPublishSync(path, contents, renameSync, { mode: 0o600 });
+}
+
+/** 异步写入私有快照，支持分批生成内容；发布前失效的快照只清理暂存文件。 */
+export async function writePrivateFileAtomic(
+  path: string,
+  contents: string | AsyncIterable<string>,
+  canPublish: () => boolean = () => true,
+): Promise<boolean> {
+  const tempPath = join(dirname(path), "." + basename(path) + "-" + randomUUID() + ".tmp");
+  const file = await open(tempPath, "wx", 0o600);
+  try {
+    try {
+      await file.writeFile(contents, { encoding: "utf8" });
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    if (!canPublish()) return false;
+    // 校验与 rename 之间不让出事件循环，避免删除索引后在途写入又把它建回来。
+    renameSync(tempPath, path);
+    return true;
+  } finally {
+    try {
+      await unlink(tempPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.warn("[pi-web] 清理异步原子写入暂存文件失败", { path: tempPath, error });
+      }
+    }
+  }
 }
 
 /**

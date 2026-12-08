@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { invalidateSessionListCache, resolveSessionPath } from "@/lib/session-reader";
-import { sessionExternalWritePayload } from "@/lib/session-external-write";
+import { isSessionExternalWriteError, sessionExternalWritePayload } from "@/lib/session-external-write";
 import { canRunWithExternalSessionChange } from "@/lib/session-write-policy";
 import {
   getRpcSession,
@@ -160,7 +160,7 @@ export async function POST(
     return NextResponse.json({ success: true, data: result });
   } catch (error) {
     diagnostics?.finish("failed", error);
-    if (error instanceof SessionFileConflictError) {
+    if (error instanceof SessionFileConflictError || isSessionExternalWriteError(error)) {
       return NextResponse.json(
         { ...sessionExternalWritePayload(error.message), accepted: false },
         { status: 409 },

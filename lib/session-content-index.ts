@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, openSync, closeSync, readdirSync, readFileSync, readSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { writePrivateFileAtomicSync } from "./atomic-file";
+import { writePrivateFileAtomic } from "./atomic-file";
 import { projectTreeForResponse } from "./project-tree";
 import { countTurnsBefore, turnAnchorShape } from "./session-turns";
 import { createPageWalker } from "./session-page-budget";
@@ -423,7 +423,19 @@ async function scanFrom(filePath: string, index: PersistedSessionContentIndex): 
   }
 }
 
-async function buildOrUpdateIndex(filePath: string, attempt = 1): Promise<PersistedSessionContentIndex> {
+/** 记录数组占索引主体；分批序列化并让出事件循环，保留格式 5。 */
+async function* serializeIndex(index: PersistedSessionContentIndex): AsyncGenerator<string> {
+  const { records, tree, ...metadata } = index;
+  yield JSON.stringify(metadata).slice(0, -1) + ',"records":[';
+  for (let offset = 0; offset < records.length; offset += 256) {
+    if (offset > 0) yield ",";
+    yield JSON.stringify(records.slice(offset, offset + 256)).slice(1, -1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  yield '],"tree":' + JSON.stringify(tree) + "}";
+}
+
+async function buildOrUpdateIndex(filePath: string, attempt = 1, isCurrent: () => boolean = () => true): Promise<PersistedSessionContentIndex> {
   const current = fileIdentity(filePath);
   const memory = indexes().get(filePath);
   const persisted = (memory?.format === 6 ? memory : null) ?? loadPersisted(filePath);
@@ -440,11 +452,12 @@ async function buildOrUpdateIndex(filePath: string, attempt = 1): Promise<Persis
       }
     : blankIndex(filePath, current);
   await scanFrom(filePath, index);
+  if (!isCurrent()) throw new Error("会话内容索引构建已失效");
   finalizeSessionStats(index.ownStats);
   const finalIdentity = fileIdentity(filePath);
   if (finalIdentity.size !== current.size || finalIdentity.mtimeNs !== current.mtimeNs || finalIdentity.ctimeNs !== current.ctimeNs) {
     if (attempt >= MAX_INDEX_BUILD_ATTEMPTS) throw new Error("会话文件持续变化，无法发布一致的内容索引");
-    return buildOrUpdateIndex(filePath, attempt + 1);
+    return buildOrUpdateIndex(filePath, attempt + 1, isCurrent);
   }
   index.identity = finalIdentity;
   const hashes = contentHashAt(filePath, index.indexedBytes);
@@ -452,7 +465,16 @@ async function buildOrUpdateIndex(filePath: string, attempt = 1): Promise<Persis
   index.boundaryHash = hashes.boundaryHash;
   index.version = versionOf(finalIdentity, index.indexedBytes, index.boundaryHash);
   index.tree = buildProjectedTree(index.records);
-  writePrivateFileAtomicSync(indexPath(filePath), JSON.stringify(index));
+  const published = await writePrivateFileAtomic(indexPath(filePath), serializeIndex(index), () => {
+    if (!isCurrent()) return false;
+    const latest = fileIdentity(filePath);
+    return versionOf(latest, index.indexedBytes, index.boundaryHash) === index.version;
+  });
+  if (!isCurrent()) throw new Error("会话内容索引构建已失效");
+  if (!published) {
+    if (attempt >= MAX_INDEX_BUILD_ATTEMPTS) throw new Error("会话文件持续变化，无法发布一致的内容索引");
+    return buildOrUpdateIndex(filePath, attempt + 1, isCurrent);
+  }
   rememberIndex(filePath, index);
   scheduleOrphanIndexGc();
   return index;
@@ -461,7 +483,7 @@ async function buildOrUpdateIndex(filePath: string, attempt = 1): Promise<Persis
 export async function getSessionContentIndex(filePath: string): Promise<PersistedSessionContentIndex> {
   const existing = promises().get(filePath);
   if (existing) return existing;
-  const pending = buildOrUpdateIndex(filePath).finally(() => {
+  const pending: Promise<PersistedSessionContentIndex> = buildOrUpdateIndex(filePath, 1, () => promises().get(filePath) === pending).finally(() => {
     if (promises().get(filePath) === pending) promises().delete(filePath);
   });
   promises().set(filePath, pending);
@@ -731,6 +753,7 @@ export interface IndexedBranchOutlineSlice {
 /** 删除指定会话对应的内存与磁盘内容索引（删除/归档会话时调用）。 */
 export function deleteSessionContentIndex(filePath: string): void {
   indexes().delete(filePath);
+  promises().delete(filePath);
   try {
     unlinkSync(indexPath(filePath));
   } catch (error) {

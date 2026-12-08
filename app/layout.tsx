@@ -3,13 +3,13 @@ import { Noto_Sans_Mono } from "next/font/google";
 import Script from "next/script";
 import { PwaRegistration } from "@/components/PwaRegistration";
 import { THEME_INIT_SCRIPT } from "@/lib/theme";
-import "katex/dist/katex.min.css";
 import "./globals.css";
-import "./settings.css";
+import "./project-trust.css";
 import "./sidebar-menu.css";
 
 const notoSansMono = Noto_Sans_Mono({
-  subsets: ["latin", "cyrillic"],
+  // 只预载当前界面需要的子集；其他字符仍可按 unicode-range 按需取字。
+  subsets: ["latin"],
   variable: "--font-noto-mono",
   display: "swap",
 });
@@ -80,7 +80,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html lang="en" translate="no" className={`${notoSansMono.variable} notranslate`} suppressHydrationWarning>
+    <html lang="zh-CN" translate="no" className={`${notoSansMono.variable} notranslate`} suppressHydrationWarning>
       <head>
         <link rel="manifest" href="/manifest.webmanifest" crossOrigin="use-credentials" />
         <meta name="google" content="notranslate" />

@@ -20,7 +20,9 @@ dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; 
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { MessageStash } = await jiti.import("./MessageStash.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 afterEach(cleanup);
 
 async function openStash(t, options = {}) {

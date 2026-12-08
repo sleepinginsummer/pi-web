@@ -19,7 +19,9 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 const { AskQuestionnaire } = await jiti.import("./AskQuestionnaire.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 
 afterEach(cleanup);
 

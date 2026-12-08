@@ -618,8 +618,25 @@ async function scanSessionFile(
 
 export async function scanSessionFileInfo(
 	filePath: string,
+  options: { cached?: boolean } = {},
 ): Promise<ScannedSessionInfo | null> {
-	return (await scanSessionFile(filePath))?.info ?? null;
+  if (!options.cached) return (await scanSessionFile(filePath))?.info ?? null;
+	loadPersistedIndex();
+	try {
+		const stats = await stat(filePath);
+		const fp = { size: stats.size, mtimeMs: stats.mtimeMs };
+		const index = getIndex();
+		const cached = index.get(filePath);
+		if (hasMatchingFingerprint(cached, fp)) return cached!.info;
+		const scanned = await scanSessionFile(filePath, hasGrown(cached, fp) ? cached : undefined);
+		if (!scanned) return null;
+		index.set(filePath, { fp, ...scanned });
+		queueIndexPersist(indexFilePath());
+		return scanned.info;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
 }
 
 async function enumerateSessionFiles(sessionsDir: string): Promise<string[]> {

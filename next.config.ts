@@ -33,11 +33,20 @@ const nextConfig: NextConfig = {
   images: { unoptimized: true },
   // `next dev` runs Turbopack and `npm run build` runs webpack.
   turbopack: {
+    resolveAlias: process.env.PI_WEB_E2E_ENGLISH_FIXTURE === "1"
+      ? { "@/lib/i18n/registry": "./e2e/i18n-registry-fixture.ts" } : {},
     rules: {
       "**/mdast-util-gfm-autolink-literal/lib/index.js": { loaders: [gfmAutolinkEmailLoader] },
     },
   },
-  webpack(config) {
+  webpack(config, { webpack }) {
+    // 路径插件可能先把 @/ 解析成绝对路径，替换器同时检查解析后的实际资源。
+    if (process.env.PI_WEB_E2E_ENGLISH_FIXTURE === "1") {
+      config.plugins.push(new webpack.NormalModuleReplacementPlugin(
+        /i18n[\\/]registry(?:[.]ts)?$/,
+        join(configDir, "e2e", "i18n-registry-fixture.ts"),
+      ));
+    }
     config.module.rules.push({
       test: /[\\/]mdast-util-gfm-autolink-literal[\\/]lib[\\/]index\.js$/,
       loader: gfmAutolinkEmailLoader,

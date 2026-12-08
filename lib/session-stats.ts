@@ -1,4 +1,5 @@
 import type { AgentMessage, AgentUsage, SessionContext, SessionEntry, SessionMessage } from "./types";
+import { countMessageToolCalls } from "./runtime-message-stats";
 
 export interface SessionFileStats {
   userMessages: number;
@@ -67,9 +68,7 @@ function addMessage(stats: SessionFileStats, message: SessionMessage): void {
     addUsage(stats, message.usage);
   } else if (message.role === "assistant") {
     stats.assistantMessages += 1;
-    if (Array.isArray(message.content)) {
-      stats.toolCalls += message.content.filter((c) => c.type === "toolCall").length;
-    }
+    stats.toolCalls += countMessageToolCalls(message);
     addUsage(stats, message.usage);
   }
 }

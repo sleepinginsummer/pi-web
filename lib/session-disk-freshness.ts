@@ -1,6 +1,9 @@
-import { closeSync, openSync, readFileSync, readSync, statSync } from "fs";
+import { closeSync, openSync, readSync, statSync } from "fs";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 
+import { readJsonlByteLines } from "./jsonl-byte-lines";
+import { entryFingerprint } from "./session-entry-fingerprint";
+import { getRuntimeEntryStorage, type EntryLocation } from "./runtime-entry-storage";
 export type SessionDiskFreshness = "current" | "changed" | "unstable";
 type SessionDiskManager = Pick<SessionManager, "getHeader" | "getEntries">;
 
@@ -95,6 +98,13 @@ type JsonlEntryComparison = {
  * 空行按 pi 的读法跳过；pi-web 自己改写的 entry 用登记值比对，其余按位置严格比对。
  * 全量与增量必须共用这一份规则，否则两条路径会各自漂移（空行、登记改写都曾只在其中一边处理）。
  */
+function entryMatches(entry: unknown, expected: unknown, adopted: ReadonlyMap<string, unknown>, fingerprint = entryFingerprint(entry)): boolean {
+  const id = entryId(entry);
+  const override = id === undefined ? undefined : adopted.get(id);
+  const target = override !== undefined ? override : expected;
+  return target !== undefined && fingerprint === entryFingerprint(target);
+}
+
 function compareJsonlEntryLines(
   lines: readonly string[],
   expected: readonly unknown[],
@@ -110,10 +120,7 @@ function compareJsonlEntryLines(
     } catch {
       return { count, status: "unstable" };
     }
-    const id = entryId(entry);
-    const adoptedEntry = id === undefined ? undefined : adopted.get(id);
-    const expectedEntry = adoptedEntry !== undefined ? adoptedEntry : expected[count];
-    if (expectedEntry === undefined || JSON.stringify(entry) !== JSON.stringify(expectedEntry)) differs = true;
+    if (!entryMatches(entry, expected[count], adopted)) differs = true;
     count += 1;
   }
   return { count, status: differs ? "changed" : "ok" };
@@ -325,47 +332,47 @@ export class SessionDiskInspector {
 
   /** 全量核对：逐条比对文件内容与内存（含 pi-web 登记的改写）。 */
   private inspectFull(filePath: string, before: FileStat): SessionDiskFreshness {
-    let buffer: Buffer;
+    const expected = this.manager.getEntries();
+    const expectedHeader = this.expectedHeader();
+    const locations: EntryLocation[] = [];
+    let headerStatus: "ok" | "differs" | "unparsable" = "unparsable";
+    let actualHeader: unknown;
+    let headerFound = false;
+    let count = 0;
+    let differs = false;
     try {
-      buffer = readFileSync(filePath);
+      for (const line of readJsonlByteLines(filePath)) {
+        if (!line.terminated) return "unstable";
+        if (!line.bytes.length) continue;
+        const text = line.bytes.toString("utf8");
+        let entry: unknown;
+        try { entry = JSON.parse(text); } catch { return "unstable"; }
+        if (!headerFound) {
+          actualHeader = entry;
+          headerStatus = compareHeaderLine(text, JSON.stringify(expectedHeader));
+          headerFound = true;
+          continue;
+        }
+        const hash = entryFingerprint(entry);
+        if (!entryMatches(entry, expected[count], this.adoptedEntries, hash)) differs = true;
+        locations.push({ offset: line.offset, length: line.bytes.length, hash });
+        count += 1;
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return "unstable";
       throw error;
     }
-    const contents = buffer.toString("utf8");
-    // 文件在校验期间变化时拒绝使用当前 wrapper，下次请求再重试。
     if (statOf(filePath)?.version !== before.version) return "unstable";
-    if (!contents.endsWith("\n")) return "unstable";
-
-    const expectedHeader = this.expectedHeader();
-    const lines = contents.split("\n");
-    const headerIndex = lines.findIndex((line) => line !== "");
-    const headerStatus = headerIndex < 0
-      ? "differs"
-      : compareHeaderLine(lines[headerIndex], JSON.stringify(expectedHeader));
-    const comparison = compareJsonlEntryLines(
-      headerIndex < 0 ? [] : lines.slice(headerIndex + 1),
-      this.manager.getEntries(),
-      this.adoptedEntries,
-    );
-
-    // 解析长文件期间也可能发生写入，判定结果只能基于前后相同的文件版本。
+    const tail = readRange(filePath, Math.max(0, before.size - PREFIX_WINDOW_BYTES), Math.min(before.size, PREFIX_WINDOW_BYTES));
+    if (!headerFound || headerStatus === "unparsable" || tail.at(-1) !== 0x0a) return "unstable";
+    if (headerStatus !== "ok" || differs || count !== expected.length) return "changed";
+    // 只有逐条验证全部成功后才更新冷记录的位置，绝不信任未核对的新文件。
+    getRuntimeEntryStorage(this.manager)?.adoptValidatedLocations(locations, actualHeader as Record<string, unknown>);
     if (statOf(filePath)?.version !== before.version) return "unstable";
-    if (headerStatus === "unparsable" || comparison.status === "unstable") return "unstable";
-    const expectedCount = this.manager.getEntries().length;
-    if (headerStatus !== "ok" || comparison.status === "changed" || comparison.count !== expectedCount) {
-      return "changed";
-    }
     this.verified = {
-      version: before.version,
-      identity: before.identity,
-      size: before.size,
-      entryCount: expectedCount,
-      headerJson: JSON.stringify(expectedHeader),
-      // Buffer.from 复制：subarray 会共享整个文件的缓冲区，等于把 100MB 一直留在内存里。
-      tail: Buffer.from(buffer.subarray(Math.max(0, buffer.length - PREFIX_WINDOW_BYTES))),
-      prefixVerifiedAtMs: Date.now(),
-      deferredBytes: 0,
+      version: before.version, identity: before.identity, size: before.size, entryCount: expected.length,
+      headerJson: JSON.stringify(expectedHeader), tail: Buffer.from(tail),
+      prefixVerifiedAtMs: Date.now(), deferredBytes: 0,
     };
     return "current";
   }

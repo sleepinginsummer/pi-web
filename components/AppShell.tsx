@@ -7,21 +7,17 @@ import { OpenSessionContext } from "./open-session-context";
 import { SessionSidebar } from "./SessionSidebar";
 import { ChatWindow } from "./ChatWindow";
 import type { ChatReadingPosition } from "@/lib/chat-scroll-position";
-import { FileViewer } from "./FileViewer";
 import { TabBar, type Tab } from "./TabBar";
 import { movePanelTab, orderPanelTabs } from "@/lib/panel-tab-order";
 import { dropDeletedFileTabs, openFileTab, retargetFileTabId, retargetFileTabs, saveFileViewerState, saveParkedFileViewerState, switchFileWorkspace, type ParkedFileWorkspace } from "./file-tab-state";
-import { SettingsPanel, SettingsSectionIcon } from "./SettingsPanel";
+import dynamic from "next/dynamic";
+import { SettingsSectionIcon } from "./SettingsSectionIcon";
 import { ProjectTrustDialog } from "./ProjectTrustDialog";
 import { AppTopBar } from "./AppTopBar";
 import { ToolSettingsDialog } from "./ToolSettingsDialog";
-import { TerminalPanel } from "./TerminalPanel";
-import { SubagentViewer } from "./SubagentViewer";
 import { SessionChatPanel } from "./SessionChatPanel";
 import { createSideChat, deleteSideChat } from "@/lib/side-chat-client";
 import { sideChatHit } from "@/lib/session-search-hit";
-import { DevServerViewer } from "./DevServerViewer";
-import { TeamBoardViewer } from "./TeamBoardViewer";
 import { agentOverlayTabId, boardOverlayTabId, serverOverlayTabId, type OverlayTab } from "./overlay-tabs";
 import { newTerminalTab, restoreTerminalTabs, TERMINAL_TABS_KEY, type TerminalTab } from "./terminal-tab-state";
 import { appendSideTab, restoreSideTabs, sideTabsKey } from "./side-tab-state";
@@ -71,13 +67,21 @@ import { AppTopPanels } from "./AppTopPanels";
 import { AgentMiniStrip } from "./AgentMiniStrip";
 import { getLastSettingsSection, settingsSectionRequiresProject, type SettingsSection } from "@/lib/settings-navigation";
 import { getAgentStripMembers, getAgentsBadge, getSessionFamily, isHiddenRelation, sideChatNameFrom, sideChatTitle } from "@/lib/session-family";
-import { DebugPanel, DebugPanelBoundary } from "./DebugPanel";
 import { focusIfLost } from "@/lib/stacked-dialog";
 import { startPageVisibilityTracking } from "@/lib/page-debug";
 import type { DebugClientSession } from "@/lib/debug-types";
 import type { SessionInfo, WorktreeInfo } from "@/lib/types";
 import { PRESET_READ_ONLY, type ToolEntry } from "@/lib/tool-presets";
 import { loadAgentStripLocked, saveAgentStripLocked } from "@/lib/agent-strip-lock";
+
+// 这些面板只有打开后才挂载，避免把终端和设置表单放进首屏依赖。
+const TerminalPanel = dynamic(() => import("./TerminalPanel").then((module) => module.TerminalPanel), { ssr: false });
+const SettingsPanel = dynamic(() => import("./SettingsPanel").then((module) => module.SettingsPanel));
+const DebugPanel = dynamic(() => import("./DebugPanel").then((module) => module.DebugPanelWithBoundary));
+const FileViewer = dynamic(() => import("./FileViewer").then((module) => module.FileViewer));
+const SubagentViewer = dynamic(() => import("./SubagentViewer").then((module) => module.SubagentViewer));
+const DevServerViewer = dynamic(() => import("./DevServerViewer").then((module) => module.DevServerViewer));
+const TeamBoardViewer = dynamic(() => import("./TeamBoardViewer").then((module) => module.TeamBoardViewer));
 
 // pi 内置工具中从不改动文件的那些；其他工具都可能写文件（#1144）。
 const READ_ONLY_TOOL_NAMES = new Set<string>(PRESET_READ_ONLY);
@@ -848,7 +852,7 @@ export function AppShell() {
   }, [isMobile, openFilePanel]);
 
   const handleOpenTeamMemberSession = useCallback((sessionId: string) => {
-    void fetch("/api/sessions", { cache: "no-store" })
+    void fetch(`/api/sessions?id=${encodeURIComponent(sessionId)}`, { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { sessions?: SessionInfo[] } | null) => {
         const match = data?.sessions?.find((s) => s.id === sessionId);
@@ -1456,14 +1460,12 @@ export function AppShell() {
           />
 
           {activeTopPanel === "debug" && showChat && (
-            <DebugPanelBoundary fallback={translate("debug.failed")}>
               <DebugPanel
                 readerRef={debugSnapshotReaderRef}
                 selectedSessionId={selectedSession?.id ?? null}
                 sessions={sessionsWithSelection}
                 onClose={closeDebugPanel}
               />
-            </DebugPanelBoundary>
           )}
 
         {/* Chat content */}

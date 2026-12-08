@@ -4,6 +4,7 @@ import type { IPty } from "node-pty";
 import { getPowerShellConfig } from "@earendil-works/pi-coding-agent";
 import { samePath } from "./paths";
 import type { DebugServerGlobal } from "./debug-types";
+import { TerminalBacklog } from "./terminal-backlog";
 
 export type TerminalEvent =
   | { type: "output"; data: string; offset: number; reset?: boolean }
@@ -16,7 +17,7 @@ interface TerminalRecord {
   pty: IPty;
   cwd: string;
   listeners: Set<TerminalListener>;
-  backlog: string;
+  backlog: string | TerminalBacklog;
   offset: number;
   exited: boolean;
   exitCode: number | null;
@@ -125,7 +126,7 @@ export function createTerminal(cwd: string, cols: number, rows: number, id: stri
     pty,
     cwd,
     listeners: new Set(),
-    backlog: "",
+    backlog: new TerminalBacklog(MAX_BACKLOG),
     offset: 0,
     exited: false,
     exitCode: null,
@@ -137,7 +138,13 @@ export function createTerminal(cwd: string, cols: number, rows: number, id: stri
   scheduleCleanup(id, record);
 
   pty.onData((data) => {
-    record.backlog = (record.backlog + data).slice(-MAX_BACKLOG);
+    // 热更新前的终端记录仍是字符串，第一次输出时迁移，不重启 shell。
+    if (typeof record.backlog === "string") {
+      const backlog = new TerminalBacklog(MAX_BACKLOG);
+      backlog.append(record.backlog);
+      record.backlog = backlog;
+    }
+    record.backlog.append(data);
     record.offset += data.length;
     emit(record, { type: "output", data, offset: record.offset });
   });
@@ -196,12 +203,13 @@ export function subscribeTerminal(
   if (record.cleanupTimer) clearTimeout(record.cleanupTimer);
   record.cleanupTimer = null;
   record.cleanupAt = null;
+  const backlog = String(record.backlog);
   const start = record.offset - record.backlog.length;
   const reset = after === undefined || after < start || after > record.offset;
   return {
     output: {
       type: "output",
-      data: reset ? record.backlog : record.backlog.slice(after - start),
+      data: reset ? backlog : backlog.slice(after - start),
       offset: record.offset,
       reset,
     },

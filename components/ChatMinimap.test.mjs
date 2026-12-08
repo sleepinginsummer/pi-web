@@ -23,7 +23,11 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 const { isOutlineAnchorMessage, AssistantOutline, ChatMinimap, cachedAssistantAnswer, canLocateAnswerHeadings, getAssistantAnswer, getAssistantAnswerMarkdown } = await jiti.import("./ChatMinimap.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+// SSR 断言检查资源就绪后的最终 HTML；懒加载过程另有独立回归。
+await (await jiti.import("../lib/markdown-math.ts")).loadMarkdownMath();
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const { carryMessageKeys, messageRenderKeys } = await jiti.import("@/lib/message-keys");
 const { mergeBranchTailEntryIds } = await jiti.import("@/lib/idle-message-read");
 const source = await readFile(new URL("./ChatMinimap.tsx", import.meta.url), "utf8");

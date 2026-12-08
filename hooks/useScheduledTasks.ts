@@ -20,7 +20,7 @@ export function useScheduledTasks(cwd: string | null | undefined) {
   cwdRef.current = cwd;
   const { data, error, refresh } = usePolledJson<ScheduledTaskListResponse>(
     cwd ? `/api/scheduled-tasks?cwd=${encodeURIComponent(cwd)}` : null,
-    POLL_MS,
+    (snapshot) => snapshot && !snapshot.tasks.some(isScheduledTaskPending) ? 30_000 : POLL_MS,
   );
 
   useEffect(() => {

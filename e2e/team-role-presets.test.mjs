@@ -20,7 +20,9 @@ dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; 
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { TeamSidebarSection } = await jiti.import("../components/TeamSidebarSection.tsx");
-const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
+const { I18nContext } = await jiti.import("../hooks/useI18n.tsx");
+const { createEnglishTestProvider } = await import("../components/__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
 
 test("角色预设在有 transform 的手机侧栏内全屏打开、可编辑保存，键盘缩高后仍可操作", async (t) => {

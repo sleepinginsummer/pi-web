@@ -187,7 +187,7 @@ test("运行中保留正文与图片，只折叠较早的过程块", { timeout: 
   assert.match(view.container.textContent, /First visible update.*Second visible update.*Recent thought One.*Recent thought Two.*Recent thought Three/s);
   assert.ok(view.container.querySelector(`img[src="${imageUrl}"]`));
   assert.doesNotMatch(view.container.textContent, /Earlier completed thought|Earlier streamed thought|older-tool/);
-  const toggle = view.getByRole("button", { name: "3 earlier process items" });
+  const toggle = view.getByRole("button", { name: "较早的 3 条处理记录" });
   assert.equal(toggle.getAttribute("aria-expanded"), "false");
 
   await act(async () => { toggle.click(); });
@@ -235,8 +235,8 @@ test("执行 ! 时侧聊分隔线留在原位且不占过程预览名额", { tim
       })),
     ]);
   });
-  assert.match(view.container.textContent, /Inherited answer.*Side chat starts here.*echo first.*echo second.*echo third/s);
-  assert.doesNotMatch(view.container.textContent, /earlier process items|Hidden extension message/);
+  assert.match(view.container.textContent, /Inherited answer.*侧聊从这里开始.*echo first.*echo second.*echo third/s);
+  assert.doesNotMatch(view.container.textContent, /较早的.*条处理记录|隐藏的扩展消息/);
 });
 
 test("按帧增量保持顺序，message_end 前同步 flush，切换会话丢弃旧帧", async () => {

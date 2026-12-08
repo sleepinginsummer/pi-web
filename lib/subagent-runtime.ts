@@ -46,6 +46,7 @@ import { resolveShellTools } from "./powershell-settings";
 import { isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
 import { SubagentQueue } from "./subagent-queue";
 import { isolateSessionEntryPersistence } from "./session-message-persistence";
+import { attachRuntimeEntryStorage } from "./runtime-entry-storage";
 import { addWorktree, removeWorktree } from "./worktree";
 import { randomUUID } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
@@ -730,6 +731,7 @@ export function createSubagentController(
       const sessionManager = isolatedWorktree
         ? SessionManager.create(childCwd, undefined, { parentSession: parent.sessionFile })
         : SessionManager.create(parent.cwd, undefined, { parentSession: parent.sessionFile });
+      attachRuntimeEntryStorage(sessionManager);
       isolateSessionEntryPersistence(sessionManager);
       const createdAt = new Date().toISOString();
       const metadata: SubagentMetadata = {

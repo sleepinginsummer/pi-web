@@ -52,7 +52,7 @@ export class ShadowSessionSetting {
   }
   async restoreAfterRuntimeReset(): Promise<void> {
     await this.enqueue(async () => {
-      // runtime 重建默认开启；重置与 reconcile 必须和用户切换共用同一队列。
+      // 兼容默认开启的旧扩展；已自行恢复快照的新版也经同一队列幂等对齐。
       this.applied = true;
       if (!this.available) {
         this.applied = this.desired;

@@ -2,7 +2,8 @@
 
 import { memo, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, type RefObject } from "react";
 import ReactMarkdown, { type Options as ReactMarkdownOptions } from "react-markdown";
-import rehypeKatex from "rehype-katex";
+import { rehypeLazyKatex } from "@/lib/markdown-math";
+import { useMarkdownMath } from "@/hooks/useMarkdownMath";
 import {
   markdownPreviewRemarkPlugins,
   normalizeDisplayMath,
@@ -294,7 +295,7 @@ const previewRemarkPlugins = [
   remarkPreviewOutline,
 ];
 const previewRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
-  [rehypeKatex, { throwOnError: false, strict: false }],
+  [rehypeLazyKatex, { throwOnError: false, strict: false }],
 ];
 
 function getPreviewHeadingIndex(node: unknown): number | null {
@@ -312,6 +313,9 @@ export const AssistantOutline = memo(function AssistantOutline({
   blocks: readonly AssistantAnswerBlock[];
   onHeadingClick?: (blockIndex: number, headingIndex: number) => void;
 }) {
+  const mathSource = useMemo(() => blocks.map((block) => normalizeDisplayMath(block.text)).join("\n"), [blocks]);
+  const mathReady = useMarkdownMath(mathSource);
+  const mathPlugins = useMemo(() => mathReady ? [...previewRehypePlugins!] : previewRehypePlugins, [mathReady]);
   // 逐块渲染：正文里每个文本块也是单独解析的，拼接后的顶层结构可能不同
   // （第二块以两格缩进开头时会被并进前一块的列表），编号必须按块算才对得上。
   const rendered = useMemo(() => blocks
@@ -342,13 +346,13 @@ export const AssistantOutline = memo(function AssistantOutline({
         <ReactMarkdown
           key={block.blockIndex}
           remarkPlugins={previewRemarkPlugins}
-          rehypePlugins={previewRehypePlugins}
+          rehypePlugins={mathPlugins}
           components={components}
         >
           {normalizeDisplayMath(block.text)}
         </ReactMarkdown>
       );
-    }), [blocks, onHeadingClick]);
+    }), [blocks, onHeadingClick, mathPlugins]);
 
   if (rendered.length === 0) return null;
 

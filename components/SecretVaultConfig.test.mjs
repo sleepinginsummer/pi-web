@@ -15,7 +15,9 @@ Object.defineProperties(globalThis, {
 const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { SecretVaultConfig } = await jiti.import("./SecretVaultConfig.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 afterEach(cleanup);
 
 function mount() {

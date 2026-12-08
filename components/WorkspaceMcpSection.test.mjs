@@ -6,7 +6,9 @@ import { createJiti } from "jiti";
 
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { WorkspaceMcpSection } = await jiti.import("./WorkspaceMcpSection.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 const { resetPolledJsonCacheForTests } = await jiti.import("@/hooks/usePolledJson");
 
 async function setup(t) {
