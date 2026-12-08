@@ -389,6 +389,23 @@ test("引用会话的 chip 把工具条从悬浮状态推回正常行", () => {
   }
 });
 
+test("重试错误提示出现时工具条正常占位，结束重试后恢复悬浮", () => {
+  const errorMessage = "HTTP 503: No available channel for model gemini-4-neon under group default";
+  const render = (retryInfo) => renderToStaticMarkup(
+    React.createElement(I18nProvider, null, React.createElement(ChatInput, {
+      onSend() {}, onAbort() {}, isStreaming: true,
+      modelState: emptyModelState, modelActions: emptyModelActions,
+      retryInfo,
+    })),
+  );
+
+  const retrying = render({ attempt: 1, maxAttempts: 3, errorMessage });
+  assert.ok(retrying.includes(errorMessage), "保留服务端的错误详情");
+  assert.match(retrying, /class="composer-top-row"/);
+  assert.doesNotMatch(retrying, /composer-top-row--floating/);
+  assert.match(render(null), /composer-top-row--floating/);
+});
+
 test("the attach button always takes any file (#1101)", () => {
   const render = (props) => renderToStaticMarkup(
     React.createElement(I18nProvider, null, React.createElement(ChatInput, {
