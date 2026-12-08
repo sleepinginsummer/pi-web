@@ -10,7 +10,7 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
 });
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
-const { WorkspaceHud, parseTodoWidgetLines, splitArtifactDisplayPath } = await jiti.import("./WorkspaceHud.tsx");
+const { WorkspaceHud, parseTodoWidgetLines } = await jiti.import("./WorkspaceHud.tsx");
 const { ComposerContextPill } = await jiti.import("./ComposerContextPill.tsx");
 const { countSessionFileMutations } = await jiti.import("@/lib/session-artifacts");
 
@@ -33,24 +33,6 @@ test("parseTodoWidgetLines strips ANSI and parses completed, in_progress, and pe
   ]);
 });
 
-test("splitArtifactDisplayPath preserves leading prefix and trailing directory plus filename", () => {
-  assert.deepEqual(splitArtifactDisplayPath("/tmp/wx-demo/img/hero.png"), {
-    head: "/tmp/wx-demo",
-    tail: "/img/hero.png",
-  });
-  assert.deepEqual(splitArtifactDisplayPath("/tmp/hero.png"), {
-    head: "",
-    tail: "/tmp/hero.png",
-  });
-  assert.deepEqual(splitArtifactDisplayPath("hero.png"), {
-    head: "",
-    tail: "hero.png",
-  });
-  assert.deepEqual(splitArtifactDisplayPath("C:\\Users\\me\\proj\\img\\hero.png"), {
-    head: "C:\\Users\\me\\proj",
-    tail: "\\img\\hero.png",
-  });
-});
 
 test("WorkspaceHud renders folded sections with dedicated Servers row and no Context/Terminal sections", () => {
   const git = {
@@ -705,4 +687,27 @@ test("移动端工作区入口一直留在顶栏，展开、关闭和切换会�
   });
   assert.equal(container.querySelector(".workspace-hud-toolbar-trigger").getAttribute("aria-expanded"), "false");
   assert.equal(container.querySelector(".workspace-hud-toolbar-branch").textContent, "other-branch");
+});
+
+
+test("产物行展示文件名和相对目录，整行悬浮保留全路径", async (t) => {
+  const filePath = "/repo/docs/plans/report.md";
+  const opened = [];
+  const { container } = await withHudDom(t, {
+    cwd: "/repo", sessionId: "artifact-layout", isNewSession: false,
+    git: { branches: { isGit: false }, status: null, refresh() {} },
+    worktrees: [], artifacts: [{ id: `file:${filePath}`, kind: "doc", name: "report.md", path: filePath }],
+    onSwitchBranch: async () => ({ ok: true }), onSelectWorktree() {}, onOpenFileDiff() {},
+    onOpenArtifactFile(...args) { opened.push(args); }, onHideArtifact() {},
+    onDeleteArtifactFile: async () => ({ ok: true }), ...makeStubSharedPolling(),
+  });
+  const header = container.querySelector(".workspace-hud-section:not([data-workspace-mcp]) .workspace-hud-sec-header");
+  await React.act(() => header.click());
+  const row = container.querySelector('.workspace-hud-row[role="button"]');
+  assert.ok(row);
+  assert.equal(row.getAttribute("title"), filePath);
+  assert.equal(row.querySelector(".workspace-hud-row-title").textContent, "report.md");
+  assert.equal(row.querySelector(".workspace-hud-row-main .workspace-hud-row-sub").textContent, "docs/plans");
+  await React.act(() => row.click());
+  assert.deepEqual(opened, [[filePath, "report.md"]]);
 });

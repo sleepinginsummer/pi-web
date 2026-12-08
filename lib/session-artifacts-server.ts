@@ -16,8 +16,11 @@ import { openSessionManager, readSessionHeader, resolveSessionPath } from "./ses
 import type { SessionEntry } from "./types";
 
 const MAX_CACHED_SESSION_ARTIFACTS = 32;
+// 提取口径变化时使跨 HMR 保留的旧结果失效，不必改写会话或内容索引。
+const ARTIFACT_EXTRACTION_VERSION = 3;
 
 interface CachedSessionArtifacts {
+  extractionVersion: number;
   version: string;
   artifacts: SessionArtifact[];
 }
@@ -43,12 +46,12 @@ function rememberSessionArtifacts(filePath: string, entry: CachedSessionArtifact
 }
 
 /**
- * 仅从活动分支上读取可能包含 toolCall / toolResult 的消息条目，避免冷会话全量解析整个 .jsonl。
+ * 从活动分支读取工具记录与最终交付回答，避免冷会话全量解析整个 .jsonl。
  */
 export async function readColdSessionArtifacts(filePath: string): Promise<SessionArtifact[]> {
   const index = await getSessionContentIndex(filePath);
   const cached = artifactsCache().get(filePath);
-  if (cached && cached.version === index.version) {
+  if (cached && cached.version === index.version && cached.extractionVersion === ARTIFACT_EXTRACTION_VERSION) {
     // LRU 续期
     rememberSessionArtifacts(filePath, cached);
     return cached.artifacts;
@@ -71,12 +74,18 @@ export async function readColdSessionArtifacts(filePath: string): Promise<Sessio
     const file = await open(filePath, "r");
     try {
       for (const record of branch) {
+        if (record.previewRole === "user") {
+          // 只需要轮次边界；不为产物扫描加载用户正文或内联图片。
+          entries.push({ type: "message", id: record.id, parentId: record.parentId, timestamp: "",
+            message: { role: "user", content: "", timestamp: 0 } });
+          continue;
+        }
         if (record.length <= 0) continue;
         const buffer = Buffer.allocUnsafe(record.length);
         const { bytesRead } = await file.read(buffer, 0, record.length, record.offset);
         const slice = buffer.subarray(0, bytesRead);
-        // 产物只来自 assistant 的 toolCall 和 toolResult；粗筛跳过用户消息与纯文本助手回复。
-        if (!slice.includes("toolCall") && !slice.includes("toolResult")) continue;
+        // 最终回答提供交付路径，必须与工具记录一起读取；仍跳过其他无关消息。
+        if (record.previewRole !== "assistant" && !slice.includes("toolCall") && !slice.includes("toolResult")) continue;
         try {
           entries.push(JSON.parse(slice.toString("utf8")) as SessionEntry);
         } catch {
@@ -89,7 +98,7 @@ export async function readColdSessionArtifacts(filePath: string): Promise<Sessio
   }
 
   const artifacts = collectSessionArtifactsFromEntries(entries, header?.cwd);
-  rememberSessionArtifacts(filePath, { version: index.version, artifacts });
+  rememberSessionArtifacts(filePath, { version: index.version, extractionVersion: ARTIFACT_EXTRACTION_VERSION, artifacts });
   return artifacts;
 }
 

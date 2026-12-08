@@ -4,6 +4,7 @@ import { resolveLocalFilePath } from "./file-links";
 import { normalizeToolCalls } from "./normalize";
 import { getFileName } from "./file-paths";
 import { isApplyPatchToolName, isEditToolName, isWriteToolName } from "./tool-names";
+import { collectDeliveredShellPaths, extractShellHeredocPaths } from "./session-artifact-shell";
 import {
   applyPatchPreviewToFiles,
   applyPatchResultHasFailures,
@@ -250,6 +251,7 @@ function readCodemodeWrittenPaths(result: ToolResultMessage): string[] {
  * 1. `write` 类文件写入工具与 `apply_patch` 新建文件；
  * 2. `codemode` 嵌套调用的 `write` 工具；
  * 3. `magpie-artifacts` 的 `publish_artifact` 网页产物（同一 artifactId 合并保留最新版本）。
+ * 4. 最终回答明确引用、且同一轮成功执行的 cat/tee heredoc 写入。
  */
 export function collectSessionArtifacts(
   messages: readonly AgentMessage[],
@@ -259,6 +261,7 @@ export function collectSessionArtifacts(
 ): SessionArtifact[] {
   // 使用 Map 保持按最近一次更新排序（重新写入同一产物时删旧插新，最后反转即可）
   const ordered = new Map<string, SessionArtifact>();
+  const deliveredShellPaths = collectDeliveredShellPaths(messages, toolResults, cwd);
 
   const upsert = (artifact: SessionArtifact) => {
     if (hiddenIds?.has(artifact.id) || hiddenIds?.has(artifact.path)) return;
@@ -296,7 +299,7 @@ export function collectSessionArtifacts(
       } else if (isMediaGenerationCall(block.toolName, block.input)) {
         rawPaths = extractSavedPathsFromMediaResult(result);
       } else {
-        rawPaths = readCodemodeWrittenPaths(result);
+        rawPaths = [...readCodemodeWrittenPaths(result), ...(deliveredShellPaths.get(block.toolCallId) ?? [])];
       }
 
       for (const rawPath of rawPaths) {
@@ -334,6 +337,9 @@ export function collectSessionArtifactsFromEntries(
     if (msg.role === "assistant") {
       // 复用 normalizeToolCalls，将 SDK 原始 toolCall（id/name/arguments）归一为统一结构
       messages.push(normalizeToolCalls(msg));
+    } else if (msg.role === "user") {
+      // 用户输入划定交付范围，不能把上一轮未交付的 shell 输出归到下一轮。
+      messages.push(msg);
     } else if (msg.role === "toolResult" && typeof msg.toolCallId === "string") {
       toolResults.set(msg.toolCallId, msg as ToolResultMessage);
     }
@@ -366,6 +372,9 @@ export function extractWrittenPathsFromToolExecution(
     rawPaths = readApplyPatchAddedPaths(inputRecord, resultMsg);
   } else if (isMediaGenerationCall(toolName, inputRecord)) {
     rawPaths = extractSavedPathsFromMediaResult(resultMsg);
+  } else if ((toolName === "bash" || toolName.endsWith(".bash")) && !resultMsg.isError) {
+    // 写入时先绑定真实目标；是否作为交付产物展示，仍需之后的最终回答确认。
+    rawPaths = extractShellHeredocPaths(inputRecord.command, cwd);
   } else {
     rawPaths = readCodemodeWrittenPaths(resultMsg);
   }

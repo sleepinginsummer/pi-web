@@ -5663,32 +5663,6 @@ span.token.table {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 产物全路径：空间够时完整展示，空间不足时优先折叠前段目录，保住开头与末级目录/文件名。 */
-.workspace-hud-artifact-path {
-  display: flex;
-  align-items: baseline;
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-}
-
-.workspace-hud-artifact-path-head {
-  flex: 0 1000 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-dim);
-}
-
-.workspace-hud-artifact-path-tail {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-}
 
 .workspace-hud-mcp-item {
   display: flex;

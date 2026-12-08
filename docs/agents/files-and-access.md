@@ -1,5 +1,13 @@
 # File access, worktrees and web auth
 
+## 会话产物提取
+
+- `lib/session-artifacts.ts` 保留成功的 write、apply_patch 新建、媒体生成和网页发布来源；额外通过 `lib/session-artifact-shell.ts` 联合「同一轮成功的 shell heredoc 写入」和「最终回答中的本地 Markdown 链接或反引号路径」补充产物。仅提到文件、读取文件或围栏代码中的示例不构成产物证据。
+- Shell 第一版支持 `cat > path <<EOF`、`cat <<EOF > path`、`tee path <<EOF`、引号路径、`<<-` 和前置的字面量 `cd dir &&`。只解析命令首部与 heredoc 结束标记，不执行历史命令、不扫描正文中的示例；变量、命令替换、通配符、条件和复杂脚本保守跳过。最终回答必须正常结束（stop），用户新输入及一次最终回答都会清掉尚未交付的候选，避免跨轮次误归属。
+- heredoc 结束后只允许空行和注释；若还有独立命令，工具整体退出码不能证明写入成功，因此不收录也不绑定写入目标。delimiter 中任一部分被引号或反斜杠引用时，正文按字面量处理；仅未引用 delimiter 的行尾反斜杠触发保守跳过。
+- 冷会话按活动分支索引读取工具与助手回答，用户消息只保留轮次边界，不加载正文或内联图片；产物缓存同时核对会话版本和提取规则版本，规则升级会使旧空列表失效。文件存在性过滤与删除的真实路径/符号链接校验仍复用 `lib/session-artifacts-server.ts`；新 shell 写入可绑定写入时的真实目标，历史会话沿用无绑定记录的严格校验。
+- `WorkspaceHud` 产物行与变更文件共用「文件名 + 灰色相对目录」样式，目录空间不足时省略，整行悬浮显示完整路径。
+
 ## Worktrees and project grouping
 - `lib/worktree.ts` resolves linked worktree top-levels to the main repo `projectRoot`; `listAllSessions()` attaches it to each `SessionInfo`, so a repo's worktrees group together in the sidebar. A session whose cwd is a removed worktree is inferred back into the main project, never a phantom project row. `/api/models` resolves a cwd that is gone the same way (a finished sub-agent run removes its worktree, and its session still names it) and re-checks the repo it falls back to against the allowed roots, so the fallback only ever answers for a project that was already allowed. `/api/project-trust` does not fall back: trust is per path, the repo's decision is not the removed folder's, and trusting a folder that is gone is refused, so a GET answering for the repo would only offer a Trust button that fails.
 - 侧栏项目行用项目根目录请求 `/api/project-icon`，同组 worktree 共用图标。接口按固定顺序探测根目录、`public`、`app`、`src` 等位置的常见图标。接口固定已授权的真实项目根，候选文件必须解析到根目录内。读取前核对打开的文件及其目录链，直接从同一描述符读取。仅目录时间戳变化时完整重试一次。图片最多读取 1 MiB，SVG 响应带沙盒。图片加载失败时继续显示开合文件夹图标。
