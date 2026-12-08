@@ -1231,6 +1231,7 @@ export const enLocale: LocalePlugin = {
     "chat.shadowMindAborted": "Shadow Mind aborted {count} task(s)\n\nReason: {reason}",
     "chat.compactingQueued": "Compacting… · {count} queued",
     "chat.compactingPlaceholder": "Compacting… messages queue until it finishes",
+    "chat.followUpAfterCompaction": "Send after compaction",
     "chat.compact": "Compact",
     "chat.dismissCompactError": "Dismiss compaction error",
     "chat.stopAgent": "Stop agent",

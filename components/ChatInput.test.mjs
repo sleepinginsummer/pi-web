@@ -258,6 +258,40 @@ test("shows the follow-up shortcut in the button tooltip", () => {
   assert.match(html, /aria-keyshortcuts="Alt\+Enter"/);
 });
 
+test("压缩中的提交按钮显示成「后续消息」", () => {
+  // 压缩中没有当前这一轮可以插进去，消息只会排到压缩结束再发：主按钮按「后续消息」显示，
+  // 提交路径不变。断言用图标、不用文案：这层行为与界面语言无关。
+  const render = (props) => renderToStaticMarkup(
+    React.createElement(I18nProvider, null, React.createElement(ChatInput, {
+      onSend() {}, onAbort() {}, isStreaming: false,
+      modelState: emptyModelState, modelActions: emptyModelActions,
+      ...props,
+    })),
+  );
+  const sendIcon = /points="7.5 3 12 7 7.5 11"/;
+  const followUpIcon = /points="2.5 3.5 5 1 7.5 3.5"/;
+  const steerIcon = /d="M5 1 L9 5 L5 9"/;
+  const stopIcon = /width="7" height="7" rx="1.5"/;
+
+  const compacting = render({ isCompacting: true });
+  assert.match(compacting, followUpIcon);
+  assert.doesNotMatch(compacting, sendIcon, "压缩中不该再显示成发送");
+  // 压缩中没有回合可插队、也没有可停的一轮：引导与 Stop 都不在这里（停止压缩在工具条上）。
+  assert.doesNotMatch(compacting, steerIcon);
+  assert.doesNotMatch(compacting, stopIcon);
+
+  // 空闲仍然只有普通发送。
+  const idle = render({});
+  assert.match(idle, sendIcon);
+  assert.doesNotMatch(idle, followUpIcon);
+
+  // 运行中照旧是引导 / 后续 / 停止三件套。
+  const running = render({ isStreaming: true, onQueuedSubmit: async () => true });
+  assert.match(running, steerIcon);
+  assert.match(running, followUpIcon);
+  assert.match(running, stopIcon);
+});
+
 test("ignores a pointer click that reaches Stop's slot just as the run ends", () => {
   assert.equal(isRunEndStrayClick(1, 0), true);
   assert.equal(isRunEndStrayClick(2, RUN_END_CLICK_GUARD_MS - 1), true);

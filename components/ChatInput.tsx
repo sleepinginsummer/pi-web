@@ -2429,6 +2429,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     />
   ) : null;
 
+  // 压缩中提交的消息由服务端停在压缩结束再发出去，没有当前这一轮可以插进去：
+  // 主按钮按「后续消息」显示，提交路径不变（仍是 handleSend，服务端会 park 到压缩结束）。
+  const sendAfterCompaction = Boolean(isCompacting) && !isStreaming;
+
   const primaryActionButtons = isStreaming && !bashMode ? (
     <div style={{ display: "flex", alignItems: "center", gap: 5, minHeight: isMobile ? 34 : 32, flexShrink: 0, alignSelf: isMobile || compact ? "flex-end" : "center" }}>
       {onSideChat && (
@@ -2512,8 +2516,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     <button
       onClick={handleSend}
       disabled={sendButtonDisabled}
-      title={t("chat.send")}
-      aria-label={t("chat.send")}
+      title={sendAfterCompaction ? t("chat.followUpAfterCompaction") : t("chat.send")}
+      aria-label={sendAfterCompaction ? t("chat.followUp") : t("chat.send")}
       aria-busy={extensionsInitializing}
       style={{
         flexShrink: 0,
@@ -2532,11 +2536,21 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         transition: "background 0.15s, box-shadow 0.15s",
       }}
     >
-      <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <line x1="2" y1="7" x2="11" y2="7" />
-        <polyline points="7.5 3 12 7 7.5 11" />
+      <svg width="13" height="13" viewBox={sendAfterCompaction ? "0 0 10 10" : "0 0 14 14"} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        {sendAfterCompaction ? (
+          <>
+            <line x1="5" y1="1" x2="5" y2="6" />
+            <polyline points="2.5 3.5 5 1 7.5 3.5" />
+            <line x1="2" y1="9" x2="8" y2="9" />
+          </>
+        ) : (
+          <>
+            <line x1="2" y1="7" x2="11" y2="7" />
+            <polyline points="7.5 3 12 7 7.5 11" />
+          </>
+        )}
       </svg>
-      {!isMobile && t("chat.send")}
+      {!isMobile && t(sendAfterCompaction ? "chat.followUp" : "chat.send")}
     </button>
   );
 

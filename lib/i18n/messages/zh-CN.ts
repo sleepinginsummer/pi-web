@@ -1234,6 +1234,7 @@ export const zhCNLocale: LocalePlugin = {
     "chat.shadowMindAborted": "Shadow Mind 已中止 {count} 个任务\n\n原因：{reason}",
     "chat.compactingQueued": "正在压缩… · {count} 条排队中",
     "chat.compactingPlaceholder": "正在压缩…消息会排队，压缩结束后发送",
+    "chat.followUpAfterCompaction": "压缩结束后发送",
     "chat.compact": "压缩",
     "chat.dismissCompactError": "关闭压缩错误",
     "chat.stopAgent": "停止 Agent",
