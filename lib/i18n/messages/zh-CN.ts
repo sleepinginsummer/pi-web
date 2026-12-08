@@ -370,6 +370,7 @@ export const zhCNLocale: LocalePlugin = {
     "session.cost": "费用",
     "session.context": "上下文",
     "session.cacheHitRate": "平均缓存命中率",
+    "session.avgOutputSpeed": "平均吐字速度",
     "session.copy": "复制{value}",
     "session.copied": "已复制",
     "session.title": "会话信息",

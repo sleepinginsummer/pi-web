@@ -1,6 +1,7 @@
 import type { QueuedMessages } from "./queued-messages";
 import type { ThinkingLevel } from "./thinking-levels";
 import type { ExtensionStatusItem, ExtensionWidgetItem } from "./types";
+import type { SessionThroughput } from "./pi-types";
 
 /** RPC AgentSession 暴露给客户端的完整运行状态。 */
 export interface AgentRuntimeState {
@@ -20,6 +21,8 @@ export interface AgentRuntimeState {
   queuedMessages: QueuedMessages;
   /** Active time over the live wrapper's entries (the snapshot carries the same field). */
   totalActiveMs?: number;
+  /** 活动分支上最近一次压缩之后的生成量；与展示分页无关，运行中也能跟着更新。 */
+  throughput?: SessionThroughput;
   contextUsage: { percent: number | null; contextWindow: number; tokens: number | null } | null;
   systemPrompt: string;
   thinkingLevel: ThinkingLevel;

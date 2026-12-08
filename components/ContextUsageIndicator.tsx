@@ -2,7 +2,7 @@
 
 import { memo, useEffect, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import { formatCompactCount, formatCostShort } from "@/lib/session-stats-format";
+import { formatCompactCount, formatCostShort, formatTokensPerSecond } from "@/lib/session-stats-format";
 import type { SessionStatsInfo } from "@/lib/pi-types";
 
 export interface ContextUsageSnapshot {
@@ -67,6 +67,7 @@ export const ContextUsageIndicator = memo(function ContextUsageIndicator({
     : null;
   const totalCost = sessionStats ? formatCostShort(sessionStats.cost) : null;
   const totalUsageLabel = [totalTokens, totalCost].filter(Boolean).join(" · ");
+  const throughputLabel = formatTokensPerSecond(sessionStats?.throughput);
   const open = hovered || pinnedOpen;
 
   return (
@@ -164,7 +165,7 @@ export const ContextUsageIndicator = memo(function ContextUsageIndicator({
             {t("chat.contextTokens", { used: usedLabel, window: windowLabel })}
           </div>
 
-          {(cacheRate !== null || totalUsageLabel) && (
+          {(cacheRate !== null || totalUsageLabel || throughputLabel) && (
             <>
               <div style={{ height: 1, background: "rgba(255, 255, 255, 0.10)", margin: "7px 0" }} />
               {cacheRate !== null && (
@@ -180,6 +181,14 @@ export const ContextUsageIndicator = memo(function ContextUsageIndicator({
                   <span style={{ color: "#9ca3af" }}>{t("chat.totalUsage")}</span>
                   <span style={{ fontFamily: "var(--font-mono)", color: "#f3f4f6", fontVariantNumeric: "tabular-nums" }}>
                     {totalUsageLabel}
+                  </span>
+                </div>
+              )}
+              {throughputLabel && (
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5, padding: "2px 0" }}>
+                  <span style={{ color: "#9ca3af" }}>{t("session.avgOutputSpeed")}</span>
+                  <span style={{ fontFamily: "var(--font-mono)", color: "#f3f4f6", fontVariantNumeric: "tabular-nums" }}>
+                    {throughputLabel}
                   </span>
                 </div>
               )}

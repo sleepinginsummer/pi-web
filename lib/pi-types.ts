@@ -77,6 +77,17 @@ export interface SessionStatsInfo {
   contextUsage?: ContextUsage;
   /** 会话文件中相邻活动条目推算出的累计活跃时长。 */
   totalActiveMs?: number;
+  /**
+   * 自最近一次压缩以来的输出速度口径：真实输出 token 与实际生成耗时。
+   * 工具执行发生在两次请求之间，本就不在耗时里；压缩后重新从零累计。
+   */
+  throughput?: SessionThroughput;
+}
+
+/** 若干次回答的生成量，只统计 pi 记录了耗时（1.1 起）的消息。 */
+export interface SessionThroughput {
+  outputTokens: number;
+  generationMs: number;
 }
 
 interface PromptTemplateLike {

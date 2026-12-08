@@ -1,4 +1,5 @@
 import type { SessionStatsInfo } from "./pi-types";
+import { formatTokensPerSecond } from "./session-stats-format";
 import type { SessionInfo } from "./types";
 
 export type SessionContextUsage = { percent: number | null; contextWindow: number; tokens: number | null } | null;
@@ -39,6 +40,7 @@ export function buildSessionInfoModel(
   session?: SessionInfo | null,
 ): SessionInfoModel {
   const context = contextUsage ?? sessionStats.contextUsage;
+  const throughputLabel = formatTokensPerSecond(sessionStats.throughput);
   return {
     sessionRows: [
       ...(sessionStats.sessionName ? [{ label: translate("session.name"), value: sessionStats.sessionName, copyField: null }] : []),
@@ -65,6 +67,7 @@ export function buildSessionInfoModel(
     tokenRows: [
       { label: translate("session.input"), value: sessionStats.tokens.input.toLocaleString(locale) },
       { label: translate("session.output"), value: sessionStats.tokens.output.toLocaleString(locale) },
+      ...(throughputLabel ? [{ label: translate("session.avgOutputSpeed"), value: throughputLabel }] : []),
       ...(sessionStats.tokens.cacheRead > 0 ? [{ label: translate("session.cacheRead"), value: sessionStats.tokens.cacheRead.toLocaleString(locale) }] : []),
       ...(sessionStats.tokens.cacheWrite > 0 ? [{ label: translate("session.cacheWrite"), value: sessionStats.tokens.cacheWrite.toLocaleString(locale) }] : []),
       ...(

@@ -370,6 +370,7 @@ export const enLocale: LocalePlugin = {
     "session.cost": "Cost",
     "session.context": "Context",
     "session.cacheHitRate": "Avg cache hit rate",
+    "session.avgOutputSpeed": "Average output speed",
     "session.copy": "Copy {value}",
     "session.copied": "Copied",
     "session.title": "Session info",

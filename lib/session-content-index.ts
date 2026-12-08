@@ -10,6 +10,7 @@ import { getTurnAnchors, type TurnAnchorMessage } from "./message-display";
 import { hasOutlineFinalAnswer } from "./outline-final-answer";
 import type { SessionContext, SessionEntry, SessionTreeNode } from "./types";
 import { readShadowMindStateEntry, type ShadowStateEntryLike } from "./shadow-session-protocol";
+import type { SessionThroughput } from "./pi-types";
 import {
   accumulateSessionStatsEntry,
   createEmptySessionStats,
@@ -34,6 +35,9 @@ interface IndexedRecord {
   shadowMindEnabled?: boolean;
   /** custom 记录的 customType，用于按需读取侧聊/子代理/工具选择等极少数元数据行。 */
   customType?: string;
+  /** assistant 回答的真实输出 token 与 pi 记录的生成耗时（1.1 起），按分支算平均吐字速度用。 */
+  outputTokens?: number;
+  generationMs?: number;
 }
 
 interface FileIdentity {
@@ -47,7 +51,8 @@ interface FileIdentity {
 interface PersistedSessionContentIndex {
   // 5：新增会话用量统计、side 边界和摘要元数据，旧索引需重建。
   //    观察员开关字段已随该功能下线不再写入，旧索引里残留的字段读取时忽略。
-  format: 5;
+  // 6：记录里带上回答的输出量与生成耗时（按分支算平均吐字速度），旧索引需重建。
+  format: 6;
   filePath: string;
   identity: FileIdentity;
   indexedBytes: number;
@@ -173,7 +178,7 @@ function loadPersisted(filePath: string): PersistedSessionContentIndex | null {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as PersistedSessionContentIndex;
     if (
-      parsed.format !== 5
+      parsed.format !== 6
       || parsed.filePath !== filePath
       || !isRecord(parsed.identity)
       || !Number.isSafeInteger(parsed.indexedBytes)
@@ -232,6 +237,10 @@ function toIndexedRecord(entry: Record<string, unknown>, offset: number, length:
       ? { provider: message.provider, modelId: message.model }
       : undefined;
   const shadowMindEnabled = readShadowMindStateEntry(entry as ShadowStateEntryLike);
+  // 平均吐字速度按分支统计，读取时不该再解析历史：建索引时就把这两个数字留下。
+  const usage = message && isRecord(message.usage) ? message.usage : undefined;
+  const outputTokens = message?.role === "assistant" && typeof usage?.output === "number" && usage.output > 0 ? usage.output : undefined;
+  const generationMs = message?.role === "assistant" && typeof message.durationMs === "number" && message.durationMs > 0 ? message.durationMs : undefined;
   const turn = turnAnchorShape(entry);
   return {
     id: entry.id,
@@ -245,6 +254,8 @@ function toIndexedRecord(entry: Record<string, unknown>, offset: number, length:
     ...(model ? { model } : {}),
     ...(shadowMindEnabled !== null ? { shadowMindEnabled } : {}),
     ...(entry.type === "custom" && typeof entry.customType === "string" ? { customType: entry.customType } : {}),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(generationMs === undefined ? {} : { generationMs }),
   };
 }
 
@@ -350,7 +361,7 @@ function buildProjectedTree(records: IndexedRecord[]): SessionTreeNode[] {
 
 function blankIndex(filePath: string, identity: FileIdentity): PersistedSessionContentIndex {
   return {
-    format: 5,
+    format: 6,
     filePath,
     identity,
     indexedBytes: 0,
@@ -415,7 +426,7 @@ async function scanFrom(filePath: string, index: PersistedSessionContentIndex): 
 async function buildOrUpdateIndex(filePath: string, attempt = 1): Promise<PersistedSessionContentIndex> {
   const current = fileIdentity(filePath);
   const memory = indexes().get(filePath);
-  const persisted = (memory?.format === 5 ? memory : null) ?? loadPersisted(filePath);
+  const persisted = (memory?.format === 6 ? memory : null) ?? loadPersisted(filePath);
   if (persisted && persisted.identity.size === current.size && persisted.identity.mtimeNs === current.mtimeNs && persisted.identity.ctimeNs === current.ctimeNs) {
     rememberIndex(filePath, persisted);
     return persisted;
@@ -513,7 +524,34 @@ export interface IndexedContextPage {
   settings: Pick<SessionContext, "thinkingLevel" | "model">;
   shadowMindEnabled: boolean;
   totalActiveMs: number;
+  /** 活动分支上最近一次压缩之后的生成量；与展示分页无关。 */
+  throughput?: SessionThroughput;
   version: string;
+}
+
+/**
+ * 活动分支上「最近一次压缩之后」的生成量。索引里已经存了每条的 output/耗时，
+ * 所以这个数与展示分页无关：向上翻页只改展示窗口，改不了它。
+ */
+function branchThroughput(
+  byId: ReadonlyMap<string, IndexedRecord>,
+  leafId: string | null,
+): SessionThroughput | undefined {
+  if (!leafId) return undefined;
+  let outputTokens = 0;
+  let generationMs = 0;
+  let cursor = byId.get(leafId);
+  const visited = new Set<string>();
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    if (cursor.type === "compaction") break;
+    if (cursor.outputTokens !== undefined && cursor.generationMs !== undefined) {
+      outputTokens += cursor.outputTokens;
+      generationMs += cursor.generationMs;
+    }
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+  return generationMs > 0 ? { outputTokens, generationMs } : undefined;
 }
 
 export async function readIndexedContextPage(
@@ -547,6 +585,7 @@ export async function readIndexedContextPage(
   return {
     entries: readRecords(filePath, selected),
     leafId: activeLeafId,
+    throughput: branchThroughput(byId, activeLeafId),
     // 页内只有当前页的记录，向上数轮次必须走索引里的全部祖先（#791）。
     turnsBefore: (entryId: string) => {
       const oldest = selected.findIndex((record) => record.id === entryId);

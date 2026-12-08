@@ -74,7 +74,7 @@ import { isNestedToolExecutionEvent, isSystemMessageEvent, toolResultFromExecuti
 import { getToolExecutionProgress } from "@/lib/tool-execution-progress";
 import { CODEMODE_TOOL_NAME, getCodemodeProgress } from "@/lib/codemode-view";
 import { createShownNotices, extensionErrorMessage } from "@/lib/startup-issues";
-import type { BashResultLike } from "@/lib/pi-types";
+import type { BashResultLike, SessionThroughput } from "@/lib/pi-types";
 import { formatSessionSummary } from "@/lib/session-stats-format";
 import { carryMessageKeys, messageRenderKeys } from "@/lib/message-keys";
 import { bareMcpOpensSettings } from "@/lib/mcp-command";
@@ -870,6 +870,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [slashCommandsLoading, setSlashCommandsLoading] = useState(false);
   const [noticeState, dispatchNotice] = useReducer(noticeReducer, { visible: [], pending: [] });
   const [sessionStatsOverride, setSessionStatsOverride] = useState<SessionStatsInfo | null>(null);
+  /** 活动分支最近一次压缩之后的生成量。来自 /context 快照或实时状态，不随展示分页变化。 */
+  const [sessionThroughput, setSessionThroughput] = useState<SessionThroughput | undefined>(undefined);
   const [sessionTotalActiveMs, setSessionTotalActiveMs] = useState(0);
   const [extensionDialog, setExtensionDialog] = useState<ExtensionUiDialogRequest | null>(null);
   // 同步弹窗状态：settlement 判定需要知道当前是否有 dialog 在等用户输入
@@ -1244,9 +1246,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // readings the larger one is the newer one (#1334).
     const liveActiveMs = liveTotalActiveMs && liveTotalActiveMs.sessionId === session?.id ? liveTotalActiveMs.value : 0;
     const totalActiveMs = Math.max(sessionTotalActiveMs, liveActiveMs);
+    // 平均吐字速度来自完整活动分支的快照/实时状态：展示分页怎么翻都不影响它。
+    const throughput = sessionThroughput;
     if (sessionStatsOverride) return {
       ...sessionStatsOverride,
       ...(totalActiveMs > 0 ? { totalActiveMs } : {}),
+      ...(throughput ? { throughput } : {}),
     };
     const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
     let cost = 0;
@@ -1283,8 +1288,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       cost,
       ...(contextUsage ? { contextUsage } : {}),
       ...(totalActiveMs > 0 ? { totalActiveMs } : {}),
+      ...(throughput ? { throughput } : {}),
     } satisfies SessionStatsInfo;
-  }, [messages, sessionStatsOverride, contextUsage, liveTotalActiveMs, details?.filePath, session?.id, session?.name, sessionTotalActiveMs]);
+  }, [messages, sessionStatsOverride, contextUsage, liveTotalActiveMs, details?.filePath, session?.id, session?.name, sessionTotalActiveMs, sessionThroughput]);
 
   // 只让已成功读取的较新用量覆盖旧值；失败的新请求不影响仍在等待的旧请求。
   const applyContextUsage = useCallback((sid: string, runId: number, requestId: number, usage: AgentRuntimeState["contextUsage"]) => {
@@ -1321,6 +1327,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (options.compaction !== false) setIsCompacting(state?.isCompacting ?? false);
     if (options.queue !== false) updateQueuedMessages(normalizeQueuedMessages(state?.queuedMessages));
     setRunningCommands(state?.runningCommands ?? []);
+    // 压缩后还没有新回答时快照里没有速度：这里要清空，不能留着压缩前那个值。
+    if (state) setSessionThroughput(state.throughput);
     if (!state) {
       setFastEnabled(false);
       setRuntimeFastAvailable(null);
@@ -1467,6 +1475,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     contextVersionRef.current = snapshot.version;
     setContextVersion(snapshot.version);
     setSessionTotalActiveMs(snapshot.totalActiveMs ?? 0);
+    // 快照里的速度按整条活动分支算，与这一页取多少条无关。
+    setSessionThroughput(snapshot.throughput);
     setActiveLeafId(leafId);
     viewSnapshotRef.current.leafId = leafId;
     pendingDetachedSubagentIdsRef.current = pendingDetachedSubagentIds(snapshot.messages);

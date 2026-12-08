@@ -36,3 +36,9 @@ export function formatActiveDuration(ms: number): string {
   if (m > 0) return `${m}m ${s}s`;
   return `${s}s`;
 }
+
+/** "12.3 t/s": 生成耗时足够长才有意义，否则返回 null（不显示）。 */
+export function formatTokensPerSecond(throughput: { outputTokens: number; generationMs: number } | null | undefined): string | null {
+  if (!throughput || throughput.generationMs <= 0 || throughput.outputTokens <= 0) return null;
+  return `${(throughput.outputTokens / (throughput.generationMs / 1000)).toFixed(1)} t/s`;
+}

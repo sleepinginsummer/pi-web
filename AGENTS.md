@@ -207,7 +207,7 @@ hooks/
 - 保留 Pi SDK 原生的上下文阈值检查与自动压缩（1.0.0–1.2.0 触发条件与调用点一致，1.2.0 只是摘要输入不再包含 thinking）；升级 SDK 时须复核其压缩时机与完整上下文投影，不得重新引入已移除的 pi-web 运行中压缩补丁。
 
 ### 大会话内存控制
-- 内容索引（`lib/session-content-index.ts`）是格式 5：除轮次字段外还落盘会话自有用量统计（`ownStats`，side 边界之前的继承历史不计入）、会话名和首条用户消息。没有存活 wrapper 时，`/api/sessions/[id]` 和 `/api/sessions/stats` 都走索引，不再全量解析文件；改索引格式必须同步 `readIndexedSessionFullView` 的调用方和 `loadPersisted` 的 `format` 校验。
+- 内容索引（`lib/session-content-index.ts`）是格式 6：除轮次字段外还落盘会话自有用量统计（`ownStats`，side 边界之前的继承历史不计入）、会话名和首条用户消息，以及每条回答的输出量与生成耗时（按分支算平均吐字速度用）。没有存活 wrapper 时，`/api/sessions/[id]` 和 `/api/sessions/stats` 都走索引，不再全量解析文件；改索引格式必须同步 `readIndexedSessionFullView` 的调用方和 `loadPersisted` 的 `format` 校验。
 - 索引内存按份数（32）与总记录数（100 000）双重上限 LRU 淘汰；会话永久删除后 `deleteSessionContentIndex` 清掉磁盘索引，孤儿索引由 `pruneOrphanSessionContentIndexes` 每 30 分钟扫一次。
 - 内存里同时保留的空闲 wrapper 上限 6 个（`MAX_IDLE_SESSIONS`，运行中、等待输入、有子代理、有活跃租约的会话绝不回收），空闲超时按会话文件体积缩短：≥32 MB 用 2 分钟，≥8 MB 用 5 分钟。`PI_WEB_IDLE_TIMEOUT_MS=0` 时两者都不生效。`lib/session-reader.ts` 和 `lib/session-browse-snapshot.ts` 的解析缓存同样按 32 MB 收紧。
 - 免全量解析地判断「某个 /tmp 文件是否被该会话引用」时，`lib/session-file-references.ts` 按行流式扫描会话文件、先用文件名粗筛；存活 wrapper 仍直接读内存条目。

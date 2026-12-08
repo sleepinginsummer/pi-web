@@ -54,6 +54,7 @@ import { llamaCppExtension } from "./pi-sdk-internals";
 import { invalidateSessionManagerCache, openSessionManager, readLatestSessionEntryId } from "./session-reader";
 import { expandSessionReferences, resolveSessionReferenceForSend } from "./session-reference";
 import { computeLiveSessionTotalActiveMs } from "./session-timing";
+import { sinceCompactionThroughputFromEntries } from "./session-throughput";
 import { realPathOrResolved } from "./paths";
 import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 import { persistExplicitStartupPreferences } from "./startup-preferences";
@@ -68,7 +69,7 @@ import type { AgentMessage } from "./types";
 import { forgetSessionCompletionSummary, recordSessionCompletionSummary } from "./session-completion-summaries";
 import { sessionPathKey } from "./session-path";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
-import type { AgentSessionLike, ExtensionUiContextLike, ToolInfo } from "./pi-types";
+import type { AgentSessionLike, ExtensionUiContextLike, SessionThroughput, ToolInfo } from "./pi-types";
 import type {
   ExtensionUiRequest,
   ExtensionUiResponse,
@@ -1478,6 +1479,25 @@ export class AgentSessionWrapper {
       return this.inner.getContextUsage();
     } catch (error) {
       console.warn("[pi-web] context usage unavailable:", error instanceof Error ? error.message : error);
+      return undefined;
+    }
+  }
+
+  /**
+   * 活动分支上最近一次压缩之后的生成量。`getBranch` 只回溯这条分支，
+   * 所以这个数与前端已加载到哪一页无关；读失败时按未知处理，不让 get_state 失败。
+   */
+  private readThroughput(): SessionThroughput | undefined {
+    try {
+      const manager = this.inner.sessionManager;
+      if (typeof manager?.getBranch !== "function" || typeof manager.getLeafId !== "function") return undefined;
+      const leafId = manager.getLeafId();
+      if (!leafId) return undefined;
+      // SDK 的记录类型与本仓库的结构类型不同，只读这几个字段，按结构转换。
+      const branch = manager.getBranch(leafId) as unknown as Parameters<typeof sinceCompactionThroughputFromEntries>[0];
+      return sinceCompactionThroughputFromEntries(branch, leafId);
+    } catch (error) {
+      console.warn("[pi-web] throughput unavailable:", error instanceof Error ? error.message : error);
       return undefined;
     }
   }
@@ -3118,6 +3138,8 @@ export class AgentSessionWrapper {
           // kept a snapshot while messages streamed in showed the pre-gap value for the
           // rest of the run, however long it lasted (#1334).
           totalActiveMs: typeof this.inner.sessionManager?.getEntries === "function" ? computeLiveSessionTotalActiveMs(this.inner.sessionManager) : undefined,
+          // 平均吐字速度按整条活动分支算（不是前端那一页）：运行中每次读状态都能拿到新值。
+          throughput: this.readThroughput(),
           // An exact prompt is projected onto each run by the inline extension. Every other
           // session reports `agent.state.systemPrompt`, which replays the transcript: that is
           // what the model actually saw, including sections a `before_agent_start` handler

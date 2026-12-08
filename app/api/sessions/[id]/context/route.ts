@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { buildSessionContext, openSessionManager, readSessionHeader, resolveSessionPath } from "@/lib/session-reader";
 import { liveSessionBrowseVersion, readSessionBrowseSnapshot, sessionVersionEtag } from "@/lib/session-browse-snapshot";
 import { computeSessionTotalActiveMs } from "@/lib/session-timing";
+import { sinceCompactionThroughputFromEntries } from "@/lib/session-throughput";
 import { getRpcSession } from "@/lib/rpc-manager";
 import { getSessionContentIndex, readIndexedContextPage } from "@/lib/session-content-index";
 import { sessionExternalWritePayload } from "@/lib/session-external-write";
@@ -125,6 +126,10 @@ export async function GET(
       context,
       leafId: activeLeafId,
       totalActiveMs: live ? computeSessionTotalActiveMs(live.entries) : indexed!.totalActiveMs,
+      // 平均吐字速度按整条活动分支算，与这一页取多少条无关：翻页改不了它。
+      throughput: live
+        ? sinceCompactionThroughputFromEntries(live.entries, activeLeafId)
+        : indexed!.throughput,
       shadowMindEnabled: live ? readSessionShadowMindEnabled(live.entries) : indexed!.shadowMindEnabled,
       version,
       tail,

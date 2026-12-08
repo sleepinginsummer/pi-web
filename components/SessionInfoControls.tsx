@@ -2,6 +2,7 @@
 
 import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionInfo } from "@/lib/types";
+import { formatTokensPerSecond } from "@/lib/session-stats-format";
 
 import {
   buildSessionInfoModel,
@@ -113,20 +114,21 @@ export function SessionStatsButton({ active, contextUsage, isMobile, locale, onC
   const contextLabel = contextUsage?.contextWindow
     ? `${contextPercent !== null ? contextPercent?.toFixed(0) : "?"}% / ${formatCompact(contextUsage.contextWindow)}`
     : null;
+  const throughputLabel = formatTokensPerSecond(sessionStats?.throughput);
   const tooltip = tokens ? [
     `${translate("session.input")}: ${tokens.input.toLocaleString(locale)}`,
     `${translate("session.output")}: ${tokens.output.toLocaleString(locale)}`,
     `${translate("session.cacheRead")}: ${tokens.cacheRead.toLocaleString(locale)}`,
     `${translate("session.cacheWrite")}: ${tokens.cacheWrite.toLocaleString(locale)}`,
     ...(cost > 0 ? [`${translate("session.cost")}: $${cost.toFixed(4)}`] : []),
+    ...(throughputLabel ? [`${translate("session.avgOutputSpeed")}: ${throughputLabel}`] : []),
   ].join("  |  ") : translate("session.title");
 
   return (
     <button type="button" onClick={onClick} title={tooltip} aria-label={translate("session.title")} aria-pressed={active} className={`top-bar-btn top-bar-stats-btn${active ? " is-active" : ""}${isMobile ? " is-mobile" : ""}`}>
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10" /><line x1="12" y1="16" x2="12" y2="12" /><line x1="12" y1="8" x2="12.01" y2="8" /></svg>
-      {!isMobile && tokens && tokens.input > 0 && <span>in {formatCompact(tokens.input)}</span>}
-      {!isMobile && tokens && tokens.output > 0 && <span>out {formatCompact(tokens.output)}</span>}
-      {!isMobile && tokens && tokens.cacheRead > 0 && <span>cache {formatCompact(tokens.cacheRead)}</span>}
+      {/* PC 顶栏只留速度、花费和上下文占比：in/out/cache 在点开的信息面板里看。 */}
+      {!isMobile && throughputLabel && <span>{throughputLabel}</span>}
       {!isMobile && cost > 0 && <span style={{ color: "var(--text)", fontWeight: 500 }}>{cost >= 0.01 ? `$${cost.toFixed(2)}` : "<$0.01"}</span>}
       {!isMobile && contextLabel && <span style={{ color: contextColor }}>{contextLabel}</span>}
     </button>
