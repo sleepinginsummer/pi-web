@@ -1677,3 +1677,40 @@ test("the external-write error path keeps the queued messages reachable", () => 
   assert.match(source, /mountedRef\.current = true;\s*return \(\) => \{ mountedRef\.current = false; \};/);
 });
 
+test("顶栏刷新是真重开：先补读、再按挂载路径整页重读并重建事件流", () => {
+  const refreshSource = source.slice(
+    source.lastIndexOf("const refreshSession = useCallback"),
+    source.indexOf("const handleRecallBlockedQueue"),
+  );
+  assert.ok(refreshSource.length > 0);
+  // 补读认得只有本地一份的东西（发送中的乐观气泡、实时消息、流式气泡收尾），不能省。
+  assert.match(refreshSource, /await resumeForegroundSession\(\);/);
+  assert.match(refreshSource, /const sid = sessionIdRef\.current;/);
+  // 运行中只补读：整页替换会和正在流式输出的回复抢同一份视图。
+  assert.match(refreshSource, /!sid \|\| agentRunningRef\.current\) return false;/);
+  // 空闲时走挂载那条读取：整页替换、分支树与运行态预读都复用，不另写一条读取路径。
+  assert.match(refreshSource, /loadSession\(sid, false, true, \{/);
+  // 整页这次也要设防：读取期间用户发送或实时消息落地时，服务端那份已经落后。
+  assert.match(refreshSource, /guardLiveMessages: true/);
+  assert.match(refreshSource, /guardSendToken: sendToken/);
+  assert.match(refreshSource, /const bubble = optimisticUserMessageRef\.current;/);
+  // 没提交就没有「重开」这回事：失败、被外部写入挡住、判定过期都不许收回历史窗口或重连。
+  assert.match(refreshSource, /if \(!result\.loaded\) return false;/);
+  assert.match(refreshSource, /restoreOptimisticBubble\(sid, anchor, bubble, sendToken\)/);
+  assert.match(refreshSource, /restoreRuntimeFromLoad\(sid, result\.agentState, result\.runtimeRead\)/);
+  // 冷会话由建连拉起 runtime（`/state` 不会）：排期延迟一次，卸载时随其他读取一起收回。
+  assert.match(refreshSource, /if \(result\.agentState\?\.alive\) \{\s*reconnectEventStream\(sid\);/);
+  assert.match(refreshSource, /refreshConnectTimerRef\.current = setTimeout\(/);
+  assert.match(source, /clearTimeout\(refreshConnectTimerRef\.current\)/);
+  // 已有连接会被复用、不重放扩展状态与待处理 UI：必须断开重连，且不能等它（超时 30 秒）。
+  const reconnectSource = source.slice(
+    source.indexOf("const reconnectEventStream = useCallback"),
+    source.lastIndexOf("const refreshSession = useCallback"),
+  );
+  assert.match(reconnectSource, /closeEvents\(\);/);
+  assert.match(reconnectSource, /void ensureConnectedRef\.current\(sid\)/);
+  assert.doesNotMatch(reconnectSource, /await ensureConnectedRef/);
+  // 返回值决定 ChatWindow 要不要收回历史窗口：重开过才是 true。
+  assert.match(refreshSource, /return true;\s*\}, \[loadSession, reconnectEventStream, restoreOptimisticBubble, restoreRuntimeFromLoad, resumeForegroundSession\]\);/);
+});
+

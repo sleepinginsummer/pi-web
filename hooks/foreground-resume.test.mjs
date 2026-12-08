@@ -52,7 +52,10 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
     hold: new Set(),
     held: [],
     failPrompt: false,
-    reads: { full: 0, tail: 0, state: 0 },
+    // 页面离开太久时 runtime 已被回收：`/state` 说没有活着的 session，只有建连才会拉起。
+    alive: true,
+    failContext: false,
+    reads: { full: 0, tail: 0, state: 0, details: 0 },
   };
   // 空会话没有末条记录：leaf 是 null，服务端返回的就是空分支。
   const leaf = () => server.entries.at(-1)?.[0] ?? null;
@@ -96,6 +99,7 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
     if (url.pathname.startsWith("/api/models")) return json({ models: {}, modelList: [] });
     if (!server.online) throw new TypeError("Failed to fetch");
     if (url.pathname === "/api/sessions/A/details") {
+      server.reads.details++;
       return json({ sessionId: "A", filePath: "/A.jsonl", tree: [], leafId: leaf(), version: `r:${leaf()}` });
     }
     if (url.pathname === "/api/sessions/A/context" && url.searchParams.has("before")) {
@@ -117,13 +121,16 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
         return answer("tail", () => ({ context: context(slice, slice[0]?.[0] !== "e1"), leafId: leaf(), version: `r:${slice.map(([id]) => id).join(",")}` }));
       }
       server.reads.full++;
+      if (server.failContext) {
+        return answer("full", () => new Response(JSON.stringify({ error: "context failed" }), { status: 500, headers: { "Content-Type": "application/json" } }));
+      }
       const start = Math.max(0, server.entries.length - fullWindow);
       const ids = server.entries.map(([id]) => id).join(",");
       return answer("full", () => ({ filePath: "/A.jsonl", leafId: leaf(), tree: [], treeFormat: "summary", version: `r:${ids}:${leaf()}`, context: context(server.entries.slice(start), start > 0) }));
     }
     if (url.pathname === "/api/sessions/A/state") {
       server.reads.state++;
-      return json({ alive: true, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } });
+      return json({ alive: server.alive, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } });
     }
     if (url.pathname === "/api/agent/A" && init.body) {
       const command = JSON.parse(init.body);
@@ -135,7 +142,7 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
       return json({ success: true, data: null });
     }
     // 运行态读取（reconcile）与 /state 同一契约：busy 才是「这一轮还在跑」。
-    if (url.pathname === "/api/agent/A") return json({ alive: true, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } });
+    if (url.pathname === "/api/agent/A") return json({ alive: server.alive, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } });
     return json({ running: false, state: { isStreaming: false, isPromptRunning: false } });
   };
   const hook = renderHook(useAgentSession, forkAgentHookOptions({ session: { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" }, newSessionCwd: null, newSessionDraftKey: null, t: (key) => key }));
@@ -183,10 +190,16 @@ test("回到前台追加离开期间新增的一条扩展消息，不重读整�
   }
 });
 
-test("顶栏「刷新」走同一条补读：不等切后台也能拉到新消息", async () => {
+test("顶栏「刷新」= 真重开：整页重读、分支树重读、事件流重建", async () => {
   const env = await setup();
   try {
     assert.deepEqual(env.texts(), ["three", "four"]);
+    const before = {
+      full: env.server.reads.full,
+      details: env.server.reads.details,
+      state: env.server.reads.state,
+      sources: env.sources.length,
+    };
 
     env.append(["e5", user("five")], ["e6", assistant("six")]);
     // 按钮等到读取真正结束才收尾（Promise 结果就是「读完了」）。
@@ -195,10 +208,91 @@ test("顶栏「刷新」走同一条补读：不等切后台也能拉到新消�
 
     assert.deepEqual(env.texts(), ["five", "six"]);
     assert.deepEqual(env.hook.result.entryIds, ["e5", "e6"]);
+    assert.ok(env.server.reads.full > before.full, "走挂载那条整页读取，不是只补尾部");
+    assert.ok(env.server.reads.details > before.details, "分支树跟着重读");
+    assert.ok(env.server.reads.state > before.state, "运行态也重读一次");
+    assert.ok(env.sources.length > before.sources, "事件流断开重连，扩展状态才能重放");
   } finally {
     env.teardown();
   }
 });
+
+test("整页重读期间用户发送：迟到的快照不提交，气泡不被盖掉", async () => {
+  const env = await setup();
+  try {
+    env.server.hold.add("full");
+    env.server.hold.add("prompt");
+    const reopening = env.hook.result.refreshSession();
+    await env.flush();
+    assert.ok(env.server.held.some((held) => held.kind === "full"), "整页读取在途");
+
+    // 读取还没回来，用户先发了一条（气泡立刻上屏，服务端那份还没有它）。
+    const sending = env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.equal(env.texts().at(-1), "hello", "气泡在界面上");
+
+    await env.release("full");
+    await env.flush();
+
+    assert.equal(await reopening, false, "没提交就不算重开");
+    assert.equal(env.texts().includes("hello"), true, "迟到的整页快照没有盖掉气泡");
+
+    env.server.hold.clear();
+    await env.release("prompt");
+    await sending;
+  } finally {
+    env.server.hold.clear();
+    env.teardown();
+  }
+});
+
+test("整页读取失败时刷新不算重开：不重连，也不收回阅读位置", async () => {
+  const env = await setup();
+  try {
+    env.server.failContext = true;
+    assert.equal(await env.hook.result.refreshSession(), false);
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four"], "旧内容留着");
+  } finally {
+    env.server.failContext = false;
+    env.teardown();
+  }
+});
+
+test("runtime 已回收时刷新也会建连：状态查询不会启动它", async () => {
+  const env = await setup();
+  try {
+    env.server.alive = false;
+    const before = env.sources.length;
+    assert.equal(await env.hook.result.refreshSession(), true);
+    await env.flush();
+    assert.equal(env.sources.length, before, "不阻塞这次读取，延迟再连");
+    mock.timers.tick(800);
+    await env.flush();
+    assert.equal(env.sources.length, before + 1, "延迟后照样建连，扩展状态与用量才读得到");
+  } finally {
+    env.server.alive = true;
+    env.teardown();
+  }
+});
+
+test("冷会话的建连排期随卸载收回", async () => {
+  const env = await setup();
+  try {
+    env.server.alive = false;
+    const before = env.sources.length;
+    assert.equal(await env.hook.result.refreshSession(), true);
+    await env.flush();
+    env.hook.unmount();
+    mock.timers.tick(800);
+    await env.flush();
+    assert.equal(env.sources.length, before, "卸载后不再为这个会话连");
+  } finally {
+    env.server.alive = true;
+    env.teardown();
+  }
+});
+
 
 test("回到前台重读离开期间追加的多条消息", async () => {
   const env = await setup();

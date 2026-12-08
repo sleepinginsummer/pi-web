@@ -118,7 +118,7 @@ function AgentsButton({ activePanel, onTogglePanel, session, translate }: Pick<A
   );
 }
 
-/** 顶栏「刷新」：重读这个会话（空闲补读／运行中补读走同一条路），转圈直到它结束。 */
+/** 顶栏「刷新」：真重开一次这个会话（整页重读 + 重连事件流），转圈直到它结束。 */
 function RefreshTopBarButton({ mobile = false, onRefresh, refreshing, translate }: { mobile?: boolean; onRefresh: () => void; refreshing: boolean; translate: Translate }) {
   const label = translate("i18n.refresh");
   return (

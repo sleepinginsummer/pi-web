@@ -394,11 +394,6 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       onToggle: handleShadowMindToggle,
     });
   }, [controlSessionId, handleShadowMindToggle, newSessionCwd, onShadowMindControlChange, session, shadowMindAvailable, shadowMindEnabled, shadowMindTogglePending]);
-  // 顶栏的「刷新」在这棵子树之外：把这条读取登记上去，卸载时收回，别让按钮点到旧实例。
-  useEffect(() => {
-    onSessionRefreshChange?.(refreshSession);
-    return () => onSessionRefreshChange?.(null);
-  }, [onSessionRefreshChange, refreshSession]);
   const notificationTitle = compactNotificationText(
     session?.name || (session?.firstMessage !== "(no messages)" && session?.firstMessage) || t("i18n.newSession"),
     NOTIFICATION_TITLE_CHARS,
@@ -647,6 +642,22 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   // top, load another page while keeping the scroll position stable.
   const renderWindowKey = session?.id ?? `new:${newSessionCwd ?? "none"}`;
   const [renderWindow, setRenderWindow] = useState({ key: renderWindowKey, count: VISIBLE_PAGE_SIZE, offset: 0 });
+  /**
+   * 顶栏的「刷新」= 真重开：读取由 `refreshSession` 完成，这里只补它够不到的一层——
+   * 把历史窗口收回默认页数，让挂载的节点按新快照重建；否则翻出来的几百条会继续挂在
+   * 旧窗口里，看起来还是只补了尾部。切走再回来是重新挂载，这个窗口天然从默认值开始。
+   * 只有真的重开了整页才收回（运行中那次只补读，缩窗口会把正在看的位置甩回末尾）。
+   */
+  const refreshSessionView = useCallback(async () => {
+    if (await refreshSession()) {
+      setRenderWindow({ key: renderWindowKey, count: VISIBLE_PAGE_SIZE, offset: 0 });
+    }
+  }, [refreshSession, renderWindowKey]);
+  // 这条读取要登记到 ChatWindow 之外：卸载时收回，别让顶栏按钮点到旧实例。
+  useEffect(() => {
+    onSessionRefreshChange?.(refreshSessionView);
+    return () => onSessionRefreshChange?.(null);
+  }, [onSessionRefreshChange, refreshSessionView]);
   // key 不匹配时当前 render 立即回落到 50，避免 effect 执行前先挂载上一会话的数百节点。
   const visibleCount = renderWindow.key === renderWindowKey ? renderWindow.count : VISIBLE_PAGE_SIZE;
   // 用 state 而不是 ref：哨兵可能在其他依赖都不变时出现（结束的回合重新分组成更多行），

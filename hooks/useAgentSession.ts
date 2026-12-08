@@ -4927,14 +4927,66 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
   }, [resumeForegroundSession]);
 
+  /** 刷新时的冷会话建连：和挂载那条一样延迟一次，别让预热占住这次的读取。 */
+  const refreshConnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 断开重建事件流：已有连接会被复用、不重放扩展状态与待处理 UI，所以必须真的重连。 */
+  const reconnectEventStream = useCallback((sid: string) => {
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
+    closeEvents();
+    // 不等建连结果：超时是 30 秒，按钮的转圈不该等它，连不上另有提示路径。
+    void ensureConnectedRef.current(sid).catch((error: unknown) => {
+      console.error("刷新后重建事件流失败", error);
+    });
+  }, [closeEvents]);
+
   /**
-   * 顶栏「刷新」：和回到前台走同一条补读（空闲时先读运行态再补历史，运行中补一整页），
-   * 等这次读取真正结束才返回，按钮的转圈才有意义——不是另开一套读取，
-   * 否则去重、乐观气泡和流式气泡收尾都得再写一遍。
+   * 顶栏「刷新」：先走回到前台那条补读，空闲时再按挂载那条读取真重开一次，
+   * 最后强制重建事件流让扩展状态和待处理问卷重新回放。
+   *
+   * 两步都不能省：补读认得界面里只有本地一份的东西（发送中的乐观气泡、断线期间
+   * 落地的实时消息、流式气泡收尾），整页重读会把它们当成磁盘投影的一部分盖掉；
+   * 而补读只追加，读不到分支树、工具档位、扩展状态和已经被重写的整页内容。
+   * 运行中只做补读：这一轮还在跑，整页替换会和正在流式输出的回复抢同一份视图。
+   *
+   * 整页这次要和补读一样设防（`guardLiveMessages` + `guardSendToken`）：读取期间
+   * 用户发送或实时消息落地时，服务端那份已经落后，提交会把气泡和新消息一起盖掉。
+   * 判定过期、读取失败或被外部写入挡住时返回 `false`——没提交就没有「重开」这回事，
+   * `ChatWindow` 也不会为它收回历史窗口。
+   *
+   * 不显示加载骨架：组件还挂着，整块盖成「正在载入」比补读还突兀。
    */
-  const refreshSession = useCallback(async () => {
+  const refreshSession = useCallback(async (): Promise<boolean> => {
     await resumeForegroundSession();
-  }, [resumeForegroundSession]);
+    const sid = sessionIdRef.current;
+    if (!sessionHookMountedRef.current || !sid || agentRunningRef.current) return false;
+    // 气泡、发送代号和窗口末端跟读取一起捕获：整页提交会把磁盘上还没有的气泡一起换掉，
+    // 提交后要按位置判断它是否已经落库，没落库就接回末尾。
+    const bubble = optimisticUserMessageRef.current;
+    const sendToken = optimisticSendTokenRef.current;
+    const anchor = entryIdsRef.current.at(-1) ?? null;
+    const result = await loadSession(sid, false, true, {
+      validateView: true,
+      guardLiveMessages: true,
+      guardSendToken: sendToken,
+    });
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return false;
+    if (!result.loaded) return false;
+    await restoreOptimisticBubble(sid, anchor, bubble, sendToken);
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return false;
+    restoreRuntimeFromLoad(sid, result.agentState, result.runtimeRead);
+    if (result.agentState?.alive) {
+      reconnectEventStream(sid);
+      return true;
+    }
+    // 冷会话（后台冻结期间 runtime 被回收）：`/state` 不会启动 runtime，只有建连会，
+    // 用量和扩展状态也要等 `connected` 才读得到。与挂载那条一样延迟一次。
+    if (refreshConnectTimerRef.current) clearTimeout(refreshConnectTimerRef.current);
+    refreshConnectTimerRef.current = setTimeout(() => {
+      refreshConnectTimerRef.current = null;
+      reconnectEventStream(sid);
+    }, COLD_SESSION_SSE_DELAY_MS);
+    return true;
+  }, [loadSession, reconnectEventStream, restoreOptimisticBubble, restoreRuntimeFromLoad, resumeForegroundSession]);
 
   /**
    * 外部写入把 /context 挡在外面时，队列里只存在服务器内存中的消息先取回来，再重新加载：
@@ -5431,6 +5483,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       clearAskQuestionnaire();
       bashRecoveryIdRef.current += 1;
       closeEvents();
+      // 刷新给冷会话排的那次重建连：卸载后不该再为这个会话拉起事件流。
+      if (refreshConnectTimerRef.current) {
+        clearTimeout(refreshConnectTimerRef.current);
+        refreshConnectTimerRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
