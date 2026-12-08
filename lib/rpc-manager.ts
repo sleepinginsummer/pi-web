@@ -116,6 +116,7 @@ import { readMcpAdapterCounts, type SessionMcpCounts } from "./session-mcp";
 import type { DebugMcpHost, DebugSessionLifecycle, DebugWrapperSnapshot } from "./debug-types";
 import { mcpPromptPreparation, promptCommandName, type McpCommandCandidate } from "./mcp-command";
 import { createReadOnlyMcpPolicyExtension, createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
+import { ReadOnlyToolPolicy } from "./read-only-tools";
 import { createSubagentSkillsBinding } from "./subagent-skills";
 import { isNestedToolExecutionEvent, liveToolExecutionEvent, parallelToolCallIds } from "./agent-event-wire";
 import { collectStartupIssues, extensionErrorMessage, limitStartupNotices, type StartupIssue } from "./startup-issues";
@@ -659,6 +660,7 @@ export class AgentSessionWrapper {
   private runtimeReloadQueue: Promise<void> = Promise.resolve();
   private readonly exactSystemPrompt?: () => string;
   private readonly chatOnly: boolean;
+  private readonly readOnlyTools?: ReadOnlyToolPolicy;
   private sessionShutdownEmitted = false;
   private extensionShutdownRequested = false;
   private extensionShutdownComplete = false;
@@ -803,6 +805,10 @@ export class AgentSessionWrapper {
       const operation = prompt(...args);
       return duringCompaction ? this.trackManualCompactionWork(operation) : operation;
     };
+    if (!this.chatOnly && !this.subagentSession && (inner.resourceLoader?.getExtensions?.() as { runtime?: unknown } | undefined)?.runtime
+      && typeof inner.sessionManager.getEntries === "function") {
+      this.readOnlyTools = new ReadOnlyToolPolicy(inner as unknown as ConstructorParameters<typeof ReadOnlyToolPolicy>[0]);
+    }
   }
 
   private trackManualCompactionWork<T>(operation: Promise<T>): Promise<T> {
@@ -874,6 +880,7 @@ export class AgentSessionWrapper {
               // 旧 runner 已失效，即使磁盘冲突也先释放其关闭钩子留下的组件。
               clearOldComponents();
               this.assertModelPreferenceWritable();
+              this.readOnlyTools?.refresh();
               await options?.beforeSessionStart?.();
             },
           }),
@@ -2161,6 +2168,7 @@ export class AgentSessionWrapper {
       } else {
         this.inner.extensionRunner.setUIContext?.(uiContext, "rpc");
       }
+      this.readOnlyTools?.refresh();
       await this.restoreShadowSessionSetting();
       await this.enqueueModelPreference(() => this.fastSessionSetting.restoreAfterRuntimeReset());
       this.extensionsBound = true;
@@ -2329,8 +2337,9 @@ export class AgentSessionWrapper {
   }
 
   /** Apply a coding tool selection; `carry` defaults to the tools active now. */
-  setActiveToolSelection(toolNames: string[], carry: readonly string[] = this.inner.getActiveToolNames()): void {
-    this.inner.setActiveToolsByName(resolveActiveToolNames(this.inner, toolNames, carry));
+  setActiveToolSelection(toolNames: string[], carry?: readonly string[]): void {
+    this.readOnlyTools?.refresh();
+    this.inner.setActiveToolsByName(resolveActiveToolNames(this.inner, toolNames, carry ?? this.inner.getActiveToolNames()));
     // A selection carries the tools active before, so Shadow's tools could come back while it is off.
     if (!this.shadowSessionSetting.current) this.syncShadowMindTools(false);
   }
@@ -2376,6 +2385,7 @@ export class AgentSessionWrapper {
 
     const entries = this.inner.sessionManager.getEntries() as unknown as SessionEntry[];
     if (!readSubagentSessionResources(entries)) {
+      this.readOnlyTools?.refresh();
       const activeAfter = this.inner.getActiveToolNames();
       const isToolChanged = activeBefore.length !== activeAfter.length
         || activeBefore.some((name) => !activeAfter.includes(name));

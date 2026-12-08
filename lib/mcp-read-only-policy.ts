@@ -1,32 +1,24 @@
 import type { InlineExtension, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { MCP_EXTENSION_PATH } from "./mcp-command";
-import { readSessionToolSelection } from "./session-tool-selection";
 import { SDK_BUILTIN_TOOLS } from "./subagents";
-import type { SessionEntry } from "./types";
+import { isAllowedReadOnlyGatewayCall, isAllowedReadOnlyTool, isReadOnlyGateway, isReadOnlyToolSelection, readOnlyToolBlockReason, sessionHasReadOnlyTools } from "./read-only-tools";
 
-// A Read-only session pins coding tools that cannot change anything, but MCP
-// tools stay callable beside them, directly or from a codemode script. While
-// such a selection is pinned, this policy blocks every MCP tool its server
-// does not mark `readOnlyHint: true` (ADR 0006, "Safety → Read-only"). The
-// hint comes from the server: the policy keeps the model from writing through
-// a tool by mistake, it does not defend against a malicious server.
+// 普通会话同时过滤声明和执行入口；子代理保留原有的 profile/MCP 策略。
+// readOnlyHint 来自工具作者，仅约束模型可调用的工具，不隔离受信任扩展自身的代码。
 
-const WRITE_CAPABLE_TOOLS = new Set(["bash", "powershell", "edit", "write"]);
 const MCP_TOOL_PREFIX = "mcp__";
 
 export const READ_ONLY_MCP_POLICY_EXTENSION_NAME = "pi-web-read-only-mcp";
 
 /**
- * Whether a pinned tool selection is read-only: it names tools, and none of
- * them can write or run commands. The Read-only preset is one; so is a subset
- * of it. No pin (pi's configured tools) is not.
+ * 只读预设及其非空子集；没有显式名单时继续遵循 configured。
  */
 export function isReadOnlySelection(tools: readonly string[] | undefined): boolean {
-  return tools !== undefined && tools.length > 0 && !tools.some((name) => WRITE_CAPABLE_TOOLS.has(name));
+  return isReadOnlyToolSelection(tools);
 }
 
 /** A tool the MCP extension registered, or one named like an MCP tool by another MCP extension. */
-export function isMcpTool(tool: Pick<ToolInfo, "name" | "sourceInfo">): boolean {
+export function isMcpTool(tool: Pick<ToolInfo, "name"> & Partial<Pick<ToolInfo, "sourceInfo">>): boolean {
   return tool.sourceInfo?.path === MCP_EXTENSION_PATH || tool.name.startsWith(MCP_TOOL_PREFIX);
 }
 
@@ -83,12 +75,15 @@ export function createReadOnlyMcpPolicyExtension(): InlineExtension {
     factory: (pi) => {
       // Nested calls (a codemode script's) pass through tool_call as well, with parentToolCallId set.
       pi.on("tool_call", (event, ctx) => {
-        const tool = pi.getAllTools().find((candidate) => candidate.name === event.toolName);
-        if (!tool || !isMcpTool(tool) || tool.annotations?.readOnlyHint === true) return undefined;
-        // Read last: most calls are not MCP calls, and the selection scan walks the session.
-        const selection = readSessionToolSelection(ctx.sessionManager.getEntries() as unknown as SessionEntry[]);
-        if (!isReadOnlySelection(selection)) return undefined;
-        return { block: true, reason: readOnlyMcpBlockReason(event.toolName) };
+        if (!sessionHasReadOnlyTools(ctx.sessionManager)) return undefined;
+        const tools = pi.getAllTools();
+        const tool = tools.find((candidate) => candidate.name === event.toolName) ?? { name: event.toolName };
+        const allowed = isReadOnlyGateway(tool)
+          ? isAllowedReadOnlyGatewayCall(tool, event.input, tools) : isAllowedReadOnlyTool(tool);
+        if (allowed) return undefined;
+        console.warn("[pi-web] read-only tool blocked", { sessionId: ctx.sessionManager.getSessionId(), tool: event.toolName });
+        return { block: true, reason: isMcpTool(tool) && !isReadOnlyGateway(tool)
+          ? readOnlyMcpBlockReason(event.toolName) : readOnlyToolBlockReason(event.toolName) };
       });
     },
   };

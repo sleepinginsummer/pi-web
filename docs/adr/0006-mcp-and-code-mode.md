@@ -357,10 +357,7 @@ restores the branch's tool set from its transcript.
   still fresh (a `git pull` may have brought `.pi/extensions` in the
   meantime), trusts it first, then writes, and takes the decision back when
   the write fails.
-- **Read-only.** A `tool_call` policy blocks MCP tools without
-  `readOnlyHint: true` while the Read-only preset is pinned, for top-level and
-  nested calls. The hint comes from the server; the policy guards against
-  model mistakes, not against a malicious server.
+- **只读。** 普通会话由 `ReadOnlyToolPolicy` 同时控制模型声明、嵌套调用和实际执行，只保留核准的读取/搜索、会话辅助工具，以及声明 `readOnlyHint: true` 的扩展工具。MCP 代理逐次检查具体动作和目标，远端代码执行、混合读写和生成工具拒绝。内置 codemode 使用 `models: false`，动态注册、重载和树导航仍受相同规则限制。子代理保留 profile 的 MCP 策略。工具作者的声明不隔离扩展自身代码，也不防御恶意服务器。详见 [工具策略](../agents/tools.md)。
 - **File access.** Session file references no longer authorize paths that
   appear only in system messages or in the text of non-coding tool results;
   MCP results would otherwise make any string they contain readable through
