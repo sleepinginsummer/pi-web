@@ -7,10 +7,6 @@ import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from "@/lib/thin
 import type { ReviewToolSettings, ToolModelSelection } from "@/lib/tool-settings";
 
 const selectStyle = "w-full min-w-0 rounded border border-border bg-[var(--bg-panel)] px-3 py-2 text-sm disabled:opacity-60";
-const thinkingLabels: Record<ThinkingLevel, string> = {
-  off: "chat.thinkingOff", minimal: "chat.thinkingMinimal", low: "chat.thinkingLow", medium: "chat.thinkingMedium",
-  high: "chat.thinkingHigh", xhigh: "chat.thinkingXhigh", max: "chat.thinkingMax",
-};
 const modelKey = (model: ToolModelSelection) => JSON.stringify([model.provider, model.modelId]);
 
 interface Draft {
@@ -168,7 +164,7 @@ export function ToolSettingsDialog({ cwd, onClose }: { cwd?: string | null; onCl
                 if (isThinkingLevel(value)) setDraft((current) => ({ ...current, thinkingLevel: value }));
               }}
             >
-              {levels.map((option) => <option key={option} value={option}>{t(thinkingLabels[option])}</option>)}
+              {levels.map((option) => <option key={option} value={option}>{option}</option>)}
             </select>
             {levelsUnknown && (
               <span className="text-[11px] leading-relaxed text-text-dim">{t("tools.reviewLevelsUnknown")}</span>
