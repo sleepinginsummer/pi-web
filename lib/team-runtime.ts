@@ -754,6 +754,163 @@ export async function archiveTeamMemberSession(
   };
 }
 
+export interface CompactTeamMemberSessionResult {
+  member: TeamMember;
+  /** 压缩前估算的上下文 token 数；历史太短或刚压缩过时缺省。 */
+  tokensBefore?: number;
+  /** 压缩后估算的上下文 token 数。 */
+  estimatedTokensAfter?: number;
+}
+
+/**
+ * 压缩成员会话的历史：早期记录换成摘要卡片，会话本身不变。
+ *
+ * 拒绝 Leader 自己与运行中的成员——SDK 的 `compact()` 一进来就 abort 当前回合，
+ * 压缩一个正在干活的成员等于替它点 Stop，而 Leader 就是调用方（会打断自己这一轮）。
+ */
+export async function compactTeamMemberSession(
+  teamId: string,
+  memberId: string,
+  options?: { customInstructions?: string },
+): Promise<CompactTeamMemberSessionResult> {
+  const team = getTeam(teamId);
+  if (!team) throw new Error(`团队 ${teamId} 不存在`);
+  const target = team.members.find((member) => member.id === memberId);
+  if (!target) throw new Error(`成员 ${memberId} 不存在`);
+  if (target.role === "leader") throw new Error("leader 不能压缩自己的上下文，请用输入栏的压缩按钮");
+  const live = getRpcSession(target.sessionId);
+  if (live?.isAlive() && live.isRunning()) {
+    throw new Error(`成员 ${target.name} 正在运行，压缩会中断这一轮（先 team_member_pause 或等它结束）`);
+  }
+  const session = await openSessionForDelivery(target.sessionId);
+  await session.waitUntilReady();
+  // 等初始化的这段时间成员可能刚被唤醒：此时压缩会替它中断这一轮。
+  if (session.isRunning()) {
+    throw new Error(`成员 ${target.name} 刚开始了新的一轮，等它结束后再压缩`);
+  }
+  const customInstructions = options?.customInstructions?.trim();
+  let raw: unknown;
+  try {
+    raw = await session.send({ type: "compact", ...(customInstructions ? { customInstructions } : {}) });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // 历史本来就短、或刚压缩过不算故障：原样回报，免得 Leader 反复重试。
+    if (/Nothing to compact|Already compacted/i.test(message)) return { member: target };
+    throw error;
+  }
+  const shaped = (raw ?? {}) as { tokensBefore?: unknown; estimatedTokensAfter?: unknown };
+  return {
+    member: target,
+    ...(typeof shaped.tokensBefore === "number" ? { tokensBefore: shaped.tokensBefore } : {}),
+    ...(typeof shaped.estimatedTokensAfter === "number" ? { estimatedTokensAfter: shaped.estimatedTokensAfter } : {}),
+  };
+}
+
+export interface ClearTeamMemberSessionResult {
+  member: TeamMember;
+  previousMember: TeamMember;
+  /** 换下来的旧会话文件：它成为普通会话（不进回收站），历史仍可查。 */
+  previousSessionFile?: string;
+}
+
+/**
+ * 清空成员上下文：给成员换一个干净的新会话，身份、职责、模型、思考强度与工具档位都保留。
+ *
+ * - 旧会话不进回收站（与 `team_member_archive` 不同）：只摘掉团队托管的职责快照，作为普通会话留档。
+ * - 拒绝 Leader：它就是调用方，换掉自己的会话会连这一轮的工具调用一起打断。
+ * - 拒绝运行中的成员：换会话会丢掉只在内存里的排队消息，也会留下一个继续写旧文件的实例。
+ */
+export async function clearTeamMemberSession(
+  teamId: string,
+  memberId: string,
+  options?: { expectedSessionId?: string },
+): Promise<ClearTeamMemberSessionResult> {
+  const team = getTeam(teamId);
+  if (!team) throw new Error(`团队 ${teamId} 不存在`);
+  const target = team.members.find((member) => member.id === memberId);
+  if (!target) throw new Error(`成员 ${memberId} 不存在`);
+  if (target.role === "leader") throw new Error("leader 不能清空自己的上下文");
+  if (options?.expectedSessionId !== undefined && target.sessionId !== options.expectedSessionId) {
+    throw new Error("成员会话已变化，请刷新后重试");
+  }
+  // 启动/关闭中的实例先结算：按旧会话起好的实例会在换会话之后继续写旧文件。
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const pending = getPendingRpcSessionLifecycle(target.sessionId);
+    if (!pending) break;
+    if (attempt === 3) throw new Error("成员会话正在启动中，请稍后再试");
+    await pending.catch(() => undefined);
+  }
+  // 新会话沿用成员此刻生效的模型与档位，所以先读配置、再关旧实例。
+  const inherited = await readSessionModelConfig(target.sessionId, target.cwd);
+  const live = getRpcSession(target.sessionId);
+  if (live?.isAlive()) {
+    if (live.isRunning()) {
+      throw new Error(`成员 ${target.name} 正在运行，请先 team_member_pause 或等这一轮结束再清空上下文`);
+    }
+    await live.shutdown();
+  }
+
+  const { sessionId: newSessionId, sessionFile: newSessionFile } = createTeamMemberSessionFile({
+    cwd: target.cwd,
+    displayName: `${team.name} · ${target.name}`,
+    teamId: team.id,
+    memberName: target.name,
+    model: inherited.model,
+    thinkingLevel: inherited.thinkingLevel,
+    tools: target.tools,
+  });
+  let committed = false;
+  try {
+    initMemberRolePromptAddon(newSessionId, target.prompt);
+    const replacement = await replaceTeamMemberSession(team.id, target.id, newSessionId, undefined, undefined, {
+      expectedSessionId: target.sessionId,
+      aroundSave: async (_next, previous, commitTeams) => {
+        await withSessionSystemPromptAddonLock(previous.sessionId, () => {
+          // 旧会话不再是团队成员：先摘掉团队托管职责，团队落盘失败时再放回去。
+          const rollback = cleanupTeamRoleSystemPromptAddon(previous.sessionId);
+          try {
+            commitTeams();
+            committed = true;
+          } catch (error) {
+            rollback();
+            throw error;
+          }
+        });
+      },
+    });
+    const previousSessionFile = await resolveSessionPath(target.sessionId).catch(() => undefined);
+    if (target.paused) {
+      // 换会话会清掉 paused 标记：按调用前的状态放回去，别顺手把暂停中的成员叫醒。
+      try {
+        await setTeamMemberPaused(team.id, target.id, true, { reason: target.pausedReason });
+      } catch (error) {
+        console.warn(`[pi-web] 清空成员上下文后恢复暂停状态失败 (${target.name}):`, error instanceof Error ? error.message : error);
+      }
+    }
+    // 这段窗口里队列消息可能又唤醒了一次旧会话：它已经换下，关掉以免侧栏留一个「运行中」的幽灵。
+    const revived = getRpcSession(target.sessionId);
+    if (revived?.isAlive()) {
+      try {
+        if (revived.isRunning()) await revived.send({ type: "abort", keepQueue: true });
+        await revived.shutdown();
+      } catch (error) {
+        console.warn(`[pi-web] 关闭被换下的成员会话失败 (${target.name}):`, error instanceof Error ? error.message : error);
+      }
+    }
+    return {
+      member: replacement.updated,
+      previousMember: replacement.previous,
+      ...(previousSessionFile ? { previousSessionFile } : {}),
+    };
+  } catch (error) {
+    if (!committed) {
+      removeSessionSystemPromptAddon(newSessionId);
+      cleanupOrphanSessionFile(newSessionFile);
+    }
+    throw error;
+  }
+}
+
 export interface SendTeamMessageInput {
   team: Team;
   from: TeamMember;
@@ -1016,13 +1173,20 @@ class TeamMemberPausedDuringWakeError extends Error {
   }
 }
 
-/** 在 wakeSession 真正投递前的临界区重新核对成员归属与暂停状态，拦住在等待初始化期间被暂停的在途消息。 */
-function assertTeamMemberActiveBeforeDeliver(teamId: string, memberId: string): void {
+/**
+ * 在 wakeSession 真正投递前的临界区重新核对成员状态，拦住在等待初始化期间发生的三种变化：
+ * 团队解散 / 成员被移出、成员被暂停、成员会话被换掉（清空上下文）。
+ * 会话换掉时必须报错而不是投递：消息是按旧会话 ID 捕获的，投进去等于写进一份已被弃用的对话。
+ */
+function assertTeamMemberActiveBeforeDeliver(teamId: string, memberId: string, expectedSessionId?: string): void {
   const latestTeam = getTeam(teamId);
   if (!latestTeam) throw new Error(`团队 ${teamId} 已解散，取消投递`);
   const latestMember = latestTeam.members.find((member) => member.id === memberId);
   if (!latestMember) throw new Error(`成员 ${memberId} 已不在团队中，取消投递`);
   if (latestMember.paused) throw new TeamMemberPausedDuringWakeError(latestMember);
+  if (expectedSessionId !== undefined && latestMember.sessionId !== expectedSessionId) {
+    throw new Error(`成员 ${latestMember.name} 的上下文已被清空（换成了新会话），这条消息没有投递，请重新发送`);
+  }
 }
 
 /** 暂停成员：先落盘 paused 标记拦截后续唤醒，若当前正在运行则以 keepQueue 模式 abort，避免丢弃尚未发送的用户排队消息。 */
@@ -1104,7 +1268,7 @@ export async function resumeTeamMember(
         pairHops: relay.pairHops,
       },
       delivery: "followUp",
-      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(team.id, updated.id),
+      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(team.id, updated.id, updated.sessionId),
       onLateError: (error) => {
         console.warn(`[pi-web] 恢复成员后唤醒执行失败 (${updated.name}):`, error);
       },
@@ -1290,7 +1454,7 @@ export async function sendTeamMessage(
         pairHops: advanced.pairHops,
       },
       delivery: input.delivery ?? "followUp",
-      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(input.team.id, target.id),
+      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(input.team.id, target.id, target.sessionId),
       onLateError: (error) => {
         console.warn(`[pi-web] 团队消息后续执行失败 (${input.from.name} -> ${target.name}):`, error);
       },
@@ -1406,7 +1570,7 @@ export async function notifyCardReviewer(options: {
         pairHops: advanced.pairHops,
       },
       delivery: "followUp",
-      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(options.team.id, reviewer.id),
+      beforeDeliver: () => assertTeamMemberActiveBeforeDeliver(options.team.id, reviewer.id, reviewer.sessionId),
       onLateError: (error) => {
         console.warn(`[pi-web] 审核通知执行失败 (${options.card.id} -> ${reviewer.name}):`, error);
       },

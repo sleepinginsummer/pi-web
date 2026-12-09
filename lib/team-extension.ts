@@ -9,6 +9,8 @@ import {
 } from "./system-prompt-addon";
 import {
   archiveTeamMemberSession,
+  clearTeamMemberSession,
+  compactTeamMemberSession,
   getMemberRuntimeStatus,
   listAvailableModelsForCwd,
   notifyCardReviewer,
@@ -64,6 +66,8 @@ export const TEAM_LEADER_TOOL_NAMES = [
   "team_member_resume",
   "team_member_archive",
   "team_member_remove",
+  "team_member_compact",
+  "team_member_clear_context",
   "team_model_list",
   "team_notify_user",
   "team_role_preset_list",
@@ -181,7 +185,7 @@ export function buildTeamPromptSection(
     "2. 开始、推进、提交审核或遇到阻塞时，务必用 board_update 及时更新看板进度；将卡片状态设为 review 且已指定审核人时，系统会自动通知审核人。",
     ...(member.role === "leader"
       ? [
-        "3. 作为 Leader，你可以使用 team_member_create / team_member_update / team_member_pause / team_member_resume / team_member_archive / team_member_remove 管理成员（支持过程中修改成员模型与思考强度、暂停/恢复、停止并归档成员会话；调用 team_model_list 可查看可用模型），使用 team_notify_user 在需要用户验收、拍板或处理阻塞时主动触发 pi-web 通知，使用 team_role_preset_* 管理全局预设角色，并使用 board_create / board_update / board_delete 维护看板。",
+        "3. 作为 Leader，你可以使用 team_member_create / team_member_update / team_member_pause / team_member_resume / team_member_archive / team_member_remove 管理成员（支持过程中修改成员模型与思考强度、暂停/恢复、停止并归档成员会话、用 team_member_compact 压缩成员历史、用 team_member_clear_context 给成员换一个干净会话；调用 team_model_list 可查看可用模型），使用 team_notify_user 在需要用户验收、拍板或处理阻塞时主动触发 pi-web 通知，使用 team_role_preset_* 管理全局预设角色，并使用 board_create / board_update / board_delete 维护看板。",
         ...(options?.rolePresets && options.rolePresets.length > 0
           ? [`4. 当前可用角色预设：${options.rolePresets.map((p) => p.name).join("、")}（调用 team_role_preset_list 可查看各预设完整提示词）。`]
           : []),
@@ -220,6 +224,14 @@ function compactTaskLine(raw: string, max = 160): string {
     .map((part) => part.trim())
     .find((part) => part.length > 0) ?? "";
   return line.replace(/\s+/g, " ").slice(0, max);
+}
+
+/** 把 token 数压成 128k / 1.2m / 980 这样的短标注，用在工具回执里。 */
+function formatTokenCount(value: number): string {
+  const count = Math.max(0, Math.round(value));
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}m`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(count >= 10_000 ? 0 : 1).replace(/\.0$/, "")}k`;
+  return String(count);
 }
 
 /** 自定义消息的正文（字符串或多段内容块）。 */
@@ -807,6 +819,56 @@ export function createTeamExtension(options: {
             if (!target) return text(`找不到成员 "${params.member}"`, true);
             const removed = await removeTeamMemberWithCleanup(team.id, target.id);
             return text(`已将 ${removed.name} 移出团队。`);
+          } catch (error) {
+            return text(error instanceof Error ? error.message : String(error), true);
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "team_member_compact",
+        label: "Compact team member context",
+        description: "Leader only: compact a non-leader member's session history into a summary so their context shrinks while the key history is kept (the session itself is not replaced). Refused while that member is running, because compaction aborts the current turn — pause them first or wait until the turn ends.",
+        parameters: Type.Object({
+          member: Type.String({ description: "Member name or id to compact." }),
+          custom_instructions: Type.Optional(Type.String({ description: "Optional instructions for the summary, e.g. what must be kept." })),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          try {
+            const { team } = requireLeader(ctx.sessionManager.getSessionId());
+            const target = resolveMember(team, params.member);
+            if (!target) return text(`找不到成员 "${params.member}"`, true);
+            const result = await compactTeamMemberSession(team.id, target.id, {
+              ...(params.custom_instructions ? { customInstructions: params.custom_instructions } : {}),
+            });
+            if (result.tokensBefore === undefined || result.estimatedTokensAfter === undefined) {
+              return text(`成员 ${result.member.name} 的上下文无需压缩（历史还短，或刚刚压缩过）。`);
+            }
+            return text(
+              `已压缩成员 ${result.member.name} 的上下文：约 ${formatTokenCount(result.tokensBefore)} → 约 ${formatTokenCount(result.estimatedTokensAfter)} tokens。早期记录已换成摘要卡片，会话本身不变。`,
+            );
+          } catch (error) {
+            return text(error instanceof Error ? error.message : String(error), true);
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "team_member_clear_context",
+        label: "Clear team member context",
+        description: "Leader only: give a non-leader member a brand-new session with an empty context, keeping the member itself — name, role prompt, model, thinking level and tool preset. The old session is kept as a normal session (not trashed) with the team role removed, so its history stays readable. Refused while that member is running — pause them first or wait for the turn to end.",
+        parameters: Type.Object({
+          member: Type.String({ description: "Member name or id whose context should be cleared." }),
+        }),
+        async execute(_id, params, _signal, _onUpdate, ctx) {
+          try {
+            const { team } = requireLeader(ctx.sessionManager.getSessionId());
+            const target = resolveMember(team, params.member);
+            if (!target) return text(`找不到成员 "${params.member}"`, true);
+            const result = await clearTeamMemberSession(team.id, target.id);
+            return text(
+              `已清空成员 ${result.member.name} 的上下文：换成了空白的新会话 ${result.member.sessionId}，姓名、职责、模型与工具档位不变。旧会话 ${result.previousMember.sessionId} 的历史保留为普通会话，未进回收站。`,
+            );
           } catch (error) {
             return text(error instanceof Error ? error.message : String(error), true);
           }
