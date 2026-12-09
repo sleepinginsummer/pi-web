@@ -809,14 +809,14 @@ export async function compactTeamMemberSession(
 export interface ClearTeamMemberSessionResult {
   member: TeamMember;
   previousMember: TeamMember;
-  /** 换下来的旧会话文件：它成为普通会话（不进回收站），历史仍可查。 */
+  /** 换下来的旧会话归档前的路径；历史已移入回收站。 */
   previousSessionFile?: string;
 }
 
 /**
  * 清空成员上下文：给成员换一个干净的新会话，身份、职责、模型、思考强度与工具档位都保留。
  *
- * - 旧会话不进回收站（与 `team_member_archive` 不同）：只摘掉团队托管的职责快照，作为普通会话留档。
+ * - 旧会话解除团队托管职责后移入回收站，归档与新会话换绑在同一事务内完成。
  * - 拒绝 Leader：它就是调用方，换掉自己的会话会连这一轮的工具调用一起打断。
  * - 拒绝运行中的成员：换会话会丢掉只在内存里的排队消息，也会留下一个继续写旧文件的实例。
  */
@@ -847,7 +847,6 @@ export async function clearTeamMemberSession(
     if (live.isRunning()) {
       throw new Error(`成员 ${target.name} 正在运行，请先 team_member_pause 或等这一轮结束再清空上下文`);
     }
-    await live.shutdown();
   }
 
   const { sessionId: newSessionId, sessionFile: newSessionFile } = createTeamMemberSessionFile({
@@ -862,39 +861,35 @@ export async function clearTeamMemberSession(
   let committed = false;
   try {
     initMemberRolePromptAddon(newSessionId, target.prompt);
-    const replacement = await replaceTeamMemberSession(team.id, target.id, newSessionId, undefined, undefined, {
-      expectedSessionId: target.sessionId,
-      aroundSave: async (_next, previous, commitTeams) => {
-        await withSessionSystemPromptAddonLock(previous.sessionId, () => {
-          // 旧会话不再是团队成员：先摘掉团队托管职责，团队落盘失败时再放回去。
-          const rollback = cleanupTeamRoleSystemPromptAddon(previous.sessionId);
-          try {
-            commitTeams();
-            committed = true;
-          } catch (error) {
-            rollback();
-            throw error;
-          }
+    const previousSessionFile = await resolveSessionPath(target.sessionId).catch(() => undefined);
+    let replacement!: { updated: TeamMember; previous: TeamMember };
+    await deleteOrArchiveSession(target.sessionId, "archive", {
+      aroundArchive: async (publishArchive) => {
+        replacement = await replaceTeamMemberSession(team.id, target.id, newSessionId, undefined, undefined, {
+          expectedSessionId: target.sessionId,
+          aroundSave: async (_next, previous, commitTeams) => {
+            await withSessionSystemPromptAddonLock(previous.sessionId, () => {
+              // 归档和换绑一起提交，任一步失败都恢复旧文件与团队职责。
+              const rollback = cleanupTeamRoleSystemPromptAddon(previous.sessionId);
+              try {
+                publishArchive();
+                commitTeams();
+                committed = true;
+              } catch (error) {
+                rollback();
+                throw error;
+              }
+            });
+          },
         });
       },
     });
-    const previousSessionFile = await resolveSessionPath(target.sessionId).catch(() => undefined);
     if (target.paused) {
       // 换会话会清掉 paused 标记：按调用前的状态放回去，别顺手把暂停中的成员叫醒。
       try {
         await setTeamMemberPaused(team.id, target.id, true, { reason: target.pausedReason });
       } catch (error) {
         console.warn(`[pi-web] 清空成员上下文后恢复暂停状态失败 (${target.name}):`, error instanceof Error ? error.message : error);
-      }
-    }
-    // 这段窗口里队列消息可能又唤醒了一次旧会话：它已经换下，关掉以免侧栏留一个「运行中」的幽灵。
-    const revived = getRpcSession(target.sessionId);
-    if (revived?.isAlive()) {
-      try {
-        if (revived.isRunning()) await revived.send({ type: "abort", keepQueue: true });
-        await revived.shutdown();
-      } catch (error) {
-        console.warn(`[pi-web] 关闭被换下的成员会话失败 (${target.name}):`, error instanceof Error ? error.message : error);
       }
     }
     return {

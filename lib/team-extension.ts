@@ -856,7 +856,7 @@ export function createTeamExtension(options: {
       pi.registerTool(defineTool({
         name: "team_member_clear_context",
         label: "Clear team member context",
-        description: "Leader only: give a non-leader member a brand-new session with an empty context, keeping the member itself — name, role prompt, model, thinking level and tool preset. The old session is kept as a normal session (not trashed) with the team role removed, so its history stays readable. Refused while that member is running — pause them first or wait for the turn to end.",
+        description: "Leader only: give a non-leader member a brand-new session with an empty context, keeping the member itself — name, role prompt, model, thinking level and tool preset. The old session is moved to the recycle bin with the team role removed, so its history can be restored. Refused while that member is running — pause them first or wait for the turn to end.",
         parameters: Type.Object({
           member: Type.String({ description: "Member name or id whose context should be cleared." }),
         }),
@@ -867,7 +867,7 @@ export function createTeamExtension(options: {
             if (!target) return text(`找不到成员 "${params.member}"`, true);
             const result = await clearTeamMemberSession(team.id, target.id);
             return text(
-              `已清空成员 ${result.member.name} 的上下文：换成了空白的新会话 ${result.member.sessionId}，姓名、职责、模型与工具档位不变。旧会话 ${result.previousMember.sessionId} 的历史保留为普通会话，未进回收站。`,
+              `已清空成员 ${result.member.name} 的上下文：换成了空白的新会话 ${result.member.sessionId}，姓名、职责、模型与工具档位不变。旧会话 ${result.previousMember.sessionId} 已移入回收站，历史可从回收站恢复。`,
             );
           } catch (error) {
             return text(error instanceof Error ? error.message : String(error), true);
