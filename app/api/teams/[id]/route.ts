@@ -3,6 +3,7 @@ import { getAwaitingInputRpcSessionIds, getRunningRpcSessionIds } from "@/lib/rp
 import { disbandTeamWithCleanup, rebuildTeamWithCleanup } from "@/lib/team-runtime";
 import { getTeam, TeamEditConflictError, updateTeam } from "@/lib/teams";
 import { isThinkingLevel } from "@/lib/thinking-levels";
+import { isTeamMemberToolPreset } from "@/lib/team-types";
 
 export async function GET(_req: Request, context: { params: Promise<{ id: string }> }) {
   try {
@@ -64,6 +65,10 @@ export async function POST(req: Request, context: { params: Promise<{ id: string
     if (body.thinkingLevel !== undefined && !isThinkingLevel(body.thinkingLevel)) {
       return NextResponse.json({ error: "无效的思考强度" }, { status: 400 });
     }
+    // 只有显式给了合法档位才改 Leader 会话的工具；缺省沿用旧 Leader 的档位。
+    if (body.tools !== undefined && !isTeamMemberToolPreset(body.tools)) {
+      return NextResponse.json({ error: "无效的工具档位" }, { status: 400 });
+    }
     const team = await rebuildTeamWithCleanup(id, {
       name: body.name,
       cwd: body.cwd,
@@ -74,6 +79,7 @@ export async function POST(req: Request, context: { params: Promise<{ id: string
       expectedUpdatedAt: body.expectedUpdatedAt,
       ...(provider && modelId ? { model: { provider, modelId } } : {}),
       ...(body.thinkingLevel !== undefined ? { thinkingLevel: body.thinkingLevel } : {}),
+      ...(isTeamMemberToolPreset(body.tools) ? { tools: body.tools } : {}),
     });
     return NextResponse.json({ team });
   } catch (error) {

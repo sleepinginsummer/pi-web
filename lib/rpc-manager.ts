@@ -4749,6 +4749,18 @@ export function getLiveRpcSession(sessionId: string): AgentSessionWrapper | unde
 }
 
 /**
+ * 该会话正在启动或关闭的任务（没有则 undefined）。
+ *
+ * 直接写会话文件的调用方必须先在同一个同步片段里查一次：
+ * `startRpcSession()` 在返回给调用方之前就把启动任务放进这张表，启动任务内部也只读一次会话内容，
+ * 所以「查完立刻同步写」能确保不与启动竞态——否则启动中的实例会按旧内容起来，
+ * 调用方却以为新值已经生效（`setRpcSessionTools()` 等这张表也是同一个道理）。
+ */
+export function getPendingRpcSessionLifecycle(sessionId: string): Promise<unknown> | undefined {
+  return closingRpcSessionWait(sessionId) ?? getLocks().get(sessionId) ?? undefined;
+}
+
+/**
  * Settings › General changed pi's global `steeringMode` or `followUpMode`: each open
  * session takes the values its own settings resolve now (a project's .pi/settings.json
  * still wins), as pi's TUI applies its /settings choice to the running session at once.

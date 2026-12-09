@@ -14,12 +14,14 @@ import { projectTrustReloadOptions } from "./project-trust";
 import { writePrivateFileCreateAtomicSync } from "./atomic-file";
 import { allowFileRoot } from "./file-access";
 import { persistTeamRebuildSessionCommit } from "./team-rebuild-session-commit";
-import { getRpcSession, getRunningRpcSessionIds } from "./rpc-manager";
+import { getPendingRpcSessionLifecycle, getRpcSession, getRunningRpcSessionIds, setRpcSessionTools } from "./rpc-manager";
 import {
   getLatestModelChange,
   invalidateSessionListCache,
   resolveSessionPath,
 } from "./session-reader";
+import { readIndexedSessionCustomEntries } from "./session-content-index";
+import { appendClearedSessionToolSelection, appendSessionToolSelection, readSessionToolSelection } from "./session-tool-selection";
 import { deleteOrArchiveSession, type SessionDeleteMode } from "./session-delete";
 import { openSessionForDelivery, wakeSession, type WakeDelivery } from "./session-wake";
 import {
@@ -31,17 +33,22 @@ import {
   writeSessionSystemPromptAddon,
 } from "./system-prompt-addon";
 import { isThinkingLevel, type ThinkingLevel } from "./thinking-levels";
+import { getPresetFromToolNames, getToolNamesForPreset } from "./tool-presets";
 import {
   DEFAULT_TEAM_LEADER_PROMPT,
   TEAM_MEMBER_ENTRY_TYPE,
   type Team,
   type TeamCard,
   type TeamMember,
+  isTeamMemberToolPreset,
+  memberToolPreset,
+  type TeamMemberToolPreset,
 } from "./team-types";
 import {
   addTeamMember,
   createTeam,
   deleteTeam,
+  findMembershipBySession,
   getTeam,
   rebuildTeam,
   TeamEditConflictError,
@@ -306,6 +313,8 @@ export interface CreateMemberSessionInput {
   memberName: string;
   model?: MemberModelSpec;
   thinkingLevel?: ThinkingLevel;
+  /** 工具档位；缺省等于 configured（不写 pi-web:tool-selection 记录）。 */
+  tools?: TeamMemberToolPreset;
 }
 
 function assertTeamWorkingDirectory(cwd: string): void {
@@ -339,6 +348,10 @@ function publishTeamMemberSession(
     ...(input.teamId ? { teamId: input.teamId } : {}),
     memberName: input.memberName,
   });
+  // 工具档位写在会话文件里（与输入栏同一个 pi-web:tool-selection 记录），
+  // configured 不写记录：没有记录才表示跟随 settings.json 的 defaultTools。
+  const toolNames = getToolNamesForPreset(memberToolPreset(input));
+  if (toolNames !== undefined) appendSessionToolSelection(sessionManager, toolNames);
 
   const sessionFile = sessionManager.getSessionFile();
   const header = sessionManager.getHeader();
@@ -366,6 +379,8 @@ export interface ProvisionTeamInput {
   leaderPrompt?: string;
   model?: MemberModelSpec;
   thinkingLevel?: ThinkingLevel;
+  /** Leader 会话的工具档位；缺省等于 configured。 */
+  tools?: TeamMemberToolPreset;
 }
 
 /** 初始化成员会话的补充提示词快照（先于团队提交，失败时一并回滚）。 */
@@ -395,6 +410,7 @@ export async function provisionTeam(input: ProvisionTeamInput): Promise<Team> {
     memberName: leaderName,
     model: input.model,
     thinkingLevel: input.thinkingLevel,
+    tools: input.tools,
   });
   try {
     initMemberRolePromptAddon(sessionId, leaderPrompt);
@@ -407,6 +423,7 @@ export async function provisionTeam(input: ProvisionTeamInput): Promise<Team> {
         title: leaderTitle,
         prompt: leaderPrompt,
         cwd: input.cwd.trim(),
+        tools: input.tools,
       },
     });
   } catch (error) {
@@ -435,6 +452,7 @@ export async function rebuildTeamWithCleanup(
     memberName: leaderName,
     model: input.model ?? inherited.model,
     thinkingLevel: input.thinkingLevel ?? inherited.thinkingLevel,
+    tools: input.tools ?? leader?.tools,
   });
   let committed = false;
   try {
@@ -443,7 +461,7 @@ export async function rebuildTeamWithCleanup(
       name: input.name,
       prompt: input.prompt,
       expectedUpdatedAt: input.expectedUpdatedAt,
-      leader: { sessionId: created.sessionId, name: leaderName, title: leaderTitle, prompt: input.leaderPrompt, cwd: created.cwd },
+      leader: { sessionId: created.sessionId, name: leaderName, title: leaderTitle, prompt: input.leaderPrompt, cwd: created.cwd, tools: created.tools },
     }, undefined, {
       aroundSave: async (current, commitTeams) => {
         await withSessionSystemPromptAddonLocks(current.members.map((member) => member.sessionId), () => {
@@ -482,6 +500,8 @@ export interface ProvisionMemberInput {
   model?: MemberModelSpec;
   /** 缺省在创建那一刻从 leader 抄一份思考强度。 */
   thinkingLevel?: ThinkingLevel;
+  /** 工具档位；缺省等于 configured（不跟着 leader 继承，新成员默认按 settings.json 走）。 */
+  tools?: TeamMemberToolPreset;
 }
 
 /** 在现有团队里创建一名新成员并为其建好独立会话（cwd / 模型 / 思考强度默认抄 leader）。 */
@@ -503,6 +523,7 @@ export async function provisionTeamMember(input: ProvisionMemberInput): Promise<
     memberName: input.name.trim(),
     model,
     thinkingLevel,
+    tools: input.tools,
   });
 
   try {
@@ -513,6 +534,7 @@ export async function provisionTeamMember(input: ProvisionMemberInput): Promise<
       title: input.title,
       prompt: input.prompt,
       cwd,
+      tools: input.tools,
     });
   } catch (error) {
     removeSessionSystemPromptAddon(sessionId);
@@ -525,7 +547,7 @@ export async function provisionTeamMember(input: ProvisionMemberInput): Promise<
 export async function updateTeamMemberWithPrompt(
   teamId: string,
   memberId: string,
-  patch: { name?: string; title?: string; prompt?: string },
+  patch: { name?: string; title?: string; prompt?: string; tools?: TeamMemberToolPreset },
 ): Promise<TeamMember> {
   return updateTeamMember(teamId, memberId, patch, undefined, undefined, {
     aroundSave: patch.prompt !== undefined
@@ -675,6 +697,7 @@ export async function archiveTeamMemberSession(
       memberName: target.name,
       model: inherited.model,
       thinkingLevel: inherited.thinkingLevel,
+      tools: target.tools,
     });
     let committed = false;
     try {
@@ -833,6 +856,148 @@ export async function updateTeamMemberSessionConfig(
     ...(appliedThinking ? { thinkingLevel: appliedThinking } : {}),
     wasRunning,
   };
+}
+
+export type TeamMemberToolsApplied = "live" | "persisted" | "unchanged";
+
+/** 成员会话里能出现的工具状态：4 个可选档位 + 输入栏可能留下的 Chat only（"none"）。 */
+export type TeamMemberToolsState = TeamMemberToolPreset | "none";
+
+/** 由会话里的名单推出档位：没有钉死是 configured，空名单是 Chat only，其余按内置工具推算。 */
+export function teamMemberToolsStateOf(toolNames: string[] | undefined): TeamMemberToolsState {
+  if (toolNames === undefined) return "configured";
+  if (toolNames.length === 0) return "none";
+  return getPresetFromToolNames(toolNames);
+}
+
+/**
+ * 成员会话当前钉死的工具名单（存活实例的内存记录优先，否则读会话文件里的自定义记录）。
+ * undefined 表示没有记录、跟随 settings.json；回滚也靠它取调用前的原始名单。
+ */
+export async function readTeamMemberToolNames(sessionId: string): Promise<string[] | undefined> {
+  const live = getRpcSession(sessionId);
+  if (live?.isAlive()) {
+    // 按文件顺序读，与 startRpcSession() 恢复会话时的口径一致（切过分支的会话也不分叉）。
+    return readSessionToolSelection(live.inner.sessionManager.getEntries() as unknown as SessionEntry[]);
+  }
+  const sessionFile = await resolveSessionPath(sessionId);
+  if (!sessionFile || !existsSync(sessionFile)) return undefined;
+  // 只读索引里的自定义记录：不为了取一条名单把整份会话解析进内存。
+  return readSessionToolSelection(await readIndexedSessionCustomEntries(sessionFile));
+}
+
+export async function readTeamMemberToolsState(sessionId: string): Promise<TeamMemberToolsState> {
+  return teamMemberToolsStateOf(await readTeamMemberToolNames(sessionId));
+}
+
+/**
+ * 写入工具名单，与启动/关闭共用同一套生命周期仲裁。
+ *
+ * 启动中的实例在 `startRpcSession()` 里只读一次会话内容，所以必须先等它结束再应用；
+ * 否则它按旧名单起来，团队记录与编辑表单却已显示新档位，随后还会被磁盘一致性检查当成外部改写。
+ * 真正离线时才直接追加记录，并且「查启动任务 + 写文件」放在同一个同步片段里，
+ * `startRpcSession()` 在返回给调用方之前就已登记启动任务，插不进来。
+ */
+async function writeTeamMemberToolNames(
+  sessionId: string,
+  sessionFile: string,
+  toolNames: string[] | undefined,
+): Promise<TeamMemberToolsApplied> {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const pending = getPendingRpcSessionLifecycle(sessionId);
+    if (pending) {
+      await pending.catch(() => undefined);
+      continue;
+    }
+    const existing = getRpcSession(sessionId);
+    if (existing) {
+      if (existing.isRunning()) {
+        throw new Error("成员正在运行，工具改动要等这一轮结束（普通成员可先 team_member_pause 暂停）后再试");
+      }
+      // setRpcSessionTools 自己还会再等一次启动/关闭锁，并负责原地更新或重建实例。
+      await setRpcSessionTools(sessionId, sessionFile, toolNames);
+      return "live";
+    }
+    // 检查与写入之间没有 await，启动任务插不进来。
+    const manager = SessionManager.open(sessionFile, undefined);
+    if (toolNames === undefined) appendClearedSessionToolSelection(manager);
+    else appendSessionToolSelection(manager, toolNames);
+    invalidateSessionListCache();
+    return "persisted";
+  }
+  throw new Error("成员会话正在启动中，请稍后再试");
+}
+
+/** 把工具档位写进成员会话；`configured` 写一条 cleared 记录，撤销之前的钉死。 */
+export async function applyTeamMemberTools(
+  sessionId: string,
+  preset: TeamMemberToolPreset,
+): Promise<TeamMemberToolsApplied> {
+  if (!isTeamMemberToolPreset(preset)) throw new Error(`无效的工具档位: ${String(preset)}`);
+  const sessionFile = await resolveSessionPath(sessionId);
+  if (!sessionFile || !existsSync(sessionFile)) {
+    throw new Error("成员会话文件不存在，无法修改工具");
+  }
+  return writeTeamMemberToolNames(sessionId, sessionFile, getToolNamesForPreset(preset));
+}
+
+/** 提交失败时把会话恢复成调用前的名单；回滚失败只记日志，不能盖住原始错误。 */
+export async function restoreTeamMemberToolNames(sessionId: string, toolNames: string[] | undefined): Promise<void> {
+  try {
+    const sessionFile = await resolveSessionPath(sessionId);
+    if (!sessionFile || !existsSync(sessionFile)) return;
+    await writeTeamMemberToolNames(sessionId, sessionFile, toolNames);
+  } catch (error) {
+    console.warn(`[pi-web] 回滚成员工具档位失败 (${sessionId}):`, error instanceof Error ? error.message : error);
+  }
+}
+
+/**
+ * 改成员工具档位：要不要写会话以**会话当前实际选择**为准（团队记录可能因输入栏改动而过期），
+ * 团队记录则同步成目标值，顺带修复漂移；记录提交失败时把会话回滚到调用前的名单。
+ */
+export async function updateTeamMemberTools(
+  teamId: string,
+  memberId: string,
+  preset: TeamMemberToolPreset,
+): Promise<{ member: TeamMember; applied: TeamMemberToolsApplied }> {
+  const team = getTeam(teamId);
+  if (!team) throw new Error(`团队 ${teamId} 不存在`);
+  const target = team.members.find((member) => member.id === memberId);
+  if (!target) throw new Error(`成员 ${memberId} 不存在`);
+  if (!isTeamMemberToolPreset(preset)) throw new Error(`无效的工具档位: ${String(preset)}`);
+
+  const previous = await readTeamMemberToolNames(target.sessionId);
+  const sessionMatches = teamMemberToolsStateOf(previous) === preset;
+  const recordMatches = memberToolPreset(target) === preset;
+  if (sessionMatches && recordMatches) return { member: target, applied: "unchanged" };
+  const applied = sessionMatches ? "unchanged" : await applyTeamMemberTools(target.sessionId, preset);
+  if (recordMatches) return { member: target, applied };
+  try {
+    const member = await updateTeamMemberWithPrompt(teamId, memberId, { tools: preset });
+    return { member, applied };
+  } catch (error) {
+    if (applied !== "unchanged") await restoreTeamMemberToolNames(target.sessionId, previous);
+    throw error;
+  }
+}
+
+/**
+ * 输入栏（`/api/agent/[id]` 的 set_tools）改了成员会话的工具后同步团队记录：
+ * 侧栏、`team_list` 和编辑表单都以团队记录为准，不同步就会一直显示旧档位。
+ * Chat only（空名单）不写进记录——团队侧不提供这一档，它会让成员会话不加载扩展。
+ */
+export async function syncTeamMemberToolsFromSession(sessionId: string): Promise<void> {
+  const membership = findMembershipBySession(sessionId);
+  if (!membership) return;
+  const state = await readTeamMemberToolsState(sessionId);
+  if (!isTeamMemberToolPreset(state)) return;
+  if (memberToolPreset(membership.member) === state) return;
+  try {
+    await updateTeamMember(membership.team.id, membership.member.id, { tools: state });
+  } catch (error) {
+    console.warn(`[pi-web] 同步成员工具档位失败 (${sessionId}):`, error instanceof Error ? error.message : error);
+  }
 }
 
 export interface PauseTeamMemberResult {

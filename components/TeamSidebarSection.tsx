@@ -2,9 +2,18 @@
 
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import { DEFAULT_TEAM_LEADER_PROMPT, type Team, type TeamSummary, type TeamMember } from "@/lib/team-types";
+import {
+  DEFAULT_TEAM_LEADER_PROMPT,
+  DEFAULT_TEAM_MEMBER_TOOL_PRESET,
+  TEAM_MEMBER_TOOL_PRESETS,
+  memberToolPreset,
+  type Team,
+  type TeamMember,
+  type TeamMemberToolPreset,
+  type TeamSummary,
+} from "@/lib/team-types";
 import type { TeamRolePreset } from "@/lib/team-role-presets";
-import { THINKING_LEVELS } from "@/lib/thinking-levels";
+import { THINKING_LEVELS, clampThinkingLevelToSupported, type ThinkingLevel } from "@/lib/thinking-levels";
 import type { SessionInfo } from "@/lib/types";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { lookupModelDisplayName, ModelBrandIcon, useResolvedModelBrandIcon } from "./ModelBrandIcon";
@@ -50,6 +59,13 @@ const LABEL_STYLE: React.CSSProperties = {
   marginBottom: 4,
 };
 
+/** 成员工具档位在表单里的文案（与输入栏「configured / read-only / …」同一套词汇）。 */
+const TEAM_TOOL_PRESET_KEYS: Record<TeamMemberToolPreset, string> = {
+  configured: "teams.toolsConfigured",
+  "read-only": "teams.toolsReadOnly",
+  default: "teams.toolsDefault",
+  full: "teams.toolsFull",
+};
 /** 仅在用户通过目录选择器明确确认目录时调用，避免输入草稿提前扩大进程级文件访问白名单。 */
 async function authorizeSelectedDirectory(path: string): Promise<string> {
   try {
@@ -66,28 +82,38 @@ async function authorizeSelectedDirectory(path: string): Promise<string> {
   }
 }
 
-function useAvailableModels(enabled: boolean, cwd: string, refreshNonce = 0): ModelOption[] {
-  const [models, setModels] = useState<ModelOption[]>([]);
+interface AvailableModels {
+  models: ModelOption[];
+  /** 每个模型支持的思考档位（`provider:id` 键），用来把选择器收窄到该模型真正支持的档位。 */
+  thinkingLevels: Record<string, ThinkingLevel[]>;
+}
+
+const EMPTY_AVAILABLE_MODELS: AvailableModels = { models: [], thinkingLevels: {} };
+
+function useAvailableModels(enabled: boolean, cwd: string, refreshNonce = 0): AvailableModels {
+  const [state, setState] = useState<AvailableModels>(EMPTY_AVAILABLE_MODELS);
   useEffect(() => {
     if (!enabled) {
-      setModels([]);
+      setState(EMPTY_AVAILABLE_MODELS);
       return;
     }
     let cancelled = false;
     const trimmed = cwd.trim();
     // 切换目录时立即清空旧目录的模型列表，避免请求中或失败时沿用旧选项。
-    setModels([]);
+    setState(EMPTY_AVAILABLE_MODELS);
     const timer = setTimeout(() => {
       const query = trimmed ? `?cwd=${encodeURIComponent(trimmed)}` : "";
       fetch(`/api/models${query}`, { cache: "no-store" })
         .then((res) => (res.ok ? res.json() : null))
-        .then((data: { modelList?: ModelOption[] } | null) => {
-          if (!cancelled) {
-            setModels(Array.isArray(data?.modelList) ? data.modelList : []);
-          }
+        .then((data: { modelList?: ModelOption[]; thinkingLevels?: Record<string, ThinkingLevel[]> } | null) => {
+          if (cancelled) return;
+          setState({
+            models: Array.isArray(data?.modelList) ? data.modelList : [],
+            thinkingLevels: data?.thinkingLevels && typeof data.thinkingLevels === "object" ? data.thinkingLevels : {},
+          });
         })
         .catch(() => {
-          if (!cancelled) setModels([]);
+          if (!cancelled) setState(EMPTY_AVAILABLE_MODELS);
         });
     }, 150);
     return () => {
@@ -95,7 +121,15 @@ function useAvailableModels(enabled: boolean, cwd: string, refreshNonce = 0): Mo
       clearTimeout(timer);
     };
   }, [enabled, cwd, refreshNonce]);
-  return models;
+  return state;
+}
+
+/**
+ * 思考强度选项按所选模型支持的档位收窄（与输入栏同一份 `/api/models` 名单）。
+ * 没选模型（跟随 Leader / 默认）时名单未知，保持原样给全七档。
+ */
+function thinkingOptionsFor(supported: readonly ThinkingLevel[] | null): readonly ThinkingLevel[] {
+  return supported ? THINKING_LEVELS.filter((level) => supported.includes(level)) : THINKING_LEVELS;
 }
 
 function TeamMemberRow({
@@ -106,8 +140,10 @@ function TeamMemberRow({
   running,
   unread,
   archiveLabel,
+  editLabel,
   onSelect,
   onArchive,
+  onEdit,
 }: {
   member: TeamMember;
   sessionModel?: SessionInfo["model"];
@@ -116,10 +152,13 @@ function TeamMemberRow({
   running: boolean;
   unread: boolean;
   archiveLabel: string;
+  editLabel: string;
   onSelect: () => void;
   onArchive: () => void;
+  onEdit: () => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const { t } = useI18n();
   const modelBrandIcon = useResolvedModelBrandIcon(sessionModel);
   const modelTooltip = sessionModel
     ? (() => {
@@ -128,6 +167,13 @@ function TeamMemberRow({
         return modelBrandIcon?.vendor ? `${modelBrandIcon.vendor} · ${label}` : label;
       })()
     : undefined;
+  // 成员当前在做什么：运行中是本轮任务（每轮开始写入 lastActivity），空闲时是上一轮的结论，暂停时是暂停原因。
+  const summary = member.lastActivity?.summary?.trim() ?? "";
+  const activity = member.paused
+    ? (member.pausedReason ? t("teams.memberPausedReason", { reason: member.pausedReason }) : t("teams.memberPaused"))
+    : summary
+      ? (running ? t("teams.memberActivityNow", { summary }) : summary)
+      : "";
 
   return (
     <div
@@ -166,18 +212,29 @@ function TeamMemberRow({
             ★
           </span>
         )}
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: active ? 500 : 400 }}>
+        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: active ? 500 : 400, flexShrink: 0, maxWidth: "60%" }}>
           {member.name}
         </span>
         {member.title && (
-          <span style={{ fontSize: 10, color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1 }}>
+          <span style={{ fontSize: 10, color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flexShrink: 1, minWidth: 0 }}>
             {member.title}
           </span>
         )}
-        {!member.title && <span style={{ flex: 1 }} />}
+        {activity && (
+          // 成员当前在做什么：运行中是本轮任务（每轮开始写入），空闲时是上一轮的结论。
+          // 名称与职位都设了 flexShrink，窄侧栏下先压它们，这里保底 44px，不至于被挤成 0 完全看不见。
+          <span
+            title={activity}
+            style={{ flex: 1, minWidth: 44, fontSize: 10, color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+          >
+            {activity}
+          </span>
+        )}
+        {/* 没有活动文字时也要撑开，否则右侧的状态点会挤到职位后面。 */}
+        {!activity && <span style={{ flex: 1 }} />}
         {member.paused ? (
           <span
-            title={member.pausedReason ? `已暂停：${member.pausedReason}` : "已暂停"}
+            title={activity || t("teams.memberPaused")}
             style={{ fontSize: 10, color: "var(--text-dim)", flexShrink: 0 }}
           >
             ⏸
@@ -189,6 +246,34 @@ function TeamMemberRow({
         ) : unread ? (
           <UnreadSessionIndicator />
         ) : null}
+      </button>
+      <button
+        type="button"
+        aria-label={`${editLabel} ${member.name}`}
+        title={editLabel}
+        onClick={(e) => {
+          e.stopPropagation();
+          onEdit();
+        }}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          width: 22,
+          height: 22,
+          borderRadius: 4,
+          border: "none",
+          background: "transparent",
+          color: "var(--text-dim)",
+          cursor: "pointer",
+          flexShrink: 0,
+          opacity: hovered || active ? 0.85 : 0,
+          transition: "opacity 0.12s",
+        }}
+      >
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M11.3 2.3a1.6 1.6 0 0 1 2.3 2.3L5.5 12.6l-3 .7.7-3z" />
+        </svg>
       </button>
       <button
         type="button"
@@ -253,6 +338,7 @@ export function TeamSidebarSection({
   const [presetsOpen, setPresetsOpen] = useState(false);
   const [syncedPresets, setSyncedPresets] = useState<TeamRolePreset[] | null>(null);
   const [addMemberTeam, setAddMemberTeam] = useState<TeamSummary | null>(null);
+  const [editMember, setEditMember] = useState<{ team: TeamSummary; member: TeamMember } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TeamSummary | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -519,7 +605,9 @@ export function TeamSidebarSection({
                         running={runningSessionIds.has(member.sessionId)}
                         unread={unreadSessionIds.has(member.sessionId)}
                         archiveLabel={t("teams.archiveMember")}
+                        editLabel={t("teams.editMember")}
                         onSelect={() => onSelectMemberSession(member.sessionId, member.cwd)}
+                        onEdit={() => setEditMember({ team, member })}
                         onArchive={() => {
                           setArchiveError(null);
                           setArchiveTarget({ team, member });
@@ -560,14 +648,29 @@ export function TeamSidebarSection({
       )}
 
       {addMemberTeam && (
-        <AddMemberModal
+        <MemberModal
           team={addMemberTeam}
           syncedPresets={syncedPresets}
           onOpenPresets={() => setPresetsOpen(true)}
           onClose={() => setAddMemberTeam(null)}
-          onAdded={(member) => {
+          onSaved={(member) => {
             setAddMemberTeam(null);
             onTeamsChanged({ sessionId: member.sessionId, cwd: member.cwd });
+          }}
+        />
+      )}
+
+      {editMember && (
+        <MemberModal
+          team={editMember.team}
+          member={editMember.member}
+          syncedPresets={syncedPresets}
+          onOpenPresets={() => setPresetsOpen(true)}
+          onClose={() => setEditMember(null)}
+          onSaved={() => {
+            // 编辑资料/模型/工具不切会话：只刷新团队与列表，停在当前页面。
+            setEditMember(null);
+            onTeamsChanged();
           }}
         />
       )}
@@ -1042,9 +1145,12 @@ function CreateTeamModal({
   const [cwd, setCwd] = useState(defaultCwd);
   const cwdSeqRef = useRef(0);
   const [modelsRefreshNonce, setModelsRefreshNonce] = useState(0);
-  const models = useAvailableModels(true, cwd, modelsRefreshNonce);
+  const { models, thinkingLevels } = useAvailableModels(true, cwd, modelsRefreshNonce);
   const [modelKey, setModelKey] = useState("");
   const [thinkingLevel, setThinkingLevel] = useState("auto");
+  const [tools, setTools] = useState<TeamMemberToolPreset>(
+    leader ? memberToolPreset(leader) : DEFAULT_TEAM_MEMBER_TOOL_PRESET,
+  );
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1060,6 +1166,16 @@ function CreateTeamModal({
   const effectiveModelKey = modelKey && models.some((m) => `${m.provider}:${m.id}` === modelKey)
     ? modelKey
     : "";
+
+  // 思考强度只列该模型真正支持的档位；没选模型时名单未知，保持全量。
+  const supportedThinkingLevels = effectiveModelKey ? thinkingLevels[effectiveModelKey] ?? null : null;
+  const thinkingOptions = thinkingOptionsFor(supportedThinkingLevels);
+  useEffect(() => {
+    if (!supportedThinkingLevels) return;
+    setThinkingLevel((current) => current === "auto"
+      ? current
+      : clampThinkingLevelToSupported(current as ThinkingLevel, supportedThinkingLevels));
+  }, [supportedThinkingLevels]);
 
   useEffect(() => {
     if (modelKey && !models.some((m) => `${m.provider}:${m.id}` === modelKey)) {
@@ -1091,6 +1207,8 @@ function CreateTeamModal({
           cwd,
           ...(provider && modelId ? { provider, modelId } : {}),
           ...(thinkingLevel !== "auto" ? { thinkingLevel } : {}),
+          // 与当前 Leader 档位不同才提交：configured 是默认值，不写字段才能保持「跟随 settings.json」。
+          ...(tools !== (leader ? memberToolPreset(leader) : DEFAULT_TEAM_MEMBER_TOOL_PRESET) ? { tools } : {}),
         }),
       });
       const data = await res.json().catch(() => ({})) as { team?: Team; error?: string };
@@ -1154,7 +1272,15 @@ function CreateTeamModal({
               <label style={LABEL_STYLE}>{t("teams.thinking")}</label>
               <select value={thinkingLevel} onChange={(e) => setThinkingLevel(e.target.value)} style={INPUT_STYLE}>
                 <option value="auto">{team ? t("teams.keepCurrent") : t("teams.thinkingAuto")}</option>
-                {THINKING_LEVELS.map((lvl) => <option key={lvl} value={lvl}>{lvl}</option>)}
+                {thinkingOptions.map((lvl) => <option key={lvl} value={lvl}>{lvl}</option>)}
+              </select>
+            </div>
+            <div>
+              <label style={LABEL_STYLE}>{t("teams.tools")}</label>
+              <select value={tools} onChange={(e) => setTools(e.target.value as TeamMemberToolPreset)} style={INPUT_STYLE}>
+                {TEAM_MEMBER_TOOL_PRESETS.map((preset) => (
+                  <option key={preset} value={preset}>{t(TEAM_TOOL_PRESET_KEYS[preset])}</option>
+                ))}
               </select>
             </div>
             <div>
@@ -1194,34 +1320,39 @@ function CreateTeamModal({
   );
 }
 
-function AddMemberModal({
+function MemberModal({
   team,
+  member,
   syncedPresets,
   onOpenPresets,
   onClose,
-  onAdded,
+  onSaved,
 }: {
   team: TeamSummary;
+  /** 传入表示编辑这名成员；不传表示新建。 */
+  member?: TeamMember;
   syncedPresets: TeamRolePreset[] | null;
   onOpenPresets: () => void;
   onClose: () => void;
-  onAdded: (member: TeamMember) => void;
+  onSaved: (member: TeamMember) => void;
 }) {
   const { t } = useI18n();
+  const editing = Boolean(member);
   const leaderCwd = team.members.find((m) => m.role === "leader")?.cwd ?? "";
   const presets = useRolePresets(true, syncedPresets);
   const [selectedPresetId, setSelectedPresetId] = useState("");
   const customDraftRef = useRef<{ title: string; prompt: string }>({ title: "", prompt: "" });
   const presetFilledRef = useRef<{ title: string; prompt: string } | null>(null);
-  const [name, setName] = useState("");
-  const [title, setTitle] = useState("");
-  const [prompt, setPrompt] = useState("");
-  const [cwd, setCwd] = useState("");
+  const [name, setName] = useState(member?.name ?? "");
+  const [title, setTitle] = useState(member?.title ?? "");
+  const [prompt, setPrompt] = useState(member?.prompt ?? "");
+  const [cwd, setCwd] = useState(member?.cwd ?? "");
   const cwdSeqRef = useRef(0);
   const [modelsRefreshNonce, setModelsRefreshNonce] = useState(0);
-  const models = useAvailableModels(true, cwd.trim() || leaderCwd, modelsRefreshNonce);
+  const { models, thinkingLevels } = useAvailableModels(true, cwd.trim() || leaderCwd, modelsRefreshNonce);
   const [modelKey, setModelKey] = useState("");
   const [thinkingLevel, setThinkingLevel] = useState("auto");
+  const [tools, setTools] = useState<TeamMemberToolPreset>(memberToolPreset(member ?? {}));
   const [dirPickerOpen, setDirPickerOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1229,6 +1360,16 @@ function AddMemberModal({
   const effectiveModelKey = modelKey && models.some((m) => `${m.provider}:${m.id}` === modelKey)
     ? modelKey
     : "";
+  // 思考强度只列该模型真正支持的档位；没选模型时名单未知，保持全量。
+  const supportedThinkingLevels = effectiveModelKey ? thinkingLevels[effectiveModelKey] ?? null : null;
+  const thinkingOptions = thinkingOptionsFor(supportedThinkingLevels);
+
+  useEffect(() => {
+    if (!supportedThinkingLevels) return;
+    setThinkingLevel((current) => current === "auto"
+      ? current
+      : clampThinkingLevelToSupported(current as ThinkingLevel, supportedThinkingLevels));
+  }, [supportedThinkingLevels]);
 
   useEffect(() => {
     if (modelKey && !models.some((m) => `${m.provider}:${m.id}` === modelKey)) {
@@ -1254,21 +1395,29 @@ function AddMemberModal({
     try {
       const [provider, ...rest] = effectiveModelKey ? effectiveModelKey.split(":") : [];
       const modelId = rest.join(":");
-      const res = await fetch(`/api/teams/${encodeURIComponent(team.id)}/members`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          title,
-          prompt,
-          ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-          ...(provider && modelId ? { provider, modelId } : {}),
-          ...(thinkingLevel !== "auto" ? { thinkingLevel } : {}),
-        }),
-      });
+      const res = await fetch(
+        member
+          ? `/api/teams/${encodeURIComponent(team.id)}/members/${encodeURIComponent(member.id)}`
+          : `/api/teams/${encodeURIComponent(team.id)}/members`,
+        {
+          method: member ? "PATCH" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            title,
+            prompt,
+            // 工作目录随会话固定，编辑时不提交（服务端也不接受改动）。
+            ...(!member && cwd.trim() ? { cwd: cwd.trim() } : {}),
+            ...(provider && modelId ? { provider, modelId } : {}),
+            ...(thinkingLevel !== "auto" ? { thinkingLevel } : {}),
+            // 只有真的改了档位才提交，configured 是默认值。
+            ...(tools !== memberToolPreset(member ?? {}) ? { tools } : {}),
+          }),
+        },
+      );
       const data = await res.json().catch(() => ({})) as { member?: TeamMember; error?: string };
       if (!res.ok || !data.member) throw new Error(data.error ?? `HTTP ${res.status}`);
-      onAdded(data.member);
+      onSaved(data.member);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -1288,7 +1437,9 @@ function AddMemberModal({
           onSubmit={(e) => void handleSubmit(e)}
           style={{ width: 440, maxWidth: "100%", maxHeight: "88vh", overflowY: "auto", padding: 18, border: "1px solid var(--border)", borderRadius: 8, background: "var(--bg)", boxShadow: "0 16px 48px rgba(0,0,0,0.28)", display: "flex", flexDirection: "column", gap: 12 }}
         >
-          <h3 style={{ margin: 0, fontSize: 15, color: "var(--text)" }}>{t("teams.addMemberTitle")} · {team.name}</h3>
+          <h3 style={{ margin: 0, fontSize: 15, color: "var(--text)" }}>
+            {editing ? t("teams.editMemberTitle") : t("teams.addMemberTitle")} · {team.name}
+          </h3>
           {error && <div style={{ fontSize: 12, color: "#f87171" }}>{error}</div>}
           <div>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
@@ -1347,17 +1498,26 @@ function AddMemberModal({
           <div>
             <label style={LABEL_STYLE}>{t("teams.cwd")}</label>
             <div style={{ display: "flex", gap: 6 }}>
-              <input value={cwd} onChange={(e) => { cwdSeqRef.current += 1; setCwd(e.target.value); }} style={{ ...INPUT_STYLE, flex: 1 }} placeholder={leaderCwd || t("teams.cwdSameAsLeader")} />
-              <button type="button" onClick={() => setDirPickerOpen(true)} style={{ padding: "0 10px", fontSize: 12, borderRadius: 6, border: "1px solid var(--border)", background: "transparent", color: "var(--text)", cursor: "pointer", flexShrink: 0 }}>
-                {t("teams.cwdBrowse")}
-              </button>
+              <input
+                value={cwd}
+                disabled={editing}
+                title={editing ? t("teams.cwdLocked") : undefined}
+                onChange={(e) => { cwdSeqRef.current += 1; setCwd(e.target.value); }}
+                style={{ ...INPUT_STYLE, flex: 1, ...(editing ? { opacity: 0.6, cursor: "not-allowed" } : {}) }}
+                placeholder={leaderCwd || t("teams.cwdSameAsLeader")}
+              />
+              {!editing && (
+                <button type="button" onClick={() => setDirPickerOpen(true)} style={{ padding: "0 10px", fontSize: 12, borderRadius: 6, border: "1px solid var(--border)", background: "transparent", color: "var(--text)", cursor: "pointer", flexShrink: 0 }}>
+                  {t("teams.cwdBrowse")}
+                </button>
+              )}
             </div>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div>
               <label style={LABEL_STYLE}>{t("teams.model")}</label>
               <select value={effectiveModelKey} onChange={(e) => setModelKey(e.target.value)} style={INPUT_STYLE}>
-                <option value="">{t("teams.modelSameAsLeader")}</option>
+                <option value="">{editing ? t("teams.keepCurrent") : t("teams.modelSameAsLeader")}</option>
                 {models.map((m) => (
                   <option key={`${m.provider}:${m.id}`} value={`${m.provider}:${m.id}`}>
                     {m.providerName ?? m.provider} / {m.name || m.id}
@@ -1368,17 +1528,25 @@ function AddMemberModal({
             <div>
               <label style={LABEL_STYLE}>{t("teams.thinking")}</label>
               <select value={thinkingLevel} onChange={(e) => setThinkingLevel(e.target.value)} style={INPUT_STYLE}>
-                <option value="auto">{t("teams.thinkingSameAsLeader")}</option>
-                {THINKING_LEVELS.map((lvl) => <option key={lvl} value={lvl}>{lvl}</option>)}
+                <option value="auto">{editing ? t("teams.keepCurrent") : t("teams.thinkingSameAsLeader")}</option>
+                {thinkingOptions.map((lvl) => <option key={lvl} value={lvl}>{lvl}</option>)}
               </select>
             </div>
+          </div>
+          <div>
+            <label style={LABEL_STYLE}>{t("teams.tools")}</label>
+            <select value={tools} onChange={(e) => setTools(e.target.value as TeamMemberToolPreset)} style={INPUT_STYLE}>
+              {TEAM_MEMBER_TOOL_PRESETS.map((preset) => (
+                <option key={preset} value={preset}>{t(TEAM_TOOL_PRESET_KEYS[preset])}</option>
+              ))}
+            </select>
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
             <button type="button" disabled={busy} onClick={onClose} style={{ padding: "6px 12px", fontSize: 12, borderRadius: 6, border: "1px solid var(--border)", background: "transparent", color: "var(--text)", cursor: "pointer" }}>
               {t("common.cancel")}
             </button>
             <button type="submit" disabled={busy} style={{ padding: "6px 14px", fontSize: 12, borderRadius: 6, border: "none", background: "var(--accent, #2563eb)", color: "#fff", cursor: "pointer" }}>
-              {t("teams.submitAddMember")}
+              {busy ? t("teams.saving") : editing ? t("teams.save") : t("teams.submitAddMember")}
             </button>
           </div>
         </form>

@@ -134,3 +134,132 @@ test("创建团队预填可修改的 Leader 提示词，不显示职位字段，
     cleanup();
   }
 });
+
+test("成员编辑入口：回填并 PATCH，工作目录只读，工具档位回填", async (t) => {
+  const team = { id: "team-edit-member", name: "编辑组", prompt: "目标", createdAt: 1, updatedAt: 5, members: [
+    { id: "l", sessionId: "leader-session", role: "leader", name: "leader", title: "负责人", prompt: "拆任务", cwd: "/repo", createdAt: 1 },
+    { id: "d", sessionId: "dev-session", role: "member", name: "dev", title: "开发", prompt: "写代码", cwd: "/repo", createdAt: 2, tools: "read-only" },
+  ] };
+  const requests = [];
+  const changes = [];
+  t.mock.method(globalThis, "fetch", async (url, init = {}) => {
+    if (init.method === "PATCH") {
+      requests.push({ url: String(url), body: JSON.parse(init.body) });
+      return Response.json({ member: { ...team.members[1], title: "高级开发" } });
+    }
+    return Response.json({ modelList: [], thinkingLevels: {} });
+  });
+  try {
+    render(React.createElement(I18nProvider, null, React.createElement(TeamSidebarSection, {
+      teams: [team], selectedSessionId: null, runningSessionIds: new Set(), awaitingInputSessionIds: new Set(),
+      unreadSessionIds: new Set(), defaultCwd: "/repo", onSelectMemberSession() {}, onOpenBoard() {},
+      onTeamsChanged(value) { changes.push(value); },
+    })));
+    fireEvent.click(screen.getByRole("button", { name: "Edit member dev" }));
+    const dialog = screen.getByRole("dialog");
+    assert.match(dialog.textContent, /Edit member/);
+    const inputs = dialog.querySelectorAll("input");
+    assert.deepEqual([...inputs].map((input) => input.value), ["dev", "开发", "/repo"]);
+    assert.equal(inputs[2].disabled, true, "工作目录随会话固定，编辑时只读");
+    const selects = dialog.querySelectorAll("select");
+    assert.equal(selects[3].value, "read-only", "工具档位回填成员当前值");
+
+    fireEvent.change(inputs[1], { target: { value: "高级开发" } });
+    fireEvent.submit(dialog.querySelector("form"));
+    await waitFor(() => assert.equal(requests.length, 1));
+    assert.equal(requests[0].url, "/api/teams/team-edit-member/members/d");
+    assert.deepEqual(requests[0].body, { name: "dev", title: "高级开发", prompt: "写代码" });
+    await waitFor(() => assert.equal(changes.length, 1));
+    assert.equal(changes[0], undefined, "保存后只刷新团队，不切换会话");
+    assert.equal(screen.queryByRole("dialog"), null);
+  } finally {
+    cleanup();
+  }
+});
+
+test("思考强度按所选模型过滤并在切模时收回，工具档位默认 configured", async (t) => {
+  const team = { id: "team-filter", name: "过滤组", prompt: "", createdAt: 1, updatedAt: 2, members: [
+    { id: "l", sessionId: "leader-session", role: "leader", name: "leader", title: "负责人", prompt: "", cwd: "/repo", createdAt: 1 },
+  ] };
+  const modelList = [
+    { id: "qwen3-max", name: "Qwen3 Max", provider: "qwen", providerName: "Qwen" },
+    { id: "gpt-5.5", name: "GPT-5.5", provider: "openai", providerName: "OpenAI" },
+  ];
+  const thinkingLevels = {
+    "qwen:qwen3-max": ["off", "minimal", "low", "medium", "high", "xhigh"],
+    "openai:gpt-5.5": ["off", "low", "high"],
+  };
+  const writes = [];
+  t.mock.method(globalThis, "fetch", async (_url, init = {}) => {
+    if (init.method === "POST") {
+      writes.push(JSON.parse(init.body));
+      return Response.json({ member: { id: "m-new", sessionId: "s-new", name: "dev", role: "member", title: "", prompt: "", cwd: "/repo", createdAt: 3 } });
+    }
+    return Response.json({ modelList, thinkingLevels });
+  });
+  try {
+    render(React.createElement(I18nProvider, null, React.createElement(TeamSidebarSection, {
+      teams: [team], selectedSessionId: null, runningSessionIds: new Set(), awaitingInputSessionIds: new Set(),
+      unreadSessionIds: new Set(), defaultCwd: "/repo", onSelectMemberSession() {}, onOpenBoard() {}, onTeamsChanged() {},
+    })));
+    fireEvent.click(screen.getByRole("button", { name: "Add member" }));
+    const dialog = screen.getByRole("dialog");
+    const selects = () => dialog.querySelectorAll("select");
+    await waitFor(() => assert.equal(selects()[1].querySelectorAll("option").length, 3), { timeout: 2000 });
+    assert.equal(selects()[3].value, "configured", "工具档位默认跟随设置");
+
+    fireEvent.change(selects()[1], { target: { value: "qwen:qwen3-max" } });
+    await waitFor(() => assert.equal(selects()[2].querySelectorAll("option").length, 7));
+    const qwenLevels = [...selects()[2].querySelectorAll("option")].map((option) => option.value);
+    assert.equal(qwenLevels.includes("max"), false, "qwen 最高只到 xhigh，不该出现 max");
+    assert.equal(qwenLevels.includes("xhigh"), true);
+
+    fireEvent.change(selects()[2], { target: { value: "xhigh" } });
+    fireEvent.change(selects()[1], { target: { value: "openai:gpt-5.5" } });
+    await waitFor(() => assert.equal(selects()[2].value, "high"), { timeout: 2000 });
+    assert.deepEqual([...selects()[2].querySelectorAll("option")].map((option) => option.value), ["auto", "off", "low", "high"]);
+
+    fireEvent.change(selects()[3], { target: { value: "read-only" } });
+    fireEvent.change(dialog.querySelectorAll("input")[0], { target: { value: "dev" } });
+    fireEvent.submit(dialog.querySelector("form"));
+    await waitFor(() => assert.equal(writes.length, 1));
+    assert.deepEqual(writes[0], {
+      name: "dev", title: "", prompt: "",
+      provider: "openai", modelId: "gpt-5.5", thinkingLevel: "high", tools: "read-only",
+    });
+  } finally {
+    cleanup();
+  }
+});
+
+test("成员行显示当前在做什么：运行中显示本轮任务，空闲显示上一轮结论，暂停显示原因", async (t) => {
+  const member = { role: "member", prompt: "", cwd: "/repo", createdAt: 2 };
+  const team = { id: "team-activity", name: "活动组", prompt: "", createdAt: 1, updatedAt: 3, members: [
+    { ...member, id: "l", sessionId: "leader-session", name: "leader", title: "负责人", createdAt: 1, lastActivity: { at: 2, summary: "拆分任务完成" } },
+    { ...member, id: "d1", sessionId: "dev-1", name: "dev-1", title: "开发", lastActivity: { at: 3, summary: "修复登录超时" } },
+    { ...member, id: "d2", sessionId: "dev-2", name: "dev-2", title: "审核", lastActivity: { at: 4, summary: "补充回归测试" } },
+    { ...member, id: "d3", sessionId: "dev-3", name: "dev-3", title: "开发", paused: true, pausedReason: "等模型切换", createdAt: 5 },
+    { ...member, id: "d4", sessionId: "dev-4", name: "dev-4", title: "开发", createdAt: 6 },
+  ] };
+  t.mock.method(globalThis, "fetch", async () => Response.json({ modelList: [], thinkingLevels: {} }));
+  try {
+    render(React.createElement(I18nProvider, null, React.createElement(TeamSidebarSection, {
+      teams: [team], selectedSessionId: null,
+      runningSessionIds: new Set(["leader-session", "dev-1"]),
+      awaitingInputSessionIds: new Set(), unreadSessionIds: new Set(),
+      defaultCwd: "/repo", onSelectMemberSession() {}, onOpenBoard() {}, onTeamsChanged() {},
+    })));
+    // 测试用的 I18nProvider 固定英文，所以这里断言的是 en 词条。
+    assert.ok(screen.getByTitle("Working: 修复登录超时"), "运行中的成员显示本轮任务");
+    assert.ok(screen.getByTitle("Working: 拆分任务完成"), "Leader 运行中同样显示任务");
+    assert.ok(screen.getByTitle("补充回归测试"), "空闲成员显示上一轮结论，不加 Working 前缀");
+    // 暂停图标本身也带这个 title，这里只认显示文字的那个节点。
+    assert.ok(
+      screen.getAllByTitle("Paused: 等模型切换").some((node) => node.textContent === "Paused: 等模型切换"),
+      "暂停的成员显示暂停原因",
+    );
+    assert.equal(screen.queryByText("修复登录超时"), null, "不重复渲染同一段文字");
+  } finally {
+    cleanup();
+  }
+});

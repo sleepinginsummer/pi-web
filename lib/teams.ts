@@ -13,6 +13,8 @@ import {
   type TeamCardStatus,
   type TeamMember,
   type TeamMemberRole,
+  isTeamMemberToolPreset,
+  type TeamMemberToolPreset,
 } from "./team-types";
 
 /**
@@ -131,6 +133,9 @@ function normalizeTeam(team: Team): Team {
         delete normalized.pausedAt;
         delete normalized.pausedReason;
       }
+      // 老记录里没有 tools 字段：只有合法档位才保留，其余一律当作「跟随设置」。
+      if (isTeamMemberToolPreset(member.tools)) normalized.tools = member.tools;
+      else delete normalized.tools;
       return normalized;
     }),
     cards: team.cards.filter((card) => card && typeof card.id === "string" && typeof card.title === "string")
@@ -433,6 +438,8 @@ export interface TeamMemberInput {
   title?: string;
   prompt?: string;
   cwd: string;
+  /** 成员会话的工具档位；缺省等于 configured（跟随 settings.json 的 defaultTools）。 */
+  tools?: TeamMemberToolPreset;
 }
 
 function buildMember(team: Team | undefined, input: TeamMemberInput, role: TeamMemberRole, now: number): TeamMember {
@@ -447,6 +454,8 @@ function buildMember(team: Team | undefined, input: TeamMemberInput, role: TeamM
     prompt: checkText("人员定义", input.prompt, MAX_PROMPT_LENGTH),
     cwd: input.cwd,
     createdAt: now,
+    // configured 不落盘：只有「没有 tools 字段」才表示跟随 settings.json。
+    ...(isTeamMemberToolPreset(input.tools) && input.tools !== "configured" ? { tools: input.tools } : {}),
   };
 }
 
@@ -458,6 +467,26 @@ export function validateMemberDraft(teamId: string | undefined, input: { name: u
   checkMemberName(team, input.name);
   checkText("职位", input.title, MAX_TITLE_LENGTH);
   checkText("人员定义", input.prompt, MAX_PROMPT_LENGTH);
+}
+
+/**
+ * 改成员资料前的预检：只校验这次要改的字段，不做人数上限。
+ *
+ * 会话里的工具权限是另一份状态，调用方要**先**过这一关再动它——否则名字/职位校验失败时
+ * 权限已经放开、团队记录却没改（典型是 `{ name: "all", tools: "full" }`）。
+ * 这里不持锁，最终提交仍会在锁内复核一次，失败时由调用方回滚会话。
+ */
+export function validateMemberProfile(
+  teamId: string | undefined,
+  memberId: string | undefined,
+  input: { name?: unknown; title?: unknown; prompt?: unknown },
+  path = getTeamsPath(),
+): void {
+  const team = teamId ? getTeam(teamId, path) : undefined;
+  if (teamId && !team) throw new Error(`团队 ${teamId} 不存在`);
+  if (input.name !== undefined) checkMemberName(team, input.name, memberId);
+  if (input.title !== undefined) checkText("职位", input.title, MAX_TITLE_LENGTH);
+  if (input.prompt !== undefined) checkText("人员定义", input.prompt, MAX_PROMPT_LENGTH);
 }
 
 /** 创建团队前的预检：在落盘 leader 会话前校验团队名、定义、上限与 leader 信息，避免留下孤立会话。 */
@@ -564,7 +593,7 @@ export async function addTeamMember(teamId: string, input: TeamMemberInput, now 
 export async function updateTeamMember(
   teamId: string,
   memberId: string,
-  patch: { name?: string; title?: string; prompt?: string },
+  patch: { name?: string; title?: string; prompt?: string; tools?: TeamMemberToolPreset },
   now?: number,
   path = getTeamsPath(),
   options?: { aroundSave?: (updated: TeamMember, previous: TeamMember, commitTeams: () => void) => void | Promise<void> },
@@ -578,6 +607,11 @@ export async function updateTeamMember(
       ...(patch.title !== undefined ? { title: checkText("职位", patch.title, MAX_TITLE_LENGTH) } : {}),
       ...(patch.prompt !== undefined ? { prompt: checkText("人员定义", patch.prompt, MAX_PROMPT_LENGTH) } : {}),
     };
+    // 回到 configured 要真的删掉字段，不能被 ...current 里的旧档位留下。
+    if (patch.tools !== undefined) {
+      if (patch.tools === "configured") delete member.tools;
+      else member.tools = patch.tools;
+    }
     return {
       team: { ...team, members: team.members.map((item) => item.id === memberId ? member : item) },
       result: member,

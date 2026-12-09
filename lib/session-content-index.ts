@@ -731,6 +731,20 @@ export async function readIndexedSessionFullView(
     turnsBefore: page.turnsBefore,
   };
 }
+
+/**
+ * 只读索引里的自定义元数据记录（按文件顺序，不解析消息正文）。
+ *
+ * 用给「读工具选择」这类小记录：`SessionManager.open()` 会把整份会话解析进内存，
+ * 几百 MB 的成员会话每次改工具都全量解析一次不划算。
+ */
+export async function readIndexedSessionCustomEntries(filePath: string): Promise<SessionEntry[]> {
+  const index = await getSessionContentIndex(filePath);
+  const customRecords = index.records.filter(
+    (record) => record.type === "custom" && record.customType !== undefined && !SKIPPED_INFO_CUSTOM_TYPES.has(record.customType),
+  );
+  return readRecords(filePath, customRecords);
+}
 /** 只读索引身份（文件签名、活动 leaf），供调用方先查上层缓存再决定是否逐条读记录。 */
 export async function readIndexedOutlineIdentity(
   filePath: string,

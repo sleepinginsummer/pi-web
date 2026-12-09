@@ -1,7 +1,7 @@
 /**
  * 团队（多 bot 协作）的共享类型，浏览器与服务端共用，不能引入 node 模块。
  *
- * 一个团队 = 一个 leader + 若干成员；每个成员对应一个普通 pi 会话（独立的 cwd、模型、思考强度）。
+ * 一个团队 = 一个 leader + 若干成员；每个成员对应一个普通 pi 会话（独立的 cwd、模型、思考强度、工具档位）。
  * 团队记录只保存成员与会话的对应关系、提示词和看板，会话内容仍在各自的 .jsonl 里。
  */
 
@@ -16,6 +16,27 @@ export const DEFAULT_TEAM_LEADER_PROMPT = `你是团队负责人，负责推动�
 6. 向用户汇报已完成内容、验证结果和未解决的问题，清楚说明风险与需要用户决定的事项，不夸大进度。`;
 
 export type TeamMemberRole = "leader" | "member";
+
+/**
+ * 成员会话的编码工具档位，语义与输入栏的工具预设一致（`lib/tool-presets.ts`）：
+ * - `configured`：不钉死名单，跟随 settings.json 的 `defaultTools`；会话文件里没有 `pi-web:tool-selection` 记录。
+ * - `read-only` / `default` / `full`：把对应内置工具名单钉进成员会话；扩展提供的团队工具不受影响，仍然可用。
+ *
+ * 这里**故意不开放 Chat only**：它会关掉成员会话的扩展加载，团队工具和职责提示词一起失效，
+ * 成员就既收不到团队消息、也拿不到自己的角色定义。
+ */
+export const TEAM_MEMBER_TOOL_PRESETS = ["configured", "read-only", "default", "full"] as const;
+export type TeamMemberToolPreset = (typeof TEAM_MEMBER_TOOL_PRESETS)[number];
+export const DEFAULT_TEAM_MEMBER_TOOL_PRESET: TeamMemberToolPreset = "configured";
+
+export function isTeamMemberToolPreset(value: unknown): value is TeamMemberToolPreset {
+  return typeof value === "string" && (TEAM_MEMBER_TOOL_PRESETS as readonly string[]).includes(value);
+}
+
+/** 成员当前档位：团队记录里没有 `tools` 的老成员按 configured 处理。 */
+export function memberToolPreset(member: { tools?: TeamMemberToolPreset }): TeamMemberToolPreset {
+  return member.tools ?? DEFAULT_TEAM_MEMBER_TOOL_PRESET;
+}
 
 export interface TeamMemberActivity {
   /** 最近一轮结束的时间（毫秒）。 */
@@ -38,6 +59,8 @@ export interface TeamMember {
   cwd: string;
   createdAt: number;
   lastActivity?: TeamMemberActivity;
+  /** 工具档位；缺省等于 `configured`，即跟随 settings.json 的 defaultTools。 */
+  tools?: TeamMemberToolPreset;
   /** 被 Leader 暂停时为 true；暂停期间拦截团队自动唤醒，需 Leader 恢复。 */
   paused?: boolean;
   /** 暂停时间（毫秒）。 */

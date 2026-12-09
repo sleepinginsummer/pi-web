@@ -20,6 +20,7 @@ import {
   sanitizeTeamPairHops,
   sendTeamMessage,
   updateTeamMemberSessionConfig,
+  updateTeamMemberTools,
   updateTeamMemberWithPrompt,
   type InheritedSessionConfig,
   type TeamRelayChainState,
@@ -34,6 +35,9 @@ import {
 } from "./team-role-presets";
 import {
   TEAM_CARD_STATUSES,
+  TEAM_MEMBER_TOOL_PRESETS,
+  isTeamMemberToolPreset,
+  memberToolPreset,
   type Team,
   type TeamCard,
   type TeamCardStatus,
@@ -109,8 +113,13 @@ export function formatTeamRoster(
     const config = memberConfigs?.get(member.sessionId);
     const modelPart = config?.model ? ` · 模型：${config.model.provider}/${config.model.modelId}` : "";
     const thinkingPart = config?.thinkingLevel ? ` · 思考：${config.thinkingLevel}` : "";
-    const last = member.lastActivity?.summary ? ` · 最近：${member.lastActivity.summary}` : "";
-    return `- ${member.name}${selfTag} [${roleTag}] · ${status}${modelPart}${thinkingPart} · 目录：${member.cwd}${last}`;
+    // 工具档位总是写出来：Leader 需要看到「4 套工具」这套词汇，才知道 team_member_update 能改什么。
+    const toolsPart = ` · 工具：${memberToolPreset(member)}`;
+    // 运行中的那条是本轮任务（before_agent_start 写入），空闲时才是上一轮的结论。
+    const last = member.lastActivity?.summary
+      ? ` · ${runtimeStatus === "running" ? "正在" : "最近"}：${member.lastActivity.summary}`
+      : "";
+    return `- ${member.name}${selfTag} [${roleTag}] · ${status}${modelPart}${thinkingPart}${toolsPart} · 目录：${member.cwd}${last}`;
   }).join("\n");
 }
 
@@ -204,6 +213,39 @@ export function extractTurnSummary(messages: readonly unknown[]): string {
   return "";
 }
 
+/** 把一段正文压成一行短标签：取第一个非空行，合并空白并截断。 */
+function compactTaskLine(raw: string, max = 160): string {
+  const line = raw
+    .split("\n")
+    .map((part) => part.trim())
+    .find((part) => part.length > 0) ?? "";
+  return line.replace(/\s+/g, " ").slice(0, max);
+}
+
+/** 自定义消息的正文（字符串或多段内容块）。 */
+function customMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((block: { type?: string; text?: string }) => (block?.type === "text" ? block.text ?? "" : ""))
+    .join("\n");
+}
+
+/**
+ * 本轮「正在做什么」：取触发这次运行的消息首行，按「任务」写进成员的 `lastActivity`。
+ *
+ * 团队消息、定时任务、重启恢复都是自定义消息，首行是 `[团队消息 · Leader 派发任务]` 这样的标签，
+ * 真正要做的事在下一行，所以先去掉开头的标签行；用户提示直接用首行。
+ * 这一条会在本轮结束时被回答摘要覆盖（`agent_end`），所以它只在运行期间代表当前任务。
+ */
+export function extractTaskSummary(
+  event: { messageType: "user"; prompt: string } | { messageType: "custom"; message: { content?: unknown } },
+): string {
+  const raw = event.messageType === "user" ? event.prompt : customMessageText(event.message.content);
+  const withoutTag = raw.replace(/^\s*\[[^\]\n]*\]\s*/u, "");
+  return compactTaskLine(withoutTag) || compactTaskLine(raw);
+}
+
 /** 从当前分支尾部找出触发本轮的消息链状态（总跳数 + 同对成员往返计数）；人类用户发起归零。 */
 export function readCurrentTurnRelayState(branch: readonly unknown[]): TeamRelayChainState {
   for (let i = branch.length - 1; i >= 0; i -= 1) {
@@ -292,6 +334,17 @@ export function createTeamExtension(options: {
             ...(membership.member.role === "leader" ? { rolePresets: listTeamRolePresets() } : {}),
           },
         );
+        // 每轮开始把「正在做什么」写进成员活动：侧栏、看板与 team_list 不必等这一轮结束就能看到当前任务，
+        // 本轮结束时再由 agent_end 的回答摘要覆盖。写失败不影响这一轮。
+        const task = extractTaskSummary(event);
+        // 与已记录的一致就不写（自动重试会重复触发同一轮），省掉一次不必要的加锁写入。
+        if (task && task !== membership.member.lastActivity?.summary) {
+          try {
+            await recordMemberActivity(sessionId, task);
+          } catch (error) {
+            console.warn("[pi-web] 记录团队成员当前任务失败:", error instanceof Error ? error.message : error);
+          }
+        }
       });
 
       // 在每次模型调用前临时追加角色补充提示词（不持久化到 JSONL，运行中修改立即生效）：
@@ -483,7 +536,8 @@ export function createTeamExtension(options: {
           cwd: Type.Optional(Type.String({ description: "Working directory path. Defaults to leader's cwd." })),
           provider: Type.Optional(Type.String({ description: "Optional model provider id (must be passed together with model_id)." })),
           model_id: Type.Optional(Type.String({ description: "Optional model id (must be passed together with provider)." })),
-          thinking_level: Type.Optional(Type.String({ description: "Optional thinking level: off, minimal, low, medium, high, xhigh, max." })),
+          thinking_level: Type.Optional(Type.String({ description: "Optional thinking level: off, minimal, low, medium, high, xhigh, max. Call team_model_list to see which levels the chosen model supports." })),
+          tools: Type.Optional(Type.String({ description: "Optional coding tool preset for this member: configured (follow settings.json defaultTools), read-only, default (read + bash + edit + write), or full. Defaults to configured. Extension-provided tools such as team_send are unaffected." })),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           try {
@@ -493,6 +547,9 @@ export function createTeamExtension(options: {
             }
             if (params.thinking_level !== undefined && !isThinkingLevel(params.thinking_level)) {
               return text(`无效的 thinking_level: ${params.thinking_level}`, true);
+            }
+            if (params.tools !== undefined && !isTeamMemberToolPreset(params.tools)) {
+              return text(`无效的工具档位: ${params.tools}（可选 ${TEAM_MEMBER_TOOL_PRESETS.join(" / ")}）`, true);
             }
             let resolvedTitle = params.title;
             let resolvedPrompt = params.prompt;
@@ -512,6 +569,7 @@ export function createTeamExtension(options: {
               cwd: params.cwd,
               ...(params.provider && params.model_id ? { model: { provider: params.provider, modelId: params.model_id } } : {}),
               ...(params.thinking_level ? { thinkingLevel: params.thinking_level } : {}),
+              ...(isTeamMemberToolPreset(params.tools) ? { tools: params.tools } : {}),
             });
             return text(`已添加成员 ${created.name}（${created.title || "成员"}），工作目录：${created.cwd}，会话 ID：${created.sessionId}。`);
           } catch (error) {
@@ -523,7 +581,7 @@ export function createTeamExtension(options: {
       pi.registerTool(defineTool({
         name: "team_member_update",
         label: "Update team member",
-        description: "Leader only: update a team member's name, role title, definition prompt, model, or thinking level. Model and thinking level changes take effect on the member's next model call / turn.",
+        description: "Leader only: update a team member's name, role title, definition prompt, model, thinking level, or coding tool preset. Model and thinking level changes take effect on the member's next model call / turn. Switching a running member's tool preset is refused: pause that member first (team_member_pause).",
         parameters: Type.Object({
           member: Type.String({ description: "Current member name or id." }),
           name: Type.Optional(Type.String({ description: "New unique name." })),
@@ -531,7 +589,8 @@ export function createTeamExtension(options: {
           prompt: Type.Optional(Type.String({ description: "New member definition prompt." })),
           provider: Type.Optional(Type.String({ description: "New model provider id (must be passed together with model_id; call team_model_list to inspect available models)." })),
           model_id: Type.Optional(Type.String({ description: "New model id (must be passed together with provider)." })),
-          thinking_level: Type.Optional(Type.String({ description: "New thinking level: off, minimal, low, medium, high, xhigh, max." })),
+          thinking_level: Type.Optional(Type.String({ description: "New thinking level: off, minimal, low, medium, high, xhigh, max. Call team_model_list to see which levels the member's model supports." })),
+          tools: Type.Optional(Type.String({ description: "New coding tool preset: configured (follow settings.json defaultTools), read-only, default, or full. Extension-provided tools such as team_send are unaffected. Cannot be changed while the member is running." })),
         }),
         async execute(_id, params, _signal, _onUpdate, ctx) {
           try {
@@ -544,10 +603,16 @@ export function createTeamExtension(options: {
             if (params.thinking_level !== undefined && !isThinkingLevel(params.thinking_level)) {
               return text(`无效的 thinking_level: ${params.thinking_level}`, true);
             }
+            if (params.tools !== undefined && !isTeamMemberToolPreset(params.tools)) {
+              return text(`无效的工具档位: ${params.tools}（可选 ${TEAM_MEMBER_TOOL_PRESETS.join(" / ")}）`, true);
+            }
             const hasProfilePatch = params.name !== undefined || params.title !== undefined || params.prompt !== undefined;
             const hasModelPatch = Boolean((params.provider && params.model_id) || params.thinking_level !== undefined);
-            if (!hasProfilePatch && !hasModelPatch) {
-              return text("请至少提供一个要更新的字段（name / title / prompt / provider+model_id / thinking_level）。", true);
+            // 显式给了档位就算一次修改：团队记录可能因为成员在输入栏改过而过期，
+            // 只比记录会把「要求回到 read-only」当成没变而跳过（会话其实还能写）。
+            const hasToolsPatch = params.tools !== undefined;
+            if (!hasProfilePatch && !hasModelPatch && !hasToolsPatch) {
+              return text("请至少提供一个要更新的字段（name / title / prompt / provider+model_id / thinking_level / tools）。", true);
             }
             let updated = target;
             if (hasProfilePatch) {
@@ -558,6 +623,12 @@ export function createTeamExtension(options: {
               });
             }
             const details: string[] = [];
+            if (hasToolsPatch && isTeamMemberToolPreset(params.tools)) {
+              // 运行中的成员会被拒绝：改工具要重建/更新实例，会丢掉只在内存里的排队消息。
+              const toolsResult = await updateTeamMemberTools(team.id, target.id, params.tools);
+              updated = toolsResult.member;
+              details.push(`工具：${params.tools}${toolsResult.applied === "unchanged" ? "（原本就是）" : ""}`);
+            }
             if (hasModelPatch) {
               const applied = await updateTeamMemberSessionConfig(updated.sessionId, {
                 ...(params.provider && params.model_id ? { model: { provider: params.provider, modelId: params.model_id } } : {}),

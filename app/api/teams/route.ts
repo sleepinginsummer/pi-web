@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { provisionTeam } from "@/lib/team-runtime";
 import { listTeamsAsync, readTeamSummaryResponse } from "@/lib/teams";
 import { isThinkingLevel } from "@/lib/thinking-levels";
+import { isTeamMemberToolPreset } from "@/lib/team-types";
 
 export async function GET(req: Request) {
   try {
@@ -33,6 +34,7 @@ export async function POST(req: Request) {
       provider?: unknown;
       modelId?: unknown;
       thinkingLevel?: unknown;
+      tools?: unknown;
     };
     if (typeof body.name !== "string" || !body.name.trim()) {
       return NextResponse.json({ error: "团队名不能为空" }, { status: 400 });
@@ -51,6 +53,13 @@ export async function POST(req: Request) {
     if (thinkingLevel === null) {
       return NextResponse.json({ error: `无效的思考强度: ${String(body.thinkingLevel)}` }, { status: 400 });
     }
+    // 不传 / 空串表示不改；"configured" 会原样传下去，重建团队时它才是「明确要求跟随 settings.json」。
+    const tools = body.tools === undefined || body.tools === ""
+      ? undefined
+      : (isTeamMemberToolPreset(body.tools) ? body.tools : null);
+    if (tools === null) {
+      return NextResponse.json({ error: `无效的工具档位: ${String(body.tools)}` }, { status: 400 });
+    }
 
     const team = await provisionTeam({
       name: body.name,
@@ -61,6 +70,7 @@ export async function POST(req: Request) {
       leaderPrompt: typeof body.leaderPrompt === "string" ? body.leaderPrompt : undefined,
       ...(provider && modelId ? { model: { provider, modelId } } : {}),
       ...(thinkingLevel ? { thinkingLevel } : {}),
+      ...(tools ? { tools } : {}),
     });
     return NextResponse.json({ team }, { status: 201 });
   } catch (error) {

@@ -1,12 +1,18 @@
 import { NextResponse } from "next/server";
 import {
+  applyTeamMemberTools,
   archiveTeamMemberSession,
+  readTeamMemberToolNames,
   removeTeamMemberWithCleanup,
+  restoreTeamMemberToolNames,
+  teamMemberToolsStateOf,
   updateTeamMemberSessionConfig,
   updateTeamMemberWithPrompt,
+  type TeamMemberToolsApplied,
 } from "@/lib/team-runtime";
-import { getTeam } from "@/lib/teams";
+import { getTeam, validateMemberProfile } from "@/lib/teams";
 import { isThinkingLevel } from "@/lib/thinking-levels";
+import { isTeamMemberToolPreset, memberToolPreset } from "@/lib/team-types";
 
 export async function PATCH(req: Request, context: { params: Promise<{ id: string; memberId: string }> }) {
   try {
@@ -18,6 +24,7 @@ export async function PATCH(req: Request, context: { params: Promise<{ id: strin
       provider?: unknown;
       modelId?: unknown;
       thinkingLevel?: unknown;
+      tools?: unknown;
     };
     const provider = typeof body.provider === "string" ? body.provider.trim() : "";
     const modelId = typeof body.modelId === "string" ? body.modelId.trim() : "";
@@ -30,6 +37,13 @@ export async function PATCH(req: Request, context: { params: Promise<{ id: strin
     if (thinkingLevel === null) {
       return NextResponse.json({ error: "无效的 thinkingLevel" }, { status: 400 });
     }
+    // 不传 / 空串表示不改；"configured" 是明确要求「跟随 settings.json」，会写进团队记录并撤销会话里的钉死。
+    const tools = body.tools === undefined || body.tools === ""
+      ? undefined
+      : (isTeamMemberToolPreset(body.tools) ? body.tools : null);
+    if (tools === null) {
+      return NextResponse.json({ error: `无效的工具档位: ${String(body.tools)}` }, { status: 400 });
+    }
 
     const hasProfilePatch = typeof body.name === "string" || typeof body.title === "string" || typeof body.prompt === "string";
     const hasModelPatch = Boolean((provider && modelId) || thinkingLevel !== undefined);
@@ -37,12 +51,39 @@ export async function PATCH(req: Request, context: { params: Promise<{ id: strin
     if (!member) {
       return NextResponse.json({ error: `成员 ${memberId} 不存在` }, { status: 404 });
     }
-    if (hasProfilePatch) {
-      member = await updateTeamMemberWithPrompt(id, memberId, {
-        ...(typeof body.name === "string" ? { name: body.name } : {}),
-        ...(typeof body.title === "string" ? { title: body.title } : {}),
-        ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
-      });
+    // 资料先校验（不动任何状态）：工具是权限，不能因为名字/职位非法而先放开、再返回 400。
+    validateMemberProfile(id, memberId, {
+      ...(typeof body.name === "string" ? { name: body.name } : {}),
+      ...(typeof body.title === "string" ? { title: body.title } : {}),
+      ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
+    });
+
+    // 要不要写会话以**会话当前实际选择**为准：团队记录可能因为输入栏改过工具而过期。
+    const previousTools = tools !== undefined ? await readTeamMemberToolNames(member.sessionId) : undefined;
+    const sessionToolsMatch = tools !== undefined && teamMemberToolsStateOf(previousTools) === tools;
+    const recordToolsStale = tools !== undefined && memberToolPreset(member) !== tools;
+    let toolsApplied: TeamMemberToolsApplied | undefined;
+    if (tools !== undefined && !sessionToolsMatch) {
+      toolsApplied = await applyTeamMemberTools(member.sessionId, tools);
+    } else if (recordToolsStale) {
+      // 会话已经是对的、记录落后：只补记录，不再追加一条同样的名单。
+      toolsApplied = "unchanged";
+    }
+    if (hasProfilePatch || recordToolsStale) {
+      try {
+        member = await updateTeamMemberWithPrompt(id, memberId, {
+          ...(typeof body.name === "string" ? { name: body.name } : {}),
+          ...(typeof body.title === "string" ? { title: body.title } : {}),
+          ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
+          ...(recordToolsStale && tools !== undefined ? { tools } : {}),
+        });
+      } catch (error) {
+        // 锁内复核失败（例如另一个进程同时占了名字）：撤销刚写下的权限，不留下「记录旧、会话新」。
+        if (toolsApplied && toolsApplied !== "unchanged") {
+          await restoreTeamMemberToolNames(member.sessionId, previousTools);
+        }
+        throw error;
+      }
     }
     const sessionConfig = hasModelPatch
       ? await updateTeamMemberSessionConfig(member.sessionId, {
@@ -53,6 +94,7 @@ export async function PATCH(req: Request, context: { params: Promise<{ id: strin
     return NextResponse.json({
       member,
       ...(sessionConfig ? { sessionConfig } : {}),
+      ...(toolsApplied ? { toolsApplied } : {}),
       team: getTeam(id),
     });
   } catch (error) {

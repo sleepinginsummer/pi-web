@@ -12,6 +12,7 @@ import {
   startRpcSession,
 } from "@/lib/rpc-manager";
 import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
+import { syncTeamMemberToolsFromSession } from "@/lib/team-runtime";
 import { EXTENSION_REPORTED_CODE } from "@/lib/agent-client";
 import { readSessionMcpSnapshot } from "@/lib/session-mcp";
 import { errorMessage } from "@/lib/errors";
@@ -116,6 +117,8 @@ export async function POST(
         return NextResponse.json({ error: "Session not found" }, { status: 404 });
       }
       const changed = await setRpcSessionTools(id, filePath, body.toolNames);
+      // 团队成员在自己的输入栏换工具时同步团队记录：侧栏、team_list 与编辑表单都以它为准。
+      await syncTeamMemberToolsFromSession(id);
       return NextResponse.json({
         success: true,
         data: { sessionId: changed.sessionId, recreated: changed.recreated },
