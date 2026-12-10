@@ -73,6 +73,7 @@ import type { SessionStatsInfo } from "@/lib/pi-types";
 import { isNestedToolExecutionEvent, isSystemMessageEvent, toolResultFromExecutionEnd } from "@/lib/agent-event-wire";
 import { getToolExecutionProgress } from "@/lib/tool-execution-progress";
 import { CODEMODE_TOOL_NAME, getCodemodeProgress } from "@/lib/codemode-view";
+import { EVENT_STREAM_STALE_CHECK_MS, streamWatchdogVerdict } from "@/lib/stream-watchdog";
 import { createShownNotices, extensionErrorMessage } from "@/lib/startup-issues";
 import type { BashResultLike, SessionThroughput } from "@/lib/pi-types";
 import { formatSessionSummary } from "@/lib/session-stats-format";
@@ -491,6 +492,8 @@ export type AskQuestionnaireState = {
   toolCallId: string;
   questions: AskQuestionnaireQuestion[];
   submitting: boolean;
+  /** 已经送达的题数：提交中途失败后重试从这一题继续，避免前几题的答案被错投到后面的题上。 */
+  answered?: number;
   error?: string;
 };
 
@@ -913,6 +916,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     sessionId: string; source: StreamEventSource;
     promise: Promise<EventStreamConnectionResult>; settled: boolean; recovering: boolean; cancel?: () => void;
   } | null>(null);
+  /**
+   * 看门狗重建过一次、但还没连上。重建失败（例如服务端正好在重启）后不能停在"没有流"：
+   * 页面可见时由同一个巡检继续重试，直到真的拿到 connected 才收起来。
+   */
+  const streamRepairRef = useRef(false);
   // 超限载荷不会因重连变小；发送失败清理也不能解除，只有离开/重新打开会话才重试。
   const eventStreamStartupFailureRef = useRef<{ sessionId: string; result: EventStreamConnectionResult } | null>(null);
   // 一次恢复跨越底层重连甚至来源重建；同一会话只维护一条可重试错误通知。
@@ -2323,6 +2331,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (event.type === "connected") {
             eventStreamRetryNoticeRef.current = null;
             terminalStartupFailure = false;
+            // 任何一次真正连上都算修好：看门狗的重建任务到此结束，之后按正常路径维护。
+            streamRepairRef.current = false;
             const connection = eventStreamConnectionRef.current;
             if (connection?.source === es) {
               connection.recovering = false;
@@ -2378,6 +2388,61 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     throw new EventStreamConnectionError(result.status, result.errorMessage, keepSubscription);
   }, [connectEvents]);
   ensureConnectedRef.current = ensureEventsConnected;
+
+  /** 断开并按新连接重来一次：服务端会为这条连接重放待处理的扩展弹窗与 ask 问卷。 */
+  const repairEventStream = useCallback((sid: string) => {
+    streamRepairRef.current = true;
+    closeEvents();
+    void connectEvents(sid).then((result) => {
+      // 连上了：标记由 connected 事件收起（这里也可能拿到握手期之后的旧结论）。
+      if (result.status === "connected") return;
+      // 已经被别的路径换掉（切会话、用户发送、又一次重建）或标记已收：不要动当前的引用。
+      if (sessionIdRef.current !== sid) return;
+      if (eventStreamConnectionRef.current?.source !== result.source) {
+        result.source.close();
+        return;
+      }
+      // 启动失败（含保留订阅的 retryable）：已经有提示与 broker 自己的重试，这里不再叠一层，
+      // 收起重修标记，免得它之后又把一次正常的空闲关闭当成"没修完"。
+      if (result.status === "startup_error") {
+        streamRepairRef.current = false;
+        return;
+      }
+      // 握手超时或流被判定关闭：`connectEvents` 只 resolve 不抛，source 会一直停在
+      // CONNECTING，broker 的静默巡检又只管 open 的上游 —— 不释放它就再也没有下一次机会，
+      // 页面会停在"收不到 ask 却也不重连"的状态里。释放后保留修复标记，下一轮巡检重建。
+      closeEvents();
+    }, (error: unknown) => {
+      // 抛错时 streamRepairRef 仍是 true，巡检会继续重试（服务端正好在重启也会自己好）。
+      console.error("重建静默的会话事件流失败", error);
+    });
+  }, [closeEvents, connectEvents]);
+
+  // believed-open 的流静默太久就重建：半开的 TCP、过期的 NAT 表项、被代理悄悄丢掉的连接都
+  // 不会报错，页面会一直以为还连着，于是漏掉扩展弹窗、ask 问卷与每题的后续请求（表现为
+  // "要点一下提交才超时、刷新一下才弹出来"）。重连本身就让服务端按连接重放待处理状态。
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const sid = sessionIdRef.current;
+      const source = eventSourceRef.current;
+      if (!sid) return;
+      const now = Date.now();
+      const verdict = streamWatchdogVerdict({
+        now,
+        readyState: source ? source.readyState : null,
+        lastActivityAt: source?.lastActivityAt ?? 0,
+        repairing: streamRepairRef.current,
+        visible: document.visibilityState === "visible",
+        online: navigator.onLine !== false,
+      });
+      if (verdict !== "repair") return;
+      if (source && source.readyState === STREAM_OPEN) {
+        console.warn("[pi-web] 会话事件流已静默，重建连接", { sessionId: sid, silentMs: now - source.lastActivityAt });
+      }
+      repairEventStream(sid);
+    }, EVENT_STREAM_STALE_CHECK_MS);
+    return () => clearInterval(timer);
+  }, [repairEventStream]);
 
   // The model and reasoning level a fresh composer's session started with, unless the user
   // picked others since `selectedModel` / `selectedThinkingLevel` were read.
@@ -2807,42 +2872,67 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const questionnaire = askQuestionnaireRef.current;
     // 没有可提交的问卷时什么都没发出去：调用方据此保留草稿。
     if (!questionnaire || answers.length !== questionnaire.questions.length) return false;
-    const markSubmitting = { ...questionnaire, submitting: true, error: undefined };
+    // 上一次提交可能已经送达前几题才失败：重试要从那一题继续，否则答案会整体前移。
+    let sent = Math.min(questionnaire.answered ?? 0, answers.length);
+    const markSubmitting = { ...questionnaire, submitting: true, error: undefined, answered: sent };
     askQuestionnaireRef.current = markSubmitting;
     setAskQuestionnaire(markSubmitting);
 
-    try {
-      for (let index = 0; index < answers.length; index++) {
-        const request = await takeAskQuestionnaireRequest();
-        const question = questionnaire.questions[index];
-        const answer = answers[index];
+    // 漏了一题的请求时先请服务端按连接重放一次待处理交互，再等一轮：事件流静默、订阅丢失、
+    // 页面没在监听都会让那一题的请求没送达（刷新后能立刻答上就是这个原因）。
+    const nextRequest = async (): Promise<ExtensionUiDialogRequest> => {
+      try {
+        return await takeAskQuestionnaireRequest();
+      } catch (error) {
+        const sid = sessionIdRef.current;
+        if (!sid || askQuestionnaireRef.current?.toolCallId !== questionnaire.toolCallId) throw error;
+        await sendAgentCommand(sid, { type: "replay_pending_ui" }).catch((failed: unknown) => {
+          console.error("请求重放待处理扩展 UI 失败:", failed);
+        });
+        return await takeAskQuestionnaireRequest();
+      }
+    };
+    const answerQuestion = async (index: number): Promise<void> => {
+      const request = await nextRequest();
+      const question = questionnaire.questions[index];
+      const answer = answers[index];
 
-        if (answer.kind === "custom") {
-          if (question.multiSelect) {
-            if (request.method !== "input") throw new Error("多选题请求类型无效");
-            await sendExtensionUiResponse(request, { value: answer.text });
-          } else {
-            if (request.method !== "select") throw new Error("自定义答案缺少选项请求");
-            const sentinel = request.options[request.options.length - 1];
-            await sendExtensionUiResponse(request, { value: sentinel });
-            const inputRequest = await takeAskQuestionnaireRequest();
-            if (inputRequest.method !== "input") throw new Error("自定义答案缺少输入请求");
-            await sendExtensionUiResponse(inputRequest, { value: answer.text });
-          }
-          continue;
-        }
-
+      if (answer.kind === "custom") {
         if (question.multiSelect) {
           if (request.method !== "input") throw new Error("多选题请求类型无效");
-          await sendExtensionUiResponse(request, {
-            value: answer.optionIndexes.map((value) => value + 1).join(","),
-          });
-        } else {
-          if (request.method !== "select") throw new Error("单选题请求类型无效");
-          const option = request.options[answer.optionIndexes[0]];
-          if (!option) throw new Error("未选择有效答案");
-          await sendExtensionUiResponse(request, { value: option });
+          await sendExtensionUiResponse(request, { value: answer.text });
+          return;
         }
+        if (request.method !== "select") throw new Error("自定义答案缺少选项请求");
+        const sentinel = request.options[request.options.length - 1];
+        await sendExtensionUiResponse(request, { value: sentinel });
+        const inputRequest = await nextRequest();
+        if (inputRequest.method !== "input") throw new Error("自定义答案缺少输入请求");
+        await sendExtensionUiResponse(inputRequest, { value: answer.text });
+        return;
+      }
+
+      if (question.multiSelect) {
+        if (request.method !== "input") throw new Error("多选题请求类型无效");
+        await sendExtensionUiResponse(request, {
+          value: answer.optionIndexes.map((value) => value + 1).join(","),
+        });
+        return;
+      }
+      if (request.method !== "select") throw new Error("单选题请求类型无效");
+      const option = request.options[answer.optionIndexes[0]];
+      if (!option) throw new Error("未选择有效答案");
+      await sendExtensionUiResponse(request, { value: option });
+    };
+
+    try {
+      for (let index = sent; index < answers.length; index++) {
+        await answerQuestion(index);
+        sent = index + 1;
+        // 题目一旦送达就记下来：留在卡片上的进度让失败后的重试知道从哪一题继续。
+        const progress = { ...questionnaire, submitting: true, answered: sent };
+        askQuestionnaireRef.current = progress;
+        setAskQuestionnaire(progress);
       }
       submittedAskToolCallIdsRef.current.add(questionnaire.toolCallId);
       clearAskQuestionnaire();
@@ -2855,6 +2945,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const failed = {
         ...questionnaire,
         submitting: false,
+        answered: sent,
         error: error instanceof Error ? error.message : String(error),
       };
       askQuestionnaireRef.current = failed;
@@ -2862,7 +2953,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       return false;
     }
   }, [clearAskQuestionnaire, sendExtensionUiResponse, takeAskQuestionnaireRequest]);
-
   const handleExtensionUiRequest = useCallback((request: ExtensionUiRequest) => {
     if (
       askQuestionnaireRef.current

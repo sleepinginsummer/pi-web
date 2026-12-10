@@ -32,6 +32,16 @@ const RETRY_MAX_MS = 15000;
 /** 端口存活探测间隔；关闭的端口会静默吞掉消息，只能靠应答确认它还活着。 */
 const PORT_LEASE_CHECK_MS = 20000;
 /**
+ * 上游存活探测：服务端每条长连接都按固定间隔发帧——会话流是 `{"type":"heartbeat"}` 数据帧、
+ * 通知流同样是数据帧、文件监听是 `ping` 命名事件，都是 30 秒。半开连接（休眠、掉过的 NAT
+ * 表项、代理悄悄丢掉的那条）不会报错，fetch 只是永远不再返回数据，所以只有"该来的帧没来"
+ * 才能发现它。2.5 个心跳没有任何帧就重建这条上游：与页面端文件监听的超时口径一致，
+ * 新连接还会让服务端按连接重放待处理问卷/审批，页面因此不必刷新。
+ */
+const UPSTREAM_HEARTBEAT_MS = 30000;
+const UPSTREAM_SILENT_MS = UPSTREAM_HEARTBEAT_MS * 2.5;
+const UPSTREAM_SILENT_CHECK_MS = 20000;
+/**
  * 同源上游总额度。浏览器对同一源只给 6 条连接，这里必须给普通请求留余量，
  * 否则"合并事件流"只是把每窗口 2 条换成"每个 URL 1 条"，仍会占满。
  */
@@ -114,10 +124,12 @@ const PRIORITY_CRITICAL = 0;
  * url -> {
  *   url, subscribers: Set<port>, controller, retryTimer, retryMs,
  *   phase: "connecting" | "open" | "retrying" | "closed",
- *   connectedFrame,
+ *   connectedFrame, lastFrameAt,
  * }
  * 就绪缓存只在 phase === "open" 时有效：断流与退避期间必须清掉，
  * 否则新订阅者会拿到过期的 attached/connected，以为连接已恢复。
+ * lastFrameAt 是这条连接最后一次收到帧的时刻（任何帧，含心跳）：
+ * 判断"连接还在但已经没数据了"只能靠它，半开的 TCP 不会报错。
  */
 const upstreams = new Map();
 /** port -> { awaitingPong }：上一轮 ping 没有应答的端口在下一次巡检时被回收。 */
@@ -149,6 +161,8 @@ function eachSubscriber(state, send) {
 
 function deliver(state, frame) {
   if (!isCurrent(state)) return;
+  // 任何帧（正文、工具进度、心跳）都证明这条连接还活着；静默看门狗只认这个时间。
+  state.lastFrameAt = Date.now();
   // 每帧只解析一次控制类型，普通工具/正文大载荷不重复 JSON.parse。
   const connectionState = classifyConnectionFrame(frame);
   if (connectionState === "ready") {
@@ -240,6 +254,8 @@ async function connectUpstream(state) {
 
     // HTTP 200 只是传输打开；只有 connected 才能重置启动失败的退避。
     setPhase(state, "open");
+    // 新连接的静默计时从现在开始：能收到帧就由 deliver 续上。
+    state.lastFrameAt = Date.now();
     // 新连接意味着服务端会再按连接重放一次待处理状态：现有订阅者不需要额外补，
     // 这条连接之后接入的窗口才需要自己请求重放。
     state.replayed = false;
@@ -352,6 +368,8 @@ function attachUpstream(port, url, priority) {
       phase: "connecting",
       connectedFrame: null,
       replayed: false,
+      // 连接建立后由 deliver 每次收到帧时续上；open 之前不参与静默判断。
+      lastFrameAt: Date.now(),
       priority,
       grantedAt: Date.now(),
     };
@@ -374,6 +392,39 @@ function leaseSweep() {
 }
 
 setInterval(leaseSweep, PORT_LEASE_CHECK_MS);
+
+/**
+ * 静默上游的重建：整条连接一个帧都没有（含心跳）就结束它并按原样重新订阅，新连接会让服务端
+ * 按连接重放待处理问卷与审批，页面因此不必刷新。
+ *
+ * 不能只 abort 再 connectUpstream：旧读取循环的 catch 会把这次中止当成断流，接着
+ * scheduleRetry 与新连接互相踩。这里沿用 pauseUpstream 的做法——先让旧 state 失效
+ * （isCurrent 变假，读取循环自行退出），再由 subscribe 建一条新上游。
+ */
+function restartSilentUpstream(state) {
+  if (!isCurrent(state)) return;
+  const { url, priority } = state;
+  const ports = [...state.subscribers];
+  // 页面据此把这条流当"重连中"，而不是以为还连着。
+  eachSubscriber(state, { type: "error", url });
+  // 订阅注册表也要清掉：subscribe 对"已附着的重申"是幂等的，不清就再也建不起新上游。
+  for (const port of ports) subscriptions.get(port)?.delete(url);
+  dropUpstream(state);
+  for (const port of ports) subscribe(port, url, priority);
+}
+
+/** 已 open 却长时间没有任何帧的上游：半开的 TCP、过期的 NAT 表项、被代理丢掉的连接都长这样。 */
+function sweepSilentUpstreams() {
+  const now = Date.now();
+  for (const state of [...upstreams.values()]) {
+    // connecting/retrying 由退避自己接管，closed 已经不在表里。
+    if (state.phase !== "open") continue;
+    if (now - state.lastFrameAt <= UPSTREAM_SILENT_MS) continue;
+    restartSilentUpstream(state);
+  }
+}
+
+setInterval(sweepSilentUpstreams, UPSTREAM_SILENT_CHECK_MS);
 
 function subscribe(port, url, priority) {
   portLeases.set(port, portLeases.get(port) ?? { awaitingPong: false });
@@ -484,6 +535,8 @@ self.__piWebBrokerSubscriptions = (portIndex) => [...subscriptions.values()][por
 self.__piWebBrokerLimit = () => MAX_UPSTREAMS - grantedReservations();
 self.__piWebBrokerLeaseIds = () => allLeases().map((lease) => lease.id);
 self.__piWebBrokerReserved = () => grantedReservations();
+// 静默上游巡检平时由 20 秒的定时器触发；测试自己决定何时跑一次，不必真等 75 秒。
+self.__piWebBrokerSweepSilent = () => sweepSilentUpstreams();
 
 self.onconnect = (event) => {
   const port = event.ports[0];

@@ -37,7 +37,7 @@ test("并发初始化复用 SSE，断线和显式关闭后重新建立连接", a
     "eventStreamRetryNoticeRef", "createNoticeId",
     "reportConnectionOutcome",
     "EVENT_STREAM_CONNECT_TIMEOUT_MS", "fetchRuntimeState", "applyRuntimeState", "beginRuntimeRead", "applyRuntimeSnapshot",
-    "sessionIdRef", "handleAgentEventRef", "agentRunningRef", "addNotice", "translateRef",
+    "sessionIdRef", "streamRepairRef", "handleAgentEventRef", "agentRunningRef", "addNotice", "translateRef",
     `${compiled}\nreturn connectEvents;`,
   )(
     (callback) => callback, FakeEventSource, (url) => new FakeEventSource(url),
@@ -49,7 +49,7 @@ test("并发初始化复用 SSE，断线和显式关闭后重新建立连接", a
     // 建连补读走统一坐标：这里只需要它被调用，投影本身由 applyRuntimeSnapshot 覆盖。
     () => ({ seq: 1, queueGeneration: 0, compactionEpoch: 0, thinkingRevision: 0 }),
     () => {},
-    { current: "session-1" }, { current: null }, { current: false },
+    { current: "session-1" }, { current: false }, { current: null }, { current: false },
     // 启动失败的提示与文案只影响界面，这里只保证它们可被调用。
     () => {}, { current: (key) => key },
   );

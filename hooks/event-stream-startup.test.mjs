@@ -39,6 +39,8 @@ function setup(t) {
     reportConnectionOutcome() {},
     setTimeout, clearTimeout, AbortController, console,
     eventSourceRef: { current: null }, eventStreamConnectionRef: { current: null },
+    // 建连成功要收起看门狗的重建标记（见 useAgentSession 的 streamRepairRef）。
+    streamRepairRef: { current: false },
     eventStreamStartupFailureRef: { current: null }, sessionIdRef: { current: "a" },
     eventStreamRetryNoticeRef: { current: null },
     agentRunningRef: { current: true }, handleAgentEventRef: { current: event => received.push(event) },

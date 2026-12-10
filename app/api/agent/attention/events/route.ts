@@ -19,7 +19,9 @@ export async function GET(req: Request) {
       });
       const heartbeat = setInterval(() => {
         try {
-          controller.enqueue(encoder.encode(":\n\n"));
+          // 数据帧而不是 SSE 注释：注释到不了 EventSource，也到不了 SharedWorker 里的
+          // broker——那里只有"收到过帧"才算这条上游还活着。
+          encode({ type: "heartbeat" });
         } catch {
           // 客户端断开后由 abort 清理定时器。
         }

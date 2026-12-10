@@ -456,11 +456,62 @@ test("buffers multi-question ask answers until final submission", () => {
   assert.match(eventSource, /name === "ask_user_question"[\s\S]*?parseAskQuestionnaire\(event\.args\)/);
   assert.match(eventSource, /!submittedAskToolCallIdsRef\.current\.has\(id\)/);
   assert.match(questionnaireSource, /submittedAskToolCallIdsRef\.current\.add\(questionnaire\.toolCallId\)/);
-  assert.match(questionnaireSource, /for \(let index = 0; index < answers\.length; index\+\+\)/);
+  assert.match(questionnaireSource, /let sent = Math\.min\(questionnaire\.answered \?\? 0, answers\.length\)/);
+  assert.match(questionnaireSource, /for \(let index = sent; index < answers\.length; index\+\+\)/);
   assert.match(questionnaireSource, /await takeAskQuestionnaireRequest\(\)/);
   assert.match(questionnaireSource, /answer\.optionIndexes\.map\(\(value\) => value \+ 1\)\.join\(","\)/);
   assert.match(questionnaireSource, /const sentinel = request\.options\[request\.options\.length - 1\]/);
   assert.match(questionnaireSource, /clearAskQuestionnaire\(\)/);
+});
+
+test("漏掉一题的 ask 请求先请服务端重放，再等一轮", () => {
+  const questionnaireSource = source.slice(
+    source.indexOf("const submitAskQuestionnaire"),
+    source.indexOf("const handleExtensionUiRequest"),
+  );
+  // 事件流静默/订阅丢失时那一题的请求根本没到页面：先按连接重放一次待处理交互，再等一轮，
+  // 用户不必刷新页面重新点。
+  assert.match(questionnaireSource, /type: "replay_pending_ui"/);
+  assert.match(questionnaireSource, /replay_pending_ui[\s\S]*?return await takeAskQuestionnaireRequest\(\)/);
+  // 已经送达的题不能再答一遍，否则答案会整体前移。
+  assert.match(questionnaireSource, /answered: sent/);
+  assert.match(questionnaireSource, /const progress = \{ \.\.\.questionnaire, submitting: true, answered: sent \}/);
+});
+
+test("事件流巡检把存活判定交给 lib/stream-watchdog，并把重建标记接上", () => {
+  // 判定本身（阈值、握手中、没有流、前后台）由 lib/stream-watchdog.test.mjs 的行为用例覆盖；
+  // 这里钉住接线：巡检必须把当前 source 的就绪状态、最近活动时间与修复标记一起喂给判定。
+  assert.match(source, /import \{[^}]*streamWatchdogVerdict[^}]*\} from "@\/lib\/stream-watchdog"/);
+  const watchdog = source.slice(
+    source.indexOf("const timer = setInterval(() => {"),
+    source.indexOf("}, EVENT_STREAM_STALE_CHECK_MS)"),
+  );
+  assert.match(watchdog, /streamWatchdogVerdict\(\{/);
+  assert.match(watchdog, /readyState: source \? source\.readyState : null/);
+  assert.match(watchdog, /lastActivityAt: source\?\.lastActivityAt \?\? 0/);
+  assert.match(watchdog, /repairing: streamRepairRef\.current/, "没修完的重建要交给判定，否则修不好就再也不重试");
+  assert.match(watchdog, /visible: document\.visibilityState === "visible",\s*\n\s*online: navigator\.onLine !== false/);
+  assert.match(watchdog, /if \(verdict !== "repair"\) return;/);
+  assert.match(watchdog, /repairEventStream\(sid\)/);
+});
+
+test("重建会把失败的重建结果收尾，别停在挂起的握手或没有流的状态", () => {
+  const repair = source.slice(
+    source.indexOf("const repairEventStream = useCallback"),
+    source.indexOf("// believed-open 的流静默太久就重建"),
+  );
+  assert.match(repair, /streamRepairRef\.current = true/);
+  assert.match(repair, /closeEvents\(\)[\s\S]*?connectEvents\(sid\)\.then/, "断开后必须真的重连，才能拿到服务端按连接的重放");
+  // connectEvents 的握手超时只 resolve 不抛：必须看结果，否则 source 会一直停在 CONNECTING。
+  assert.match(repair, /if \(result\.status === "connected"\) return;/);
+  assert.match(repair, /startup_error[\s\S]*?streamRepairRef\.current = false;/);
+  assert.match(
+    repair,
+    /if \(result\.status === "startup_error"\)[\s\S]*?closeEvents\(\);/,
+    "超时/关闭的结果要释放当前 source，下一轮巡检才重建",
+  );
+  // 真正连上才算修好，否则巡检会一直以为还在修。
+  assert.match(source, /streamRepairRef\.current = false;/);
 });
 
 test("completed ask requests do not close a questionnaire while it is submitting", () => {

@@ -98,7 +98,7 @@ test("the draft is dropped only after the server took the answer", () => {
   // 取消是明确的放弃：立刻删。
   assert.match(questionnaireSource, /const cancel = \(\) => \{\s*dropAskDraft\(questionnaire\.toolCallId\);/);
   // 提交回调要真的给出成功与否。
-  assert.match(agentSessionSource, /return false;\s*\n\s*const markSubmitting/);
+  assert.match(agentSessionSource, /return false;[\s\S]{0,300}?const markSubmitting/);
   assert.match(agentSessionSource, /return true;\s*\n\s*\} catch \(error\) \{/);
   assert.match(agentSessionSource, /setAskQuestionnaire\(failed\);\s*\n\s*return false;/);
 

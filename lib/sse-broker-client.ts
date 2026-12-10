@@ -28,6 +28,12 @@ export const STREAM_CLOSED = 2;
 export interface StreamEventSource {
   readonly readyState: number;
   readonly transport?: "broker" | "direct" | "closed";
+  /**
+   * 这条流最后一次证明自己活着的时刻（ms 时间戳；0 = 还没有过）。就绪帧与任何数据都算：
+   * 服务端每条长连接都按固定间隔发心跳，所以"believed open 却很久没有活动"就说明这条流
+   * 已经半开或订阅丢了，调用方据此断开重连（重连会让服务端按连接重放待处理状态）。
+   */
+  readonly lastActivityAt: number;
   onopen: ((event: Event) => void) | null;
   /** 后接入共享上游时需要自行补一次服务端状态重放（待处理问卷/审批）。 */
   onNeedsReplay?: ((url: string) => void) | null;
@@ -229,6 +235,9 @@ function buildStreamSource(url: string, priority: StreamPriority): { source: Str
   let closed = false;
   let direct: EventSource | null = null;
   let subscribed = false;
+  // 最近一次收到就绪帧或数据（含心跳）的时刻：调用方据此判断这条流是否已经静默。
+  // 从建立这一刻开始算，之后由就绪帧、数据与心跳续上。
+  let lastActivityAt = Date.now();
   // 传输所有权：同一时刻只允许一种来源投递事件，避免回退后 broker 与直连各投一份。
   let transport: "broker" | "direct" | "closed" = "broker";
   const namedListeners = new Map<string, Set<(event: MessageEvent) => void>>();
@@ -244,6 +253,7 @@ function buildStreamSource(url: string, priority: StreamPriority): { source: Str
       return direct ? direct.readyState : readyState;
     },
     get transport() { return transport; },
+    get lastActivityAt() { return lastActivityAt; },
     onopen: null,
     onmessage: null,
     onerror: null,
@@ -279,6 +289,8 @@ function buildStreamSource(url: string, priority: StreamPriority): { source: Str
     priority,
     dispatch(message) {
       if (closed || transport !== "broker") return;
+      // 就绪帧与数据都算"这条流还活着"：心跳也是数据，静默只能靠它发现。
+      if (message.type === "attached" || message.type === "event") lastActivityAt = Date.now();
       if (message.type === "attached") {
         const wasConnecting = readyState === STREAM_CONNECTING;
         openIfNeeded();
@@ -338,12 +350,18 @@ function buildStreamSource(url: string, priority: StreamPriority): { source: Str
     // 直连是独立连接，服务端会自己重放待处理状态，不需要补。
     source.onNeedsReplay = null;
     direct = new EventSource(url);
-    direct.onopen = (event) => source.onopen?.(event);
+    direct.onopen = (event) => {
+      lastActivityAt = Date.now();
+      source.onopen?.(event);
+    };
     // 直连失败不再是"重连中"：与 EventSource 语义一致地进入 CLOSED，由调用方决定是否重试。
     direct.onerror = (event) => {
       source.onerror?.(event);
     };
-    direct.onmessage = (event) => source.onmessage?.(event);
+    direct.onmessage = (event) => {
+      lastActivityAt = Date.now();
+      source.onmessage?.(event);
+    };
     for (const [type, listeners] of namedListeners) {
       for (const listener of [...listeners]) direct.addEventListener(type, listener);
     }
