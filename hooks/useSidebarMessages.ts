@@ -5,7 +5,7 @@ import type { SessionInfo } from "@/lib/types";
 import type { RunningSessionTransitionEvent } from "@/hooks/useRunningSessionTransitions";
 import { subscribeAttentionEvents } from "@/lib/attention-events";
 import { isPageAttended, subscribePageAttention } from "@/lib/user-attention";
-import { loadSidebarMessages, markReceiptsRead, markSessionsRead, mergeSidebarMessages, saveSidebarMessages, trimSidebarMessages, type SidebarMessage, type SidebarMessageBucket } from "@/lib/sidebar-messages";
+import { dropPlainTeamMemberMessages, loadSidebarMessages, markReceiptsRead, markSessionsRead, mergeSidebarMessages, saveSidebarMessages, sessionIdsToMarkRead, trimSidebarMessages, type SidebarMessage, type SidebarMessageBucket } from "@/lib/sidebar-messages";
 
 /**
  * 侧栏「消息」的数据层：把未读、等你回答、完成、Leader 主动通知都落成事件记录。
@@ -40,6 +40,7 @@ export function useSidebarMessages({
   completedTransitions,
   teamMemberSessionIds,
   leaderSessionIds,
+  teamsReady,
   selectedSessionId,
   readAt,
   resolveBucket,
@@ -54,6 +55,8 @@ export function useSidebarMessages({
   completedTransitions: RunningSessionTransitionEvent | null;
   teamMemberSessionIds: ReadonlySet<string>;
   leaderSessionIds: ReadonlySet<string>;
+  /** 团队名单已经取回来（首帧是空的，不能拿空名单当「谁的团队都不是」）。 */
+  teamsReady: boolean;
   /** 当前打开的会话：已经打开过的消息算看过，不必再点一次。 */
   selectedSessionId: string | null;
   /** 服务端记下的每个会话最近一次被看的时间：别的页面/设备看过也算看过。 */
@@ -76,6 +79,9 @@ export function useSidebarMessages({
   describeRef.current = describeSession;
   teamMemberIdsRef.current = teamMemberSessionIds;
   leaderIdsRef.current = leaderSessionIds;
+  // 「已读」除了改本地记录，还要清服务端的未读标记；拿最新列表算要清哪些会话。
+  const messagesRef = useRef<SidebarMessage[]>(messages);
+  messagesRef.current = messages;
 
   useEffect(() => {
     setMessages(loadSidebarMessages());
@@ -150,6 +156,9 @@ export function useSidebarMessages({
   // 团队里只有 Leader 的动静进消息，普通成员跑完不加红点（ask 不受这条限制，见上一段）。
   const unreadSinceRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
+    // 团队名单还没回来时不下结论：空名单会让普通成员看起来「不是团队的人」，
+    // 于是误建一条记录。名单到达会重新触发本 effect，未读是当前状态，不会漏。
+    if (!teamsReady) return;
     const now = getServerNow();
     const since = unreadSinceRef.current;
     const fresh: SidebarMessage[] = [];
@@ -175,12 +184,15 @@ export function useSidebarMessages({
       if (!unreadSessionIds.has(sessionId)) since.delete(sessionId);
     }
     addMessages(fresh);
-  }, [addMessages, describe, getServerNow, getUnreadMarkTime, unreadSessionIds]);
+  }, [addMessages, describe, getServerNow, getUnreadMarkTime, teamsReady, unreadSessionIds]);
 
   // 完成：一次性 transition 本身就是事件；团队的普通成员跑完不进消息（只有 Leader 的完成计入）。
   const handledTransitionRef = useRef(0);
   useEffect(() => {
     if (!completedTransitions) return;
+    // 名单没就绪就先不消费：revision 不推进，名单到达后这一轮还能记下来
+    // （错过「已完成」标签也会以未读记录出现，总比记到普通成员头上好）。
+    if (!teamsReady) return;
     if (completedTransitions.revision === handledTransitionRef.current) return;
     handledTransitionRef.current = completedTransitions.revision;
     const now = getServerNow();
@@ -201,7 +213,17 @@ export function useSidebarMessages({
       });
     }
     addMessages(fresh);
-  }, [addMessages, completedTransitions, describe, getServerNow, getUnreadMarkTime]);
+  }, [addMessages, completedTransitions, describe, getServerNow, getUnreadMarkTime, teamsReady]);
+
+  // 名单到齐后把误建的记录清掉：以前按「不在名单里」建的普通成员 unread/done 记录
+  // 会一直留在列表里（也一直占着红点），这里按当前名单回收。「等你回答」不动。
+  useEffect(() => {
+    if (!teamsReady) return;
+    setMessages((current) => dropPlainTeamMemberMessages(
+      current,
+      (sessionId) => teamMemberSessionIds.has(sessionId) && !leaderSessionIds.has(sessionId),
+    ));
+  }, [teamsReady, teamMemberSessionIds, leaderSessionIds]);
 
   // Leader 主动通知（team_notify_user → publishUserNotificationEvent）：不等后台运行结束也要进消息列表。
   useEffect(() => {
@@ -222,17 +244,35 @@ export function useSidebarMessages({
     });
   }, [addMessages, getServerNow]);
 
+  // 本地置读只改了浏览器里的记录。会话行那个未读蓝点、红点计数都看服务端的未读标记，
+  // 所以「已读」还要给每个涉及的会话发一次回执（POST /api/sessions/:id/read），
+  // 否则点了「全部已读」记录变灰、标记还在，看起来像没生效。
+  const sendReadReceipt = useCallback((sessionId: string) => {
+    // 已归档/删除的会话还在列表里留一行（灰掉），但会话文件没了，发回执只会 404。
+    if (!sessionByIdRef.current.has(sessionId)) return;
+    void fetch(`/api/sessions/${encodeURIComponent(sessionId)}/read`, { method: "POST" })
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      })
+      .catch((error: unknown) => {
+        // 失败不回滚本地状态：下次点「已读」会再发一次，标记最多晚一点清掉。
+        console.error("[pi-web] 标记会话已读失败", { sessionId, error });
+      });
+  }, []);
+
   const markRead = useCallback((ids: readonly string[]) => {
     if (ids.length === 0) return;
+    for (const sessionId of sessionIdsToMarkRead(messagesRef.current, ids)) sendReadReceipt(sessionId);
     const target = new Set(ids);
     setMessages((current) => trimSidebarMessages(current.map((message) => (
       target.has(message.id) ? { ...message, read: true } : message
     ))));
-  }, []);
+  }, [sendReadReceipt]);
 
   const markAllRead = useCallback(() => {
+    for (const sessionId of sessionIdsToMarkRead(messagesRef.current)) sendReadReceipt(sessionId);
     setMessages((current) => trimSidebarMessages(current.map((message) => ({ ...message, read: true }))));
-  }, []);
+  }, [sendReadReceipt]);
 
   const remove = useCallback((ids: readonly string[]) => {
     if (ids.length === 0) return;

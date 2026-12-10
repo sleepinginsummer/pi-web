@@ -785,6 +785,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     completedTransitions: runningSessionTransitions,
     teamMemberSessionIds,
     leaderSessionIds,
+    teamsReady: teamsData !== null,
     selectedSessionId,
     readAt,
     getServerNow,

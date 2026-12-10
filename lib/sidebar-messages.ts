@@ -138,3 +138,33 @@ export function markReceiptsRead(
   });
   return changed ? trimSidebarMessages(next) : messages as SidebarMessage[];
 }
+
+/**
+ * 团队里只有 Leader 的未读/完成进消息列表，普通成员跑完不计；「等你回答」任何成员都算。
+ * 这条判断依赖异步取回的团队名单：首帧名单还是空的，按「不在名单里 = 不是成员」就会
+ * 把普通成员的未读记录建出来（等名单到齐也不会自己消失）。所以调用方要在名单就绪前
+ * 不建 unread/done 记录，并用这个函数把已经误建的清掉。
+ */
+export function dropPlainTeamMemberMessages(
+  messages: readonly SidebarMessage[],
+  isPlainTeamMember: (sessionId: string) => boolean,
+): SidebarMessage[] {
+  // 只回收「未读」和「完成」两类：ask 任何成员都算，notify 是 Leader 主动汇报，两者都不该按角色丢。
+  const kept = messages.filter((message) => (
+    (message.kind !== "unread" && message.kind !== "done") || !isPlainTeamMember(message.sessionId)
+  ));
+  return kept.length === messages.length ? (messages as SidebarMessage[]) : kept;
+}
+
+/** 「全部已读」要把哪些会话的服务端未读标记一起清掉：涉及到的会话去重。 */
+export function sessionIdsToMarkRead(
+  messages: readonly SidebarMessage[],
+  ids?: readonly string[],
+): string[] {
+  const only = ids ? new Set(ids) : null;
+  const sessionIds = new Set<string>();
+  for (const message of messages) {
+    if (!message.read && (!only || only.has(message.id))) sessionIds.add(message.sessionId);
+  }
+  return [...sessionIds];
+}

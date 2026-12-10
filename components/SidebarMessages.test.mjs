@@ -67,3 +67,21 @@ test("消息时间用服务端时钟，完成消息按服务端记录的完成�
   assert.match(hookSource, /createdAt: getUnreadMarkTime\(sessionId\) \|\| now,/);
   assert.doesNotMatch(hookSource, /createdAt: Date\.now\(\)/);
 });
+
+test("团队名单没就绪前不建消息行，到齐后回收误建的普通成员记录", () => {
+  assert.match(hookSource, /teamsReady: boolean;/);
+  // 未读与完成两个 effect 都要先看名单是否就绪，否则空名单会把普通成员当成普通会话。
+  assert.match(hookSource, /if \(!teamsReady\) return;\n {4}const now = getServerNow\(\);/);
+  assert.match(hookSource, /if \(!teamsReady\) return;\n {4}if \(completedTransitions\.revision === handledTransitionRef\.current\) return;/);
+  assert.match(hookSource, /dropPlainTeamMemberMessages\(/);
+  assert.match(hookSource, /teamMemberSessionIds\.has\(sessionId\) && !leaderSessionIds\.has\(sessionId\)/);
+});
+
+test("「全部已读」同时清服务端未读标记，不再只是本地置灰", () => {
+  assert.match(hookSource, /const sendReadReceipt = useCallback\(\(sessionId: string\) => \{/);
+  assert.match(hookSource, /fetch\(`\/api\/sessions\/\$\{encodeURIComponent\(sessionId\)\}\/read`, \{ method: "POST" \}\)/);
+  assert.match(hookSource, /for \(const sessionId of sessionIdsToMarkRead\(messagesRef\.current, ids\)\) sendReadReceipt\(sessionId\);/);
+  assert.match(hookSource, /for \(const sessionId of sessionIdsToMarkRead\(messagesRef\.current\)\) sendReadReceipt\(sessionId\);/);
+  // 回执失败不能让按钮看起来没反应：本地状态照旧置读，下次点还会再发。
+  assert.match(hookSource, /失败不回滚本地状态/);
+});
