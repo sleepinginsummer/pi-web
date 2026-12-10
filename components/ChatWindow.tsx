@@ -2019,21 +2019,18 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       continue;
                     }
                     if (isHiddenCustomMessage(processMessage)) continue;
-                    if (bucketDescriptors.length === 0) bucketRangeStart = processIdx;
-                    bucketRangeEnd = processIdx;
-                    bucketReveal ||= Boolean(pendingSearchScroll && pendingSearchScroll.entryId === entryIds[processIdx]);
-                    bucketMessageCount += 1;
-                    bucketDescriptors.push({ kind: "plain", index: processIdx });
+                    // 可见的自定义消息（任务回报、扩展通知）是扩展说给用户的话，不属于过程细节：
+                    // 直接按原位置渲染，折进折叠段用户就看不到了。
+                    flushBucket();
+                    segments.push({ kind: "solo", keySuffix: `s${segmentSeq++}`, index: processIdx });
                     continue;
                   }
                   if (processMessage.role !== "assistant") {
-                    // `!` 命令执行也是过程内容，折叠进这一段；工具结果不单独渲染——它的输出
-                    // 已经并入对应工具调用卡片，再渲染一遍会出现两份结果。
+                    // 用户手动执行的 `!` 命令直接可见（与侧聊分隔线同理）：它是一次真实操作，
+                    // 折进过程详情就看不见了。工具结果不单独渲染——输出已经并入对应工具调用卡片。
                     if (processMessage.role === "bashExecution") {
-                      if (bucketDescriptors.length === 0) bucketRangeStart = processIdx;
-                      bucketRangeEnd = processIdx;
-                      bucketMessageCount += 1;
-                      bucketDescriptors.push({ kind: "plain", index: processIdx });
+                      flushBucket();
+                      segments.push({ kind: "solo", keySuffix: `s${segmentSeq++}`, index: processIdx });
                     }
                     continue;
                   }

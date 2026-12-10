@@ -345,6 +345,24 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     saveSidebarRailView(railView);
   }, [railView]);
   const [explorerOpen, setExplorerOpen] = useState(false);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const explorerSectionRef = useRef<HTMLDivElement>(null);
+  // 展开的文件浏览器是浮在列表上的（不把列表顶上去），所以被它盖住的底部会话行原本点不到。
+  // 这里把浮层实际高度写成 CSS 变量，列表在底部留出等高的滚动余量：容器高度和位置不变，
+  // 最后几行能滚到浮层上方再点。收起时变量归零。
+  useEffect(() => {
+    const shell = shellRef.current;
+    const explorer = explorerSectionRef.current;
+    if (!shell || !explorer) return;
+    const apply = () => {
+      const barHeight = Number.parseFloat(getComputedStyle(shell).getPropertyValue("--explorer-bar-height")) || 34;
+      shell.style.setProperty("--explorer-float-padding", `${Math.max(0, explorer.offsetHeight - barHeight)}px`);
+    };
+    apply();
+    const observer = new ResizeObserver(apply);
+    observer.observe(explorer);
+    return () => observer.disconnect();
+  }, [explorerOpen, railView, selectedCwdProp, selectedCwd]);
   const [explorerKey, setExplorerKey] = useState(0);
   const [explorerUploadBusy, setExplorerUploadBusy] = useState(false);
   const [fileSearchOpen, setFileSearchOpen] = useState(false);
@@ -912,7 +930,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   }, [allSessions, commitCustomPath, loadSessions, onSessionDeleted, projectPendingRemoval, projectRemovalBusy, removeProject, removeSessions, selectedProject, visibleProjects]);
 
   return (
-    <div className="sidebar-shell">
+    <div className="sidebar-shell" ref={shellRef}>
       {!isMobile && (
         <SidebarRail
           view={railView}
@@ -1093,7 +1111,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
         className="sidebar-session-list-wrap"
         style={{ flex: "1 1 auto", minHeight: 0 }}
       >
-      <div data-session-scroll ref={listScrollRef} className="scrollbar-subtle" style={{ flex: "1 1 0", overflowY: "auto", padding: "0 0 12px", minHeight: 0 }}>
+      <div data-session-scroll ref={listScrollRef} className="scrollbar-subtle" style={{ flex: "1 1 0", overflowY: "auto", padding: "0 0 calc(12px + var(--explorer-float-padding, 0px))", minHeight: 0 }}>
         {loading && (
           <div style={{ padding: "16px 14px", color: "var(--text-muted)", fontSize: 12 }}>
             {t("sidebar.loading")}
@@ -1309,6 +1327,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
       {/* File Explorer section：消息视图是全局通知，不显示文件 dock */}
       {railView !== "messages" && (selectedCwdProp || selectedCwd) && (
         <div
+          ref={explorerSectionRef}
           className={`sidebar-explorer-section${explorerOpen ? " is-open" : ""}`}
         >
           <div className="sidebar-explorer-header">
