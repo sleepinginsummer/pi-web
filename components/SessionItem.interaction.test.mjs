@@ -60,7 +60,9 @@ test("桌面操作层垂直居中且悬浮前后几何稳定", () => {
   assert.equal(document.querySelector("[data-session-actions]"), slot);
   assert.equal(`${slot.style.top}|${slot.style.right}|${slot.style.width}|${slot.style.height}|${slot.style.transform}`, stableGeometry);
   assert.equal(slot.querySelectorAll("button").length, 3);
-  assert.equal(slot.style.pointerEvents, "auto");
+  // 容器只做底衬：命中交给按钮，否则 hover 时它会把标题右半边一起吃掉。
+  assert.equal(slot.style.pointerEvents, "none");
+  assert.equal(slot.querySelector("button").style.pointerEvents, "auto");
   assert.ok(row.querySelector("[data-session-pin-marker]"));
 
   fireEvent.mouseLeave(row);
