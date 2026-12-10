@@ -9,8 +9,11 @@ const source = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf
 test("顶栏刷新登记的是读完再收回历史窗口的那条", () => {
   assert.match(
     source,
-    /const refreshSessionView = useCallback\(async \(\) => \{\s*if \(await refreshSession\(\)\) \{\s*setRenderWindow\(\{ key: renderWindowKey, count: VISIBLE_PAGE_SIZE, offset: 0 \}\);\s*\}\s*\}, \[refreshSession, renderWindowKey\]\);/,
+    /const refreshSessionView = useCallback\(async \(\): Promise<boolean> => \{\s*const reloaded = await refreshSession\(\);\s*if \(reloaded\) setRenderWindow\(\{ key: renderWindowKey, count: VISIBLE_PAGE_SIZE, offset: 0 \}\);\s*return reloaded;\s*\}, \[refreshSession, renderWindowKey\]\);/,
   );
+  // 结果要原样交回顶栏：只有真的重开过整页才该显示完成对勾（返回 false 或抛错都不给）。
+  assert.match(source, /const reloaded = await refreshSession\(\);/);
+  assert.match(source, /return reloaded;/);
   assert.match(source, /onSessionRefreshChange\?\.\(refreshSessionView\)/);
   // 直接登记 refreshSession 就会漏掉这一层。
   assert.doesNotMatch(source, /onSessionRefreshChange\?\.\(refreshSession\)/);

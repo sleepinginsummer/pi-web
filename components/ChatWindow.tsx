@@ -117,8 +117,8 @@ interface Props {
   onSystemPromptChange?: (prompt: string | null) => void;
   onSystemPromptLoaderChange?: (loader: (() => Promise<void>) | null) => void;
   onToolsLoaderChange?: (loader: (() => Promise<ToolEntry[]>) | null) => void;
-  /** 顶栏「刷新」用的会话重读：读到没有新内容（或读完）才 resolve。 */
-  onSessionRefreshChange?: (refresh: (() => Promise<void>) | null) => void;
+  /** 顶栏「刷新」用的会话重读：resolve 时回答整页是否真的重读过（顶栏据此决定要不要显示完成对勾）。 */
+  onSessionRefreshChange?: (refresh: (() => Promise<boolean>) | null) => void;
   onShadowMindControlChange?: (control: ShadowSessionControl) => void;
   /** Registers the debug panel's read-only reader of this chat's stream and lease. */
   onDebugSnapshotReaderChange?: (reader: (() => DebugClientSession) | null) => void;
@@ -651,11 +651,12 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
    * 把历史窗口收回默认页数，让挂载的节点按新快照重建；否则翻出来的几百条会继续挂在
    * 旧窗口里，看起来还是只补了尾部。切走再回来是重新挂载，这个窗口天然从默认值开始。
    * 只有真的重开了整页才收回（运行中那次只补读，缩窗口会把正在看的位置甩回末尾）。
+   * 是否重开过要原样交回顶栏：它是唯一能判断「该不该显示完成对勾」的依据。
    */
-  const refreshSessionView = useCallback(async () => {
-    if (await refreshSession()) {
-      setRenderWindow({ key: renderWindowKey, count: VISIBLE_PAGE_SIZE, offset: 0 });
-    }
+  const refreshSessionView = useCallback(async (): Promise<boolean> => {
+    const reloaded = await refreshSession();
+    if (reloaded) setRenderWindow({ key: renderWindowKey, count: VISIBLE_PAGE_SIZE, offset: 0 });
+    return reloaded;
   }, [refreshSession, renderWindowKey]);
   // 这条读取要登记到 ChatWindow 之外：卸载时收回，别让顶栏按钮点到旧实例。
   useEffect(() => {

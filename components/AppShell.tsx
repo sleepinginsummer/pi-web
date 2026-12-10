@@ -547,12 +547,14 @@ export function AppShell() {
     debugSnapshotReaderRef.current = reader;
   }, []);
   // 顶栏「刷新」：读取入口登记在 CHAT 子树里，顶栏从这里取——它和回到前台是同一条补读。
-  const sessionRefreshRef = useRef<(() => Promise<void>) | null>(null);
-  const handleSessionRefreshChange = useCallback((refresh: (() => Promise<void>) | null) => {
+  const sessionRefreshRef = useRef<(() => Promise<boolean>) | null>(null);
+  const handleSessionRefreshChange = useCallback((refresh: (() => Promise<boolean>) | null) => {
     sessionRefreshRef.current = refresh;
   }, []);
+  // 没有已挂载的聊天（例如刚切走）就没有可重读的读取入口：按「没刷新成」回答，
+  // 顶栏因此只收转圈、不显示完成对勾。
   const handleSessionRefresh = useCallback(
-    () => sessionRefreshRef.current?.() ?? Promise.resolve(),
+    () => sessionRefreshRef.current?.() ?? Promise.resolve(false),
     [],
   );
   // The panel reports the page's visibility history from the first mount on, opened or not.

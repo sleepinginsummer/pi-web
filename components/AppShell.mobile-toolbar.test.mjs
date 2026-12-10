@@ -38,7 +38,8 @@ test("移动端把智能体收进「更多」，主行留给刷新", () => {
 test("顶栏刷新接到聊天自己的重读，而不是重新挂载", () => {
   assert.match(appShellSource, /onRefresh: handleSessionRefresh,/);
   assert.match(appShellSource, /onSessionRefreshChange=\{handleSessionRefreshChange\}/);
-  assert.match(appShellSource, /sessionRefreshRef\.current\?\.\(\) \?\? Promise\.resolve\(\)/);
+  // 没有已挂载的读取入口就按「没刷新成」回答，顶栏才不谎报对勾。
+  assert.match(appShellSource, /sessionRefreshRef\.current\?\.\(\) \?\? Promise\.resolve\(false\)/);
 });
 
 test("only renders optional Agents and branch actions when available", () => {

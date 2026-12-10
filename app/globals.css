@@ -4726,6 +4726,12 @@ span.token.table {
   cursor: not-allowed;
 }
 
+/* 读取期间：压暗但不 disabled（禁用会把键盘焦点丢给页面），鼠标提示「进行中」。 */
+.top-bar-btn.is-busy {
+  color: var(--text-dim);
+  cursor: progress;
+}
+
 .top-bar-btn.is-active {
   background: var(--bg-selected);
   color: var(--text);
@@ -4940,6 +4946,10 @@ span.token.table {
 }
 
 .mobile-top-bar-action { background: transparent; border: 0; }
+
+/* 移动端同一套状态：读取中压暗，读完对勾用强调色。 */
+.mobile-top-bar-action.is-busy { color: var(--text-dim); cursor: progress; }
+.mobile-top-bar-action.has-accent { color: var(--accent); }
 
 .mobile-top-bar-outline[aria-pressed="true"] { background: var(--bg-selected); }
 

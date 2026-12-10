@@ -1690,6 +1690,12 @@ test("顶栏刷新是真重开：先补读、再按挂载路径整页重读并�
   assert.match(refreshSource, /!sid \|\| agentRunningRef\.current\) return false;/);
   // 空闲时走挂载那条读取：整页替换、分支树与运行态预读都复用，不另写一条读取路径。
   assert.match(refreshSource, /loadSession\(sid, false, true, \{/);
+  // 本地视图快照与服务端浏览缓存必须先丢掉：留着它们时，磁盘没变会 304、版本与 leaf 一致
+  // 又会复用本地那份 messages，画面一点不动（本地视图被弄脏也永远救不回来）。
+  assert.match(
+    refreshSource,
+    /invalidateSessionContext\(sid\);\s+deleteSessionViewSnapshot\(sid\);\s+const result = await loadSession\(sid, false, true, \{/,
+  );
   // 整页这次也要设防：读取期间用户发送或实时消息落地时，服务端那份已经落后。
   assert.match(refreshSource, /guardLiveMessages: true/);
   assert.match(refreshSource, /guardSendToken: sendToken/);

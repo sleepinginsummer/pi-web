@@ -4,6 +4,7 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createJiti } from "jiti";
+import { JSDOM } from "jsdom";
 
 const jiti = createJiti(import.meta.url, {
   jsx: { runtime: "automatic" },
@@ -36,8 +37,8 @@ const labels = {
 };
 const translate = (key) => labels[key] ?? key;
 
-function renderTopBar(isMobile, outline = { available: false, open: false, onToggle() {} }, workspaceToolbarRef, sessionOverrides = {}) {
-  return renderToStaticMarkup(
+function topBarElement(isMobile, outline = { available: false, open: false, onToggle() {} }, workspaceToolbarRef, sessionOverrides = {}) {
+  return (
     React.createElement(I18nProvider, null,
       React.createElement(AppTopBar, {
         activePanel: null,
@@ -79,8 +80,12 @@ function renderTopBar(isMobile, outline = { available: false, open: false, onTog
         },
         translate,
         trust: { needsTrust: false, onOpen() {} },
-      })),
+      }))
   );
+}
+
+function renderTopBar(isMobile, outline, workspaceToolbarRef, sessionOverrides = {}) {
+  return renderToStaticMarkup(topBarElement(isMobile, outline, workspaceToolbarRef, sessionOverrides));
 }
 
 test("mobile toolbar shows More and keeps secondary controls collapsed", () => {
@@ -171,8 +176,28 @@ test("刷新状态跟着会话走：切走时作废在途那一次", () => {
     /useEffect\(\(\) => \{\s*refreshTokenRef\.current \+= 1;\s*stopRefreshing\(\);\s*\}, \[session\.identityKey, stopRefreshing\]\)/,
     "换会话时推进代号并清掉转圈",
   );
-  // 计时器也要清：否则过期的那次仍会在 15 秒后动状态。
-  assert.match(topBarSource, /if \(refreshTimerRef\.current\) clearTimeout\(refreshTimerRef\.current\);/);
+  // 计时器也要清：否则过期的那次仍会在 15 秒后动状态。转圈、最短时长、对勾三只表一起收。
+  assert.match(
+    topBarSource,
+    /for \(const timer of \[refreshTimerRef, minSpinTimerRef, doneTimerRef\]\) \{\s*if \(timer\.current\) clearTimeout\(timer\.current\);/,
+  );
+});
+
+test("刷新读得太快也要看得见：转圈至少 500ms，完成后短暂显示对勾", () => {
+  // 读接口在本机常常三四十毫秒就回来，转圈一闪而过等于没有反馈。
+  assert.match(topBarSource, /const REFRESH_MIN_SPIN_MS = 500;/);
+  assert.match(topBarSource, /const REFRESH_DONE_MS = 1_400;/);
+  assert.match(topBarSource, /Math\.max\(0, REFRESH_MIN_SPIN_MS - \(Date\.now\(\) - startedAt\)\)/);
+  assert.match(topBarSource, /setRefreshed\(true\);/);
+  assert.match(topBarSource, /\{refreshed \? \(\s*<Check size=/);
+  // 只有读完了才给对勾：15 秒上限那条走 stopRefreshing，不谎报成功。
+  assert.match(
+    topBarSource,
+    /refreshTimerRef\.current = setTimeout\(\(\) => \{\s*if \(refreshTokenRef\.current !== token\) return;\s*stopRefreshing\(\);\s*\}, REFRESH_SPIN_TIMEOUT_MS\);/,
+  );
+  // 读取期间压暗但不 disabled：禁用一个正被点击的按钮会把键盘焦点丢给页面。
+  assert.match(topBarSource, /aria-disabled=\{refreshing \|\| undefined\}/);
+  assert.match(topBarSource, /const state = refreshing \? " is-busy" : refreshed \? " has-accent" : "";/);
 });
 
 test("桌面的行内智能体徽标自己当定位容器，圆环围着数量而不是整个按钮", () => {
@@ -183,4 +208,87 @@ test("桌面的行内智能体徽标自己当定位容器，圆环围着数量�
   assert.ok(badgeStyle, "找到数量徽标");
   assert.match(badgeStyle, /^position:relative/, "徽标自己成为动画的定位容器");
   assert.doesNotMatch(badgeStyle, /top:|right:/, "行内形态不再相对按钮偏移");
+});
+
+/** 真挂一次 DOM：转圈与对勾都是点过按钮之后才有的状态，静态渲染读不到。 */
+async function mountTopBar(t, sessionOverrides) {
+  const { window } = new JSDOM("<!doctype html><div id='root'></div>", { url: "http://localhost" });
+  const globals = { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  for (const [name, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  }
+  const { createRoot } = await import("react-dom/client");
+  const container = window.document.querySelector("#root");
+  const root = createRoot(container);
+  t.after(async () => {
+    await React.act(() => root.unmount());
+    window.close();
+    for (const name of Object.keys(globals)) {
+      if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
+      else delete globalThis[name];
+    }
+  });
+  await React.act(async () => {
+    root.render(topBarElement(false, undefined, undefined, sessionOverrides));
+  });
+  return { button: () => container.querySelector('button[aria-label="Refresh"]') };
+}
+
+const settle = (ms) => React.act(async () => { await new Promise((resolve) => setTimeout(resolve, ms)); });
+
+/**
+ * 点一次刷新，看按钮的最后落点。返回对勾出现的耗时（没出现为 null）。
+ * 只断言「上限」会随机器卡顿变脆，所以时间戳只用来证明下限。
+ */
+async function clickRefreshAndWatch(btn, { tick }) {
+  const startedAt = Date.now();
+  await React.act(async () => { btn.click(); });
+  // 失败会立刻收尾（读接口本地就三十几毫秒），成功则要先转够最短时长——只在前者之外看这个。
+  if (tick) {
+    assert.equal(btn.getAttribute("aria-busy"), "true", "点下去先转起来");
+    assert.equal(btn.querySelector(".lucide-check"), null, "转圈期间不显示对勾");
+  }
+  let appearedAfter = null;
+  for (let waited = 0; waited < (tick ? 3_000 : 800); waited += 25) {
+    await settle(25);
+    if (btn.querySelector(".lucide-check")) { appearedAfter = Date.now() - startedAt; break; }
+  }
+  if (!tick) {
+    assert.equal(appearedAfter, null, "没刷新成就不许给对勾");
+    assert.equal(btn.getAttribute("aria-busy"), null, "转圈收掉了");
+    assert.doesNotMatch(btn.className, /has-accent|is-busy/);
+    return null;
+  }
+  assert.ok(appearedAfter !== null, "刷新成功后要出现对勾");
+  assert.match(btn.className, /has-accent/);
+  for (let waited = 0; waited < 3_000; waited += 25) {
+    await settle(25);
+    if (!btn.querySelector(".lucide-check")) break;
+  }
+  assert.equal(btn.querySelector(".lucide-check"), null, "对勾会自己收回");
+  return appearedAfter;
+}
+
+// 失败时不许谎报成功：外部写入冲突重试后仍失败、`/context` 500 都会让 `refreshSession()`
+// 回答 false。顶栏必须只看这个结果，不能按「Promise 结算了」就给对勾。
+test("刷新没成功时只收掉转圈，不显示完成对勾", async (t) => {
+  const { button } = await mountTopBar(t, { onRefresh: async () => false });
+  await clickRefreshAndWatch(button(), { tick: false });
+});
+
+test("刷新抛错时同样不给完成对勾", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const { button } = await mountTopBar(t, {
+    onRefresh: async () => { throw new Error("HTTP 500"); },
+  });
+  await clickRefreshAndWatch(button(), { tick: false });
+});
+
+// 成功才给对勾，而且读接口再快也要把转圈留够 500ms——否则本机三十多毫秒就读完，
+// 反馈等于没有。
+test("刷新成功才出现完成对勾，并且转圈至少留 500ms", async (t) => {
+  const { button } = await mountTopBar(t, { onRefresh: async () => true });
+  const appearedAfter = await clickRefreshAndWatch(button(), { tick: true });
+  assert.ok(appearedAfter >= 450, `转圈至少留 500ms，实测 ${appearedAfter}ms`);
 });

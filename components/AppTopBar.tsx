@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Bot, Bug, GitBranch, History, ListTree, MoreHorizontal, RefreshCw, ScrollText, SlidersHorizontal, Sparkles, Wrench } from "lucide-react";
+import { Bot, Bug, Check, GitBranch, History, ListTree, MoreHorizontal, RefreshCw, ScrollText, SlidersHorizontal, Sparkles, Wrench } from "lucide-react";
 import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionTreeNode } from "@/lib/types";
 import type { TopPanel } from "@/hooks/useTopPanel";
@@ -15,6 +15,10 @@ import { SessionStatsButton } from "./SessionInfoControls";
 const NOOP = () => {};
 /** 刷新按钮最多转这么久：读取本身没有超时，卡住的请求不该让按钮一直转下去。 */
 const REFRESH_SPIN_TIMEOUT_MS = 15_000;
+/** 读取常常三四十毫秒就结束，转圈一闪而过等于没有反馈：转圈至少留这么久。 */
+const REFRESH_MIN_SPIN_MS = 500;
+/** 完成后对勾留一会儿，够看清又不碍事。 */
+const REFRESH_DONE_MS = 1_400;
 type Translate = (key: string, params?: Record<string, string | number>) => string;
 type AutoNameStatus = { kind: "idle" | "naming" | "success" } | { kind: "error"; message: string };
 
@@ -47,8 +51,11 @@ interface AppTopBarProps {
     messageCount: number;
     onAutoName: () => void;
     onHistory: () => void;
-    /** 从服务端重读这个会话（回到前台补读的同一条路）：按钮的转圈等到它结束。 */
-    onRefresh?: (() => Promise<void>) | null;
+    /**
+     * 从服务端重读这个会话（回到前台补读的同一条路）：按钮的转圈等到它结束，
+     * 只有它回答 `true`（整页真的重读过）才显示完成对勾。
+     */
+    onRefresh?: (() => Promise<boolean>) | null;
     onSystemPromptAddonChange?: () => void;
     shadowControl: ShadowSessionControl | null;
     show: boolean;
@@ -118,9 +125,11 @@ function AgentsButton({ activePanel, onTogglePanel, session, translate }: Pick<A
   );
 }
 
-/** 顶栏「刷新」：真重开一次这个会话（整页重读 + 重连事件流），转圈直到它结束。 */
-function RefreshTopBarButton({ mobile = false, onRefresh, refreshing, translate }: { mobile?: boolean; onRefresh: () => void; refreshing: boolean; translate: Translate }) {
+/** 顶栏「刷新」：真重开一次这个会话（整页重读 + 重连事件流），转圈直到它结束，成功后短暂显示对勾。 */
+function RefreshTopBarButton({ mobile = false, onRefresh, refreshed, refreshing, translate }: { mobile?: boolean; onRefresh: () => void; refreshed: boolean; refreshing: boolean; translate: Translate }) {
   const label = translate("i18n.refresh");
+  // 读的时候压暗（aria-disabled 而不是 disabled：中途被禁用会把键盘焦点丢给页面）。
+  const state = refreshing ? " is-busy" : refreshed ? " has-accent" : "";
   return (
     <button
       type="button"
@@ -128,13 +137,18 @@ function RefreshTopBarButton({ mobile = false, onRefresh, refreshing, translate 
       title={label}
       aria-label={label}
       aria-busy={refreshing || undefined}
-      className={mobile ? "mobile-top-bar-action" : "top-bar-btn top-bar-text-btn"}
+      aria-disabled={refreshing || undefined}
+      className={`${mobile ? "mobile-top-bar-action" : "top-bar-btn top-bar-text-btn"}${state}`}
     >
-      <RefreshCw
-        size={mobile ? 18 : 14}
-        aria-hidden="true"
-        className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined}
-      />
+      {refreshed ? (
+        <Check size={mobile ? 18 : 14} aria-hidden="true" />
+      ) : (
+        <RefreshCw
+          size={mobile ? 18 : 14}
+          aria-hidden="true"
+          className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined}
+        />
+      )}
       {!mobile && label}
     </button>
   );
@@ -236,23 +250,49 @@ export function AppTopBar(props: AppTopBarProps) {
   const moreButtonRef = useRef<HTMLButtonElement>(null);
   const [mobileToolbarMoreOpen, setMobileToolbarMoreOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshed, setRefreshed] = useState(false);
   const toolbarShellRef = useRef<HTMLDivElement>(null);
   const onRefresh = session.onRefresh ?? null;
   const refreshingRef = useRef(false);
   // 这次刷新的代号：换会话或开始下一次刷新都会推进它，过期的收尾因此改不了状态。
   const refreshTokenRef = useRef(0);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const minSpinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const doneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearRefreshTimers = useCallback(() => {
+    for (const timer of [refreshTimerRef, minSpinTimerRef, doneTimerRef]) {
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = null;
+    }
+  }, []);
   const stopRefreshing = useCallback(() => {
+    clearRefreshTimers();
+    refreshingRef.current = false;
+    setRefreshing(false);
+    setRefreshed(false);
+  }, [clearRefreshTimers]);
+  // 读取跑完了：收掉转圈，用一个短暂的对勾把「刚才那一下确实发生了」说出来。
+  const completeRefresh = useCallback(() => {
     if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
     refreshTimerRef.current = null;
     refreshingRef.current = false;
     setRefreshing(false);
+    setRefreshed(true);
+    if (doneTimerRef.current) clearTimeout(doneTimerRef.current);
+    doneTimerRef.current = setTimeout(() => {
+      doneTimerRef.current = null;
+      setRefreshed(false);
+    }, REFRESH_DONE_MS);
   }, []);
   const handleRefresh = useCallback(() => {
     if (!onRefresh || refreshingRef.current) return;
     const token = refreshTokenRef.current + 1;
     refreshTokenRef.current = token;
     refreshingRef.current = true;
+    const startedAt = Date.now();
+    if (doneTimerRef.current) clearTimeout(doneTimerRef.current);
+    doneTimerRef.current = null;
+    setRefreshed(false);
     setRefreshing(true);
     // 读接口没有超时：网络卡住时按钮不能一直转，转圈只为「读完了」这一个结论。
     refreshTimerRef.current = setTimeout(() => {
@@ -260,18 +300,34 @@ export function AppTopBar(props: AppTopBarProps) {
       stopRefreshing();
     }, REFRESH_SPIN_TIMEOUT_MS);
     void onRefresh()
-      .catch((error) => console.error("[pi-web] 刷新会话失败", error))
-      .finally(() => {
+      // 失败（读取 500、外部写入挡住、判定过期）与抛错都算没刷新成：只收转圈，不给对勾。
+      .catch((error) => {
+        console.error("[pi-web] 刷新会话失败", error);
+        return false;
+      })
+      .then((reloaded) => {
         // 顶栏跨会话常驻：切走之后这次收尾属于上一个会话，别把新会话的转圈一起清掉。
         if (refreshTokenRef.current !== token) return;
-        stopRefreshing();
+        if (!reloaded) {
+          stopRefreshing();
+          return;
+        }
+        // 读取常常三四十毫秒就结束，转圈一闪而过没人看得见：补到最短时长再收尾。
+        if (minSpinTimerRef.current) clearTimeout(minSpinTimerRef.current);
+        minSpinTimerRef.current = setTimeout(() => {
+          minSpinTimerRef.current = null;
+          if (refreshTokenRef.current !== token) return;
+          completeRefresh();
+        }, Math.max(0, REFRESH_MIN_SPIN_MS - (Date.now() - startedAt)));
       });
-  }, [onRefresh, stopRefreshing]);
+  }, [completeRefresh, onRefresh, stopRefreshing]);
   // 换会话时作废在途那一次：它可能属于另一个会话，也可能永远不回来。
   useEffect(() => {
     refreshTokenRef.current += 1;
     stopRefreshing();
   }, [session.identityKey, stopRefreshing]);
+  // 卸载时收回计时器：转圈与对勾的收尾都不该在已卸载的实例上改状态。
+  useEffect(() => clearRefreshTimers, [clearRefreshTimers]);
 
   useEffect(() => {
     if (!mobileToolbarMoreOpen) return;
@@ -340,7 +396,7 @@ export function AppTopBar(props: AppTopBarProps) {
                   translate={translate}
                 />
                 {session.hasPersistedSession && (
-                  <RefreshTopBarButton mobile refreshing={refreshing} onRefresh={handleRefresh} translate={translate} />
+                  <RefreshTopBarButton mobile refreshed={refreshed} refreshing={refreshing} onRefresh={handleRefresh} translate={translate} />
                 )}
                 {outline.available && (
                   <button
@@ -373,7 +429,7 @@ export function AppTopBar(props: AppTopBarProps) {
             <>
               {(session.show || projectTrustWarning) && <span className="top-bar-group-sep" aria-hidden="true" />}
               {session.show && session.hasPersistedSession && (
-                <RefreshTopBarButton refreshing={refreshing} onRefresh={handleRefresh} translate={translate} />
+                <RefreshTopBarButton refreshed={refreshed} refreshing={refreshing} onRefresh={handleRefresh} translate={translate} />
               )}
               {projectTrustWarning}
               <SessionTopBarControls {...{ activePanel, navigation, onOpenToolSettings, onTogglePanel, session, translate, locale }} />

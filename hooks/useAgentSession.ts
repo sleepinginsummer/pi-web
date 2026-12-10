@@ -4940,7 +4940,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [closeEvents]);
 
   /**
-   * 顶栏「刷新」：先走回到前台那条补读，空闲时再按挂载那条读取真重开一次，
+   * 顶栏「刷新」：先走回到前台那条补读，空闲时丢掉本地视图快照、按挂载那条读取真重开一次，
    * 最后强制重建事件流让扩展状态和待处理问卷重新回放。
    *
    * 两步都不能省：补读认得界面里只有本地一份的东西（发送中的乐观气泡、断线期间
@@ -4964,6 +4964,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const bubble = optimisticUserMessageRef.current;
     const sendToken = optimisticSendTokenRef.current;
     const anchor = entryIdsRef.current.at(-1) ?? null;
+    // 「真重开」必须先丢掉本地视图快照与服务端浏览缓存：留着它们时，磁盘没变会走 304、
+    // 版本与活动 leaf 一致时又会干脆复用本地那份 messages，画面一点不动——本地视图被弄脏
+    // 或落后时也就永远救不回来（只剩刷新整个浏览器页面）。丢掉之后这一读不带 If-None-Match，
+    // 服务端按磁盘重新投影整页。
+    invalidateSessionContext(sid);
+    deleteSessionViewSnapshot(sid);
     const result = await loadSession(sid, false, true, {
       validateView: true,
       guardLiveMessages: true,
