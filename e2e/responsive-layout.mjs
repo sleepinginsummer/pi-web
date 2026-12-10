@@ -514,7 +514,13 @@ async function checkDialogs(page, tag, artifacts) {
   await checkPopup(page, settings, `${tag} 设置`, true);
   await settings.getByRole("button", { name: "Close", exact: true }).click();
   if (page.viewportSize().width <= 640) {
-    await page.locator(".sidebar-overlay-backdrop").click({ position: { x: page.viewportSize().width - 4, y: 100 } });
+    // 在移动端打开 Settings 会收起侧栏，遮罩的 pointer-events 变成 none，点击会穿透到聊天区。
+    // 只在遮罩真的可点时点它（= 侧栏还开着），否则这一步已经无事可做。
+    const backdrop = page.locator(".sidebar-overlay-backdrop");
+    const dismissable = await backdrop.evaluate(
+      (el) => el.isConnected && getComputedStyle(el).pointerEvents !== "none",
+    );
+    if (dismissable) await backdrop.click({ position: { x: page.viewportSize().width - 4, y: 100 } });
   }
 }
 

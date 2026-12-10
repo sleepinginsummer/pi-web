@@ -45,7 +45,18 @@ export async function checkChatAppearance(page) {
   const closeSettings = () => page.keyboard.press("Escape");
   const width = page.getByRole("slider", { name: "Chat content width", exact: true });
   const fontSize = page.getByRole("slider", { name: "Chat & terminal font size", exact: true });
-  const font = (locator) => locator.evaluate((el) => getComputedStyle(el).fontSize);
+  // 代码块会从纯文本切成高亮节点、回复收尾也会重建元素：分离节点的计算样式是空串，
+  // 所以重新解析到仍在文档里的那个元素再读，而不是把一次空读当成产品行为。
+  const font = async (locator) => {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const value = await locator
+        .evaluate((el) => (el.isConnected ? getComputedStyle(el).fontSize : ""))
+        .catch(() => "");
+      if (value) return value;
+      await page.waitForTimeout(50);
+    }
+    throw new Error(`读不到正文元素的字体大小：${locator}`);
+  };
   const fittedHeight = async () => {
     await page.waitForFunction(() => {
       const input = document.querySelector(".chat-input-textarea");
