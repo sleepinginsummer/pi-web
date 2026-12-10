@@ -1,25 +1,40 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { copyText } from "@/lib/clipboard";
 import { collapsesCustomMessageContent } from "@/lib/message-display";
+import { readTaskReturn } from "@/lib/task-return";
 import type { CustomMessage, ImageContent } from "@/lib/types";
 import { MarkdownBody } from "./MarkdownBody";
 import { formatMessageTime, getMessageImages, getMessageText, MessageImage } from "./MessageContentPrimitives";
-
+import { TaskReturnRow } from "./TaskReturnRow";
+import { useTaskDisclosure } from "./useTaskDisclosure";
 interface Props {
   message: CustomMessage;
   cwd?: string;
   onOpenFile?: (filePath: string) => void;
+  /**
+   * 任务返回的消息（后台命令、定时任务、review、子代理回报）由外部控制展开：
+   * ChatWindow 折叠任务触发的那一轮时传进来，点这一行展开整轮。不传时本组件自己管。
+   */
+  taskReturn?: { expanded: boolean; onToggle: () => void };
+  /** 搜索、大纲或阅读位置恢复命中该消息时展开正文。 */
+  revealToken?: unknown;
 }
-
 /** 渲染扩展自定义消息，并在该边界内适配扩展专属展示协议。 */
-export function CustomMessageView({ message, cwd, onOpenFile }: Props) {
+export function CustomMessageView({ message, cwd, onOpenFile, taskReturn, revealToken }: Props) {
   const { t } = useI18n();
+  // 任务返回的消息（后台命令、定时任务、review、子代理回报）收成一行事件条：这一行管展开，
+  // 展开后下面才是原来的卡片。回合折叠时由 ChatWindow 控制，否则本组件自己管。
+  const taskReturnInfo = useMemo(() => readTaskReturn(message), [message]);
+  const disclosure = useTaskDisclosure(revealToken);
+  const rowOpen = taskReturn?.expanded ?? disclosure.expanded;
+  const toggleRow = taskReturn?.onToggle ?? disclosure.toggle;
   // 与 pi TUI 一致，展示的自定义消息默认展开；只有定时任务、后台命令这类反复出现
-  // 且正文很长的唤醒消息默认折叠成预览。display:false 的消息在上层直接跳过。
-  const [contentExpanded, setContentExpanded] = useState(() => !collapsesCustomMessageContent(message.customType));
+  // 且正文很长的唤醒消息默认折叠成预览（任务返回的消息展开后直接给全文）。
+  // display:false 的消息在上层直接跳过。
+  const [contentExpanded, setContentExpanded] = useState(() => taskReturnInfo !== null || !collapsesCustomMessageContent(message.customType));
   const [detailsExpanded, setDetailsExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const rawText = getMessageText(message.content);
@@ -29,7 +44,9 @@ export function CustomMessageView({ message, cwd, onOpenFile }: Props) {
   const images = getMessageImages(message.content);
   const hasDetails = message.details !== undefined;
   const detailsText = hasDetails ? safeJson(message.details) : "";
-  const contentView: CustomMessageContentView = contentExpanded
+  // 任务事件条是唯一的正文折叠开关，避免定位只展开外层却仍被卡片标题挡住。
+  const bodyExpanded = taskReturnInfo ? rowOpen : contentExpanded;
+  const contentView: CustomMessageContentView = bodyExpanded
     ? { mode: "expanded", text, images, cwd, onOpenFile }
     : { mode: "collapsed", preview: text ? previewText(text) : null, onExpand: () => setContentExpanded(true) };
   // 标题栏负责折叠正文；底部按钮只管 details，否则没有 details 的消息将无法折叠。
@@ -51,7 +68,7 @@ export function CustomMessageView({ message, cwd, onOpenFile }: Props) {
     toggle,
   };
 
-  return (
+  const card = (
     <div style={{ marginBottom: 16 }}>
       <div style={{
         border: "1px solid var(--border)",
@@ -62,8 +79,8 @@ export function CustomMessageView({ message, cwd, onOpenFile }: Props) {
         <CustomMessageHeader
           title={title}
           time={formatMessageTime(message.timestamp)}
-          expanded={contentExpanded}
-          onToggle={() => setContentExpanded((value) => !value)}
+          expanded={bodyExpanded}
+          onToggle={taskReturnInfo ? toggleRow : () => setContentExpanded((value) => !value)}
         />
         <CustomMessageContent view={contentView} />
         <CustomMessageActions view={actionsView} />
@@ -72,6 +89,14 @@ export function CustomMessageView({ message, cwd, onOpenFile }: Props) {
           text={detailsText}
         />
       </div>
+    </div>
+  );
+
+  if (!taskReturnInfo) return card;
+  return (
+    <div>
+      <TaskReturnRow info={taskReturnInfo} expanded={rowOpen} onToggle={toggleRow} />
+      {rowOpen ? card : null}
     </div>
   );
 }

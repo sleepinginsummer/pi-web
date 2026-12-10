@@ -6028,3 +6028,75 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   flex-wrap: wrap;
   margin-top: 2px;
 }
+
+/* 任务返回的消息在信息流里的一行（components/TaskReturnRow.tsx）。 */
+.task-return-row { background: transparent; }
+.task-return-icon { color: var(--text-dim); }
+
+/* 手机把结果放到下一行，长耗时与日期不能挤掉任务名称。 */
+@media (max-width: 600px) {
+  .task-return-row { flex-wrap: wrap; }
+  .task-return-row .task-return-name { flex-basis: calc(100% - 110px); }
+  .task-return-row .task-return-outcome { width: 100%; padding-left: 23px; font-size: 11px; white-space: normal !important; }
+}
+.task-return-row:hover {
+  background: var(--bg-subtle);
+}
+
+.task-return-row[aria-expanded="true"] .task-return-icon {
+  color: var(--accent);
+}
+
+/* 连续的任务条只留最新一条时，更早那些的汇总行（components/ChatWindow.tsx）。 */
+.task-return-run-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  margin: 0 0 10px -6px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 13px;
+  text-align: left;
+}
+
+.task-return-run-summary:hover {
+  background: var(--bg-subtle);
+}
+
+.task-return-run-summary .chev {
+  flex-shrink: 0;
+  width: 10px;
+  color: var(--text-dim);
+  transition: transform 0.15s ease;
+}
+
+.task-return-run-summary[aria-expanded="true"] .chev {
+  transform: rotate(90deg);
+}
+
+.task-return-run-summary .failed {
+  color: #ef4444;
+}
+
+/* 折叠态的工具调用是一行，没有卡片边框（components/MessageView.tsx）。 */
+.tool-call-row:hover {
+  background: var(--bg-subtle);
+}
+
+/* 用量脚注：时间常驻，token 与费用数字悬停或聚焦这条回复时才出现；触屏没有 hover，照常显示。 */
+@media (hover: hover) {
+  .assistant-message .usage-numbers {
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+
+  .assistant-message:hover .usage-numbers,
+  .assistant-message:focus-within .usage-numbers {
+    opacity: 1;
+  }
+}

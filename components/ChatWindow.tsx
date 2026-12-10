@@ -10,6 +10,7 @@ import { normalizeCustomPanelLines, parseAnsiLine, stripAnsi } from "@/lib/ansi"
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
 import { collapsesProcessDetails, countToolCallBlocks, hasAssistantAnswer, hasAssistantFinalAnswer, getDisplayableAssistantBlocks, isAssistantBodyBlock, isHiddenCustomMessage, getTurnAnchors, hasTurnRef, LIVE_OUTPUT_PREVIEW_LINES, liveOutputPreview } from "@/lib/message-display";
+import { canFoldTaskReturnGroup, isTaskReturnFailure, taskReturnSources, taskReturnRuns, taskReturnRevealToken, type TaskReturnInfo } from "@/lib/task-return";
 import { windowOffsetForGroup } from "@/lib/render-window-offset";
 import { getTurnDurationMs } from "@/lib/turn-duration";
 import { compactNotificationText, getAssistantNotificationPreview, NOTIFICATION_TITLE_CHARS } from "@/lib/notification-text";
@@ -19,6 +20,7 @@ import { useSkipOffscreenRows } from "@/hooks/useSkipOffscreenRows";
 import { buildAtMentionText } from "@/lib/file-fuzzy";
 import { resolveUploadTarget } from "@/lib/upload-target-client";
 import { MessageView } from "./MessageView";
+import { TaskReturnRun, TaskReturnTurn } from "./TaskReturnTurn";
 import { StreamingReply } from "./StreamingReply";
 import { selectHasStreamingContent, selectIsStreaming, selectStreamingProcessBlockCount, useStreamingSelector } from "@/hooks/useStreamingSelector";
 import { MarkdownBody } from "./MarkdownBody";
@@ -683,6 +685,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   pendingScrollRestoreRef.current = pendingScrollRestore;
   historyCursorRef.current = historyCursor;
   const [pendingSearchScroll, setPendingSearchScroll] = useState<Props["searchTarget"]>(null);
+  // 每次大纲定位都保留新的请求身份，同一条记录收起后仍可再次定位。
+  const [revealedTaskTarget, setRevealedTaskTarget] = useState<{ entryId: string } | null>(null);
   // 卸载时读的是这两个值，不能读挂载那一帧的闭包：`sessionKey` 是导航计数器，
   // pending 新会话转正时并不自增，闭包里的 `session?.id` 会永远是 undefined，
   // 那个会话切走时阅读位置就存不下来。会话 id 用 hook 里那份（它跟着创建更新）。
@@ -1015,6 +1019,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
 
   const messageCwd = session?.cwd ?? newSessionCwd ?? undefined;
   const turnAnchors = useMemo(() => getTurnAnchors(messages, { openTail: agentRunning || isStreaming }), [messages, agentRunning, isStreaming]);
+  const taskSources = useMemo(() => taskReturnSources(messages), [messages]);
 
   /**
    * 大纲只有一份实现：桌面渲染右侧轨道，移动端把同一份浮层摊成底部抽屉。
@@ -1123,6 +1128,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const revealHistoryForMinimap = useCallback((entryId?: string) => {
     if (entryId) {
       setRevealEntryId(entryId);
+      setRevealedTaskTarget({ entryId });
       return;
     }
     setRenderWindow({ key: renderWindowKey, count: MAX_MOUNTED_HISTORY_GROUPS, offset: 0 });
@@ -1142,6 +1148,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   // 切换会话时丢弃上一会话遗留的跳转目标。
   useEffect(() => {
     setRevealEntryId(null);
+    setRevealedTaskTarget(null);
   }, [renderWindowKey]);
 
   const isEmptyNew = isNew && messages.length === 0 && !isStreaming && !sessionBusy;
@@ -1727,7 +1734,13 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 if (idx === lastAnchorIdx) { (lastUserMsgRef as { current: HTMLDivElement | null }).current = el; }
               };
 
-              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; visibleBlockOffset?: number; visibleBlockLimit?: number; hiddenProcessBlockCount?: number; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean; finalAnswer?: boolean } = {}): ReactNode => {
+              const taskRevealTargets = [
+                pendingSearchScroll ? { entryId: pendingSearchScroll.entryId, token: pendingSearchScroll } : null,
+                revealedTaskTarget ? { entryId: revealedTaskTarget.entryId, token: revealedTaskTarget } : null,
+                pendingScrollRestore ? { entryId: pendingScrollRestore.anchorEntryId, token: pendingScrollRestore } : null,
+              ];
+              const revealTaskRange = (start: number, end: number) => taskReturnRevealToken(entryIds, start, end, taskRevealTargets);
+              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; visibleBlockOffset?: number; visibleBlockLimit?: number; hiddenProcessBlockCount?: number; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean; finalAnswer?: boolean; taskReturnExpanded?: boolean; onToggleTaskReturn?: () => void } = {}): ReactNode => {
                 const msg = options.messageOverride ?? messages[idx];
                 if (msg.role === "custom" && msg.customType === SIDE_BOUNDARY_MESSAGE_TYPE) return <SideChatDivider key="side-chat-divider" />;
                 if (isHiddenCustomMessage(msg)) return null;
@@ -1778,6 +1791,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     isCompacting={options.recoverTruncation ? isCompacting : undefined}
                     compactError={options.recoverTruncation ? compactError : undefined}
                     markAnswerHeadings={options.finalAnswer}
+                    taskReturnExpanded={options.taskReturnExpanded}
+                    taskReturnRevealToken={revealTaskRange(idx, idx + 1)}
+                    onToggleTaskReturn={options.onToggleTaskReturn}
                   />
                 );
                 const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices} /> : null;
@@ -1793,7 +1809,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   );
                 }
                 // 有无提示都保持同一结构，重读后新出现的提示行不会让消息重挂载。
-                if (!isVisible || currentRefIdx === undefined) return <Fragment key={`${keyPrefix}-${messageKey}`}>{view}{noticeLines}</Fragment>;
+                if (!isVisible || currentRefIdx === undefined) return options.taskReturnExpanded === undefined
+                  ? <Fragment key={`${keyPrefix}-${messageKey}`}>{view}{noticeLines}</Fragment>
+                  : <div key={`${keyPrefix}-${messageKey}`} data-entry-id={entryIds[idx]} data-scroll-part={keyPrefix}>{view}{noticeLines}</div>;
                 return (
                   <div key={`${keyPrefix}-${messageKey}`} data-entry-id={entryIds[idx]} data-scroll-part={keyPrefix} data-answer={options.finalAnswer ? "1" : undefined} ref={options.attachRef === false ? undefined : (el) => {
                     attachVisibleRef(idx, currentRefIdx)(el);
@@ -1805,13 +1823,23 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 );
               };
 
+              const displayAnchors = turnAnchors.map((anchor, index) => anchor || taskSources.ownAnchors[index]);
               const { groups, liveTailStartIndex } = buildMessageRenderGroups(messages, {
-                isAnchor: (_message, index) => turnAnchors[index],
+                isAnchor: (_message, index) => displayAnchors[index],
                 findFinalAssistantIndex,
                 busy: sessionBusy || isStreaming,
-                lastAnchorIndex: lastAnchorIdx,
+                lastAnchorIndex: displayAnchors.findLastIndex(Boolean),
               });
-
+              // 只折独立的任务回合。流式、待回答问卷、未完成的工具和失败的模型回复保持可见。
+              const taskReturnByGroup = groups.map((group) => {
+                if (!taskSources.ownAnchors[group.start] || !canFoldTaskReturnGroup(messages, group, toolResults)) return null;
+                return taskSources.infos[group.start];
+              });
+              const groupRevealToken = (group: MessageRenderGroup) => revealTaskRange(group.start, group.end);
+              const renderTaskTurn = (groupIndex: number): ReactNode => renderGroup(groups[groupIndex], {
+                taskReturn: taskReturnByGroup[groupIndex],
+                revealToken: groupRevealToken(groups[groupIndex]),
+              });
               const renderStreamingMessage = (hiddenProcessBlockCount = 0): ReactNode => {
                 if (!isStreaming || !hasStreamingContent) return null;
                 return (
@@ -1830,11 +1858,21 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 );
               };
 
-              const renderGroup = (group: MessageRenderGroup): ReactNode => {
+              const renderGroup = (group: MessageRenderGroup, options: { taskReturn?: TaskReturnInfo | null; revealToken?: unknown; skipAnchor?: boolean } = {}): ReactNode => {
                 const { start, end, finalAssistantIdx, isLiveTail } = group;
-                const hasAnchor = turnAnchors[start];
+                const hasAnchor = displayAnchors[start];
                 const processStart = hasAnchor ? start + 1 : start;
+                // 隐藏的整轮不构造消息 JSX；展开时再沿普通渲染入口挂载。
+                if (options.taskReturn) return (
+                  <TaskReturnTurn
+                    key={"task-turn-" + (messageKeys[start] ?? start)}
+                    revealToken={options.revealToken}
+                    renderRow={(expanded, toggle) => renderMessage(start, { taskReturnExpanded: expanded, onToggleTaskReturn: toggle })}
+                    renderRest={() => renderGroup(group, { skipAnchor: true })}
+                  />
+                );
                 const nodes: ReactNode[] = [];
+                const finish = (): ReactNode => <Fragment key={"group-" + (messageKeys[start] ?? start)}>{nodes}</Fragment>;
                 if (isLiveTail) {
                   if (hasAnchor) nodes.push(renderMessage(start));
                   // 正文、图片和侧聊分隔线留在原位，预览名额只分给可折叠的过程内容。
@@ -1888,11 +1926,11 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   return <Fragment key={`group-${messageKeys[start] ?? start}`}>{nodes}</Fragment>;
                 }
                 if (finalAssistantIdx === -1) {
-                  for (let index = start; index < end; index++) nodes.push(renderMessage(index));
-                  return <Fragment key={`group-${messageKeys[start] ?? start}`}>{nodes}</Fragment>;
+                  for (let index = options.skipAnchor ? start + 1 : start; index < end; index++) nodes.push(renderMessage(index));
+                  return finish();
                 }
 
-                if (hasAnchor) nodes.push(renderMessage(start));
+                if (hasAnchor && !options.skipAnchor) nodes.push(renderMessage(start));
                 // 没有锚点的片段没有起始时间；刚发送的气泡使用浏览器时钟，要等运行后重读到带 entry id 的文件条目才计时。
                 const turnDurationMs = hasAnchor && entryIds[start] ? getTurnDurationMs(messages, start, end) : undefined;
                 // 按原消息缓存拆分副本，MessageView 的 memo 才能在每次聊天更新时命中（#1005）。
@@ -2127,23 +2165,37 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     });
                   };
                   const processCacheMisses = summarizeCacheMisses(messages.slice(seg.rangeStart, finalAnswerMessage && seg.rangeEnd === finalAssistantIdx ? finalAssistantIdx : seg.rangeEnd + 1));
-                  nodes.push(
-                    <div
-                      key={`process-group-${messageKeys[start] ?? start}-${seg.keySuffix}`}
-                      ref={seg.refIdx === undefined ? undefined : (el) => { messageRefs.current[seg.refIdx!] = el; }}
-                    >
-                      <ProcessDetailsGroup
-                        messageCount={seg.messageCount}
-                        toolCallCount={seg.toolCallCount}
-                        durationMs={isLastProcessGroup ? turnDurationMs : undefined}
-                        cacheMisses={processCacheMisses}
-                        reveal={seg.reveal}
-                        renderRecent={showsRecentWhenFolded ? renderFoldPreview : undefined}
-                        t={t}
-                        renderChildren={() => <>{renderProcessViews()}</>}
-                      />
-                    </div>,
-                  );
+                  // 没有工具调用、只有一条消息、也没有要露出的内容的过程不画折叠行
+                  // （「1 条消息 · 耗时 1s」）。自定义消息、提示行、搜索定位所在的片段照常画，
+                  // 列表末尾需要预览的那一段也不隐藏。
+                  const hidesEmptyProcess = seg.toolCallCount === 0
+                    && seg.messageCount <= 1
+                    && !seg.reveal
+                    && !showsRecentWhenFolded
+                    && !processCacheMisses
+                    && seg.descriptors.every((entry) => entry.kind === "message"
+                      && !["error", "aborted", "length"].includes(entry.message.stopReason ?? "")
+                      && getTranscriptNotices(messages[entry.index]).length === 0
+                      && entry.message.content.every((block) => block.type === "thinking" && !block.deferred && block.thinking.trim() === ""));
+                  if (!hidesEmptyProcess) {
+                    nodes.push(
+                      <div
+                        key={`process-group-${messageKeys[start] ?? start}-${seg.keySuffix}`}
+                        ref={seg.refIdx === undefined ? undefined : (el) => { messageRefs.current[seg.refIdx!] = el; }}
+                      >
+                        <ProcessDetailsGroup
+                          messageCount={seg.messageCount}
+                          toolCallCount={seg.toolCallCount}
+                          durationMs={isLastProcessGroup ? turnDurationMs : undefined}
+                          cacheMisses={processCacheMisses}
+                          reveal={seg.reveal}
+                          renderRecent={showsRecentWhenFolded ? renderFoldPreview : undefined}
+                          t={t}
+                          renderChildren={() => <>{renderProcessViews()}</>}
+                        />
+                      </div>,
+                    );
+                  }
                 }
 
                 const turnWrittenFiles = writtenFilesByFinalAssistant.get(finalAssistantIdx);
@@ -2157,7 +2209,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   recoverTruncation: end === messages.length && !isStreaming && !hasAssistantAnswer(finalAnswerMessage),
                 }));
                 for (let index = finalAssistantIdx + 1; index < end; index++) nodes.push(renderMessage(index));
-                return <Fragment key={`group-${messageKeys[start] ?? start}`}>{nodes}</Fragment>;
+                return finish();
               };
 
               const boundedVisibleCount = Math.min(visibleCount, MAX_MOUNTED_HISTORY_GROUPS);
@@ -2191,7 +2243,29 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     </div>
                   )}
                   <div ref={attachTranscriptRows} className="transcript-rows">
-                    {groups.slice(boundedStartIndex, endIndex).map(renderGroup)}
+                    {taskReturnRuns(taskReturnByGroup, boundedStartIndex, endIndex).map((run) => {
+                      if (!taskReturnByGroup[run.start]) return renderGroup(groups[run.start]);
+                      const latest = run.end - 1;
+                      if (latest === run.start) return renderTaskTurn(latest);
+                      let failedCount = 0;
+                      let revealToken: unknown;
+                      for (let index = run.start; index < latest; index++) {
+                        const info = taskReturnByGroup[index];
+                        if (info && isTaskReturnFailure(info)) failedCount += 1;
+                        revealToken ??= groupRevealToken(groups[index]);
+                      }
+                      return (
+                        <TaskReturnRun
+                          key={`task-run-${renderWindowKey}-${messageKeys[groups[run.start].start] ?? run.start}`}
+                          earlierCount={latest - run.start}
+                          failedCount={failedCount}
+                          revealToken={revealToken}
+                          renderEarlier={() => groups.slice(run.start, latest).map((_group, offset) => renderTaskTurn(run.start + offset))}
+                          renderLatest={() => renderTaskTurn(latest)}
+                          t={t}
+                        />
+                      );
+                    })}
                   </div>
                   {endIndex < groups.length && <div ref={endSentinelRef} className="py-3 text-center text-xs text-text-muted">{t("chat.jumpToLatest")}</div>}
                   {liveTailStartIndex === null && endIndex === groups.length && renderStreamingMessage()}

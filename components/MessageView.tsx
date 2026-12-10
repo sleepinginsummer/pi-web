@@ -265,6 +265,11 @@ interface Props {
   compactError?: string | null;
   /** 本轮最终回答：给顶层标题打标记，右侧大纲跳转靠它定位到正确的那一段。 */
   markAnswerHeadings?: boolean;
+  /** 任务返回的消息由外部控制展开（ChatWindow 折叠任务触发的那一轮）；不传时组件自己管。 */
+  taskReturnExpanded?: boolean;
+  onToggleTaskReturn?: () => void;
+  /** 独立任务行也接收定位信号，不依赖所在回合能否整轮折叠。 */
+  taskReturnRevealToken?: unknown;
 }
 function haveSameRelevantToolEntries<T>(
   message: AgentMessage,
@@ -280,7 +285,7 @@ function haveSameRelevantToolEntries<T>(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings, taskReturnExpanded, onToggleTaskReturn, taskReturnRevealToken }: Props) {
   // display:false 的自定义消息只给模型看，pi TUI 不渲染（#1043）。
   if (isHiddenCustomMessage(message)) return null;
   if (message.role === "user") {
@@ -297,7 +302,8 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     if ((message as CustomMessage).customType === "compaction") {
       return <CompactionMessageView message={message as CustomMessage} />;
     }
-    return <CustomMessageView message={message as CustomMessage} cwd={cwd} onOpenFile={onOpenFile} />;
+    const taskReturn = taskReturnExpanded === undefined || !onToggleTaskReturn ? undefined : { expanded: taskReturnExpanded, onToggle: onToggleTaskReturn };
+    return <CustomMessageView message={message as CustomMessage} cwd={cwd} onOpenFile={onOpenFile} taskReturn={taskReturn} revealToken={taskReturnRevealToken} />;
   }
   if (message.role === "bashExecution") {
     return <BashExecutionView message={message as BashExecutionMessage} sessionId={sessionId} />;
@@ -331,7 +337,10 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.onCompact === next.onCompact
     && prev.isCompacting === next.isCompacting
     && prev.compactError === next.compactError
-    && prev.markAnswerHeadings === next.markAnswerHeadings;
+    && prev.markAnswerHeadings === next.markAnswerHeadings
+    && prev.taskReturnExpanded === next.taskReturnExpanded
+    && prev.onToggleTaskReturn === next.onToggleTaskReturn
+    && prev.taskReturnRevealToken === next.taskReturnRevealToken;
 });
 
 function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing }: {
@@ -710,14 +719,13 @@ function AssistantMessageView({
     .map((b) => b.text)
     .join("\n");
 
-  const stats = message.usage ? formatUsage(message.usage) : [];
-  // A stop leads the line it ended on: "Stopped · ↑1.2k ↓567 · 12s".
-  // 中止标记单独用红色，和统计行其余的数字区分开。
-  if (aborted) stats.unshift({ text: t("chat.operationAborted"), color: "#ef4444" }, ...(stats.length > 0 ? [{ text: "·" }] : []));
+  // 时间和中止标记常驻；用量、费用与本轮耗时在悬停或聚焦时出现，保持原位置不跳动。
+  const usageStats = message.usage ? formatUsage(message.usage) : [];
+  const statusStats: StatPart[] = aborted ? [{ text: t("chat.operationAborted"), color: "#ef4444" }] : [];
   if (turnDurationMs !== undefined) {
-    if (stats.length > 0) stats.push({ text: "·" });
+    if (usageStats.length > 0) usageStats.push({ text: "·" });
     const time = formatTurnDuration(turnDurationMs);
-    stats.push(formatDurationPart(t("chat.turnDuration", { time }), time));
+    usageStats.push(formatDurationPart(t("chat.turnDuration", { time }), time));
   }
 
   const copyContent = () => {
@@ -807,6 +815,7 @@ function AssistantMessageView({
     <div
       ref={reveal.ref}
       data-message-role="assistant"
+      className="assistant-message"
       data-entry-id={entryId}
       style={{ marginBottom: 16 }}
       onMouseEnter={() => setHovered(true)}
@@ -903,18 +912,25 @@ function AssistantMessageView({
       <div style={{
         display: "flex", alignItems: "center", gap: 8, marginTop: 4,
       }}>
-        {stats.length > 0 && !isStreaming && (
+        {(statusStats.length > 0 || usageStats.length > 0) && !isStreaming && (
           // One item per count: a single space at 11px ran them together. The
           // spaces stay in the text for copying; the flex gap draws the room.
           <div style={{ display: "flex", flexWrap: "wrap", columnGap: 7, fontSize: 11, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>
-            {stats.map((part, index) => (
-              <Fragment key={index}>{index > 0 && " "}<UsagePart part={part} /></Fragment>
+            {statusStats.map((part, index) => (
+              <Fragment key={`status-${index}`}>{index > 0 && " "}<UsagePart part={part} /></Fragment>
             ))}
+            {usageStats.length > 0 && (
+              <span className="usage-numbers" style={{ display: "flex", columnGap: 7 }}>
+                {usageStats.map((part, index) => (
+                  <Fragment key={`usage-${index}`}>{index > 0 && " "}<UsagePart part={part} /></Fragment>
+                ))}
+              </span>
+            )}
           </div>
         )}
         <MessageActions actions={actions} visible={hovered || !!forking} />
         {time && !isStreaming && (
-          <span style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto", whiteSpace: "nowrap" }}>{time}</span>
+          <span className="message-time" style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto", whiteSpace: "nowrap" }}>{time}</span>
         )}
       </div>
     </div>
@@ -1211,28 +1227,33 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
   const subagent = isSubagentToolDetails(result?.details) ? result.details : null;
   const imageUnsupportedBy = readImageUnsupportedModel(block.toolName, result?.details);
   const codemodeCallCount = codemode ? codemode.calls.length + codemode.omitted : 0;
+  const running = timingRunning ?? (!notRun && (clock ? "startedAt" in clock : isStreamingInput || result?.isPartial === true));
 
   return (
     <div ref={cardRef}
+      className={expanded ? undefined : "tool-call-row"}
+      data-tool-status={isError ? "error" : notRun ? "not-run" : result && !result.isPartial ? "completed" : "running"}
       style={{
         borderRadius: 7,
         overflow: "hidden",
         fontSize: 12,
-        border: isError ? "1px solid rgba(248,113,113,0.45)" : "1px solid rgba(34,197,94,0.25)",
-        background: isError ? "rgba(248,113,113,0.05)" : "rgba(34,197,94,0.04)",
+        // 折叠态是一行：没有卡片边框和底色，只有一个状态点；展开后才成卡片。
+        border: !expanded ? "1px solid transparent" : isError ? "1px solid rgba(248,113,113,0.45)" : "1px solid rgba(34,197,94,0.25)",
+        background: !expanded ? undefined : isError ? "rgba(248,113,113,0.05)" : "rgba(34,197,94,0.04)",
       }}
     >
       {/* ── Tool call header ── */}
       <div style={{ display: "flex", alignItems: "stretch", minWidth: 0 }}>
         <button
           onClick={toggleExpanded}
+          aria-expanded={expanded}
           style={{
             display: "flex",
             alignItems: "center",
             gap: 7,
             flex: 1,
             minWidth: 0,
-            padding: "6px 10px",
+            padding: expanded ? "6px 10px" : "4px 8px",
             background: "none",
             border: "none",
             color: "var(--text-muted)",
@@ -1242,8 +1263,12 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
           }}
         >
           <span
+            aria-hidden
+            style={{ flexShrink: 0, width: 7, height: 7, borderRadius: "50%", background: isError ? "#f87171" : running || notRun || !result ? "var(--text-dim)" : "#16a34a" }}
+          />
+          <span
             title={block.toolName}
-            style={{ color: isError ? "#f87171" : "#16a34a", fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 11, flexShrink: 1, minWidth: 0, maxWidth: "40%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+            style={{ color: isError ? "#f87171" : expanded ? "#16a34a" : "var(--text-muted)", fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 11, flexShrink: 1, minWidth: 0, maxWidth: "40%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
           >
             {mcpLabel ? (
               <>
@@ -1267,7 +1292,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
             startedAt={timing?.startedAt ?? result?.toolTiming?.startedAt ?? block.startedAt
               ?? (result?.durationMs !== undefined && result.timestamp !== undefined ? result.timestamp - result.durationMs : undefined)}
             durationMs={timing?.durationMs ?? result?.toolTiming?.durationMs ?? duration}
-            running={timingRunning ?? (!notRun && (clock ? "startedAt" in clock : isStreamingInput || result?.isPartial === true))}
+            running={running}
           />
           <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="var(--text-dim)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, transform: expanded ? "rotate(180deg)" : "none", transition: "transform 0.15s" }}>
             <polyline points="2 3.5 5 6.5 8 3.5" />

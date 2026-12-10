@@ -33,6 +33,26 @@ function renderMessage(message, props = {}) {
   );
 }
 
+test("助手时间独立于悬停用量容器；数字仍保留在 DOM 以便查看与复制", () => {
+  const timestamp = Date.now();
+  const html = renderMessage({ role: "assistant", timestamp, content: [{ type: "text", text: "done" }], usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } }, { showTimestamp: true });
+  assert.match(html, /class="usage-numbers"/);
+  assert.match(html, /1\.2k/);
+  assert.match(html, /class="message-time"/);
+  assert.ok(html.indexOf('class="message-time"') > html.indexOf('data-message-actions'), "时间在用量容器与动作之后，独立常驻");
+});
+
+test("后台命令与 review 默认显示事件条，外部展开时才渲染原始报告", () => {
+  const message = { role: "custom", customType: "session-review-report", display: true, content: "unique review content", timestamp: Date.now() };
+  const collapsed = renderMessage(message);
+  assert.match(collapsed, /class="task-return-row"/);
+  assert.match(collapsed, /review/);
+  assert.ok(!collapsed.includes("unique review content"));
+  const expanded = renderMessage(message, { taskReturnExpanded: true, onToggleTaskReturn() {} });
+  assert.ok(expanded.includes("unique review content"));
+  assert.match(expanded, /aria-expanded="true"/);
+});
+
 test("真实用户消息组件保留引用长度边界，再归一化 CRLF 与独立 CR", () => {
   const id = "11111111-1111-4111-8111-111111111111";
   for (const ending of ["\r\n", "\r", "\n"]) {
@@ -299,7 +319,7 @@ test("renders subagents as standard tool calls with only an extra side-panel but
     onOpenSubagent() {},
   });
 
-  assert.match(html, /border:1px solid rgba\(34,197,94,0\.25\)/);
+  assert.match(html, /class="tool-call-row" data-tool-status="completed"/);
   assert.match(html, />Agent</);
   assert.match(html, />Explore</);
   assert.match(html, /aria-label="View sub-agent work in side panel"/);
@@ -460,7 +480,7 @@ test("a stopped reply's mark leads its usage line instead of a line of its own",
     usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
   }, { turnDurationMs: 12_000 });
   // 中止标记是红色的，后面的用量数字仍走 dim 色。
-  assert.match(html, /<span style="color:#ef4444">Stopped<\/span> <span>·<\/span> <span><span[^>]*>↑<\/span>/);
+  assert.ok(html.includes('<span style="color:#ef4444">Stopped</span><span class="usage-numbers"'), "中止标记在数字容器之外，隐藏数字时仍然可见");
   assert.equal(html.split(">Stopped<").length, 2);
 });
 
@@ -597,7 +617,8 @@ test("marks apply_patch returned failures as errors even when isError is unset",
     },
   };
   const html = renderMessage({ role: "assistant", content: [block] }, { toolResults: new Map([[block.toolCallId, failed]]) });
-  assert.match(html, /border:1px solid rgba\(248,113,113,0\.45\)/);
+  assert.match(html, /data-tool-status="error"/);
+  assert.match(html, /title="apply_patch" style="color:#f87171/);
 });
 
 test("does not render completed todo-only assistant messages", () => {

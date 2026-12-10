@@ -50,7 +50,7 @@ test("本地渲染窗口耗尽后继续请求服务端历史页", () => {
   assert.match(source, /hasEarlierMessages && !loadingEarlierMessages/);
   assert.match(source, /void loadEarlierMessages\(\)/);
   assert.match(source, /const hasMore = boundedStartIndex > 0 \|\| hasEarlierMessages/);
-  assert.match(source, /groups\.slice\(boundedStartIndex, endIndex\)/);
+  assert.match(source, /taskReturnRuns\(taskReturnByGroup, boundedStartIndex, endIndex\)/);
 });
 
 test("折叠的过程详情只在展开时构造，不在每次渲染时提前造 JSX", () => {

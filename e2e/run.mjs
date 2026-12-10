@@ -18,6 +18,7 @@ import { checkModelDiscovery } from "./model-discovery.mjs";
 import { checkModelContext } from "./model-context.mjs";
 import { checkResponsiveLayout } from "./responsive-layout.mjs";
 import { newContext } from "./browser-context.mjs";
+import { checkTaskReturns, taskReturnFixture, checkTaskReturnRegressions, taskReturnRegressionFixture } from "./task-returns.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const mode = process.env.E2E_SERVER_MODE || "dev";
@@ -43,6 +44,9 @@ const COMPACTED = "00000000-0000-4000-8000-000000000004";
 const APPEND = "00000000-0000-4000-8000-000000000005";
 const CODE_BACKGROUND = "00000000-0000-4000-8000-000000000006";
 const SIDE = "00000000-0000-4000-8000-000000000007";
+const TASK_RETURNS = "00000000-0000-4000-8000-000000000008";
+const TASK_RETURN_REGRESSIONS = "00000000-0000-4000-8000-000000000009";
+const taskReturnsOnly = process.argv.includes("--task-returns-only");
 const text = (i) => `E2E message ${String(i).padStart(4, "0")}`;
 const ids = (start, end) => Array.from({ length: end - start }, (_, i) => `e${start + i}`);
 
@@ -80,6 +84,8 @@ try {
     message(`e${i}`, i ? `e${i - 1}` : null, i % 2 ? "assistant" : "user", text(i)));
   longEntries.splice(1, 0, message("alternate", "e0", "user", "E2E alternate history branch"));
   writeSession(LONG, longEntries);
+  writeSession(TASK_RETURNS, taskReturnFixture(timestamp));
+  writeSession(TASK_RETURN_REGRESSIONS, taskReturnRegressionFixture(timestamp));
   writeSession(BRANCH, [
     message("root", null, "user", "Branch root"),
     message("old", "root", "assistant", "Inactive branch answer"),
@@ -203,7 +209,7 @@ try {
     const response = await fetch(`${base}/api/sessions`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
     if (response?.ok) {
       const { sessions } = await response.json();
-      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, SIDE].sort());
+      assert.deepEqual(sessions.map((session) => session.id).sort(), [LONG, BRANCH, RICH, COMPACTED, APPEND, CODE_BACKGROUND, SIDE, TASK_RETURNS, TASK_RETURN_REGRESSIONS].sort());
       break;
     }
     assert.ok(Date.now() < deadline, "Server readiness timed out; see server.log");
@@ -277,6 +283,15 @@ try {
     context = await newContext(browser, { viewport, locale: "en-US" });
     await context.tracing.start({ screenshots: true, snapshots: true });
     page = await context.newPage();
+    if (taskReturnsOnly) {
+      await checkTaskReturns(page, { base, sessionId: TASK_RETURNS, artifacts });
+      await checkTaskReturnRegressions(page, { base, sessionId: TASK_RETURN_REGRESSIONS, otherSessionId: TASK_RETURNS });
+      await context.tracing.stop({ path: join(artifacts, `task-returns-${viewport.width}.zip`) });
+      await context.close();
+      page = undefined;
+      context = undefined;
+      continue;
+    }
     page.setDefaultTimeout(30_000);
     const errors = [];
     const olderPages = [];
@@ -679,6 +694,8 @@ try {
     await page.goto(`${base}/?session=${CODE_BACKGROUND}`, { waitUntil: "domcontentloaded" });
     await page.locator(".markdown-code-block pre").waitFor();
     await checkCodeBackground(page);
+    await checkTaskReturns(page, { base, sessionId: TASK_RETURNS, artifacts });
+    await checkTaskReturnRegressions(page, { base, sessionId: TASK_RETURN_REGRESSIONS, otherSessionId: TASK_RETURNS });
     await checkComposerFocus(page, { base, sessionId: RICH });
     if (viewport.width > 600) {
       await page.goto(`${base}/?session=${BRANCH}`, { waitUntil: "domcontentloaded" });
@@ -705,7 +722,7 @@ try {
     context = undefined;
     page = undefined;
   }
-  await checkResponsiveLayout(browser, { base, agentDir, project, artifacts });
+  if (!taskReturnsOnly) await checkResponsiveLayout(browser, { base, agentDir, project, artifacts });
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

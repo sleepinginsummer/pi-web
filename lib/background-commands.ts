@@ -236,6 +236,13 @@ async function wakeSession(input: WakeSessionInput): Promise<void> {
 
 function wake(record: CommandRecord, content: string, delivery: WakeDelivery, kind: "exit" | "check-in"): void {
   const { snapshot } = record;
+  // 唤醒可能在前一次投递之后等待很久；摘要必须对应这次事件，不能读到后来变化的状态。
+  const details = {
+    commandId: snapshot.id, kind, status: snapshot.status, exitCode: snapshot.exitCode, delivery,
+    label: snapshot.label,
+    durationMs: Math.max(0, (snapshot.endedAt ?? Date.now()) - snapshot.startedAt),
+    endedAt: snapshot.endedAt,
+  };
   record.wakeChain = record.wakeChain.then(async () => {
     try {
       await wakeSession({
@@ -243,7 +250,7 @@ function wake(record: CommandRecord, content: string, delivery: WakeDelivery, ki
         cwd: snapshot.cwd,
         customType: BACKGROUND_COMMAND_MESSAGE_TYPE,
         content,
-        details: { commandId: snapshot.id, kind, status: snapshot.status, exitCode: snapshot.exitCode, delivery },
+        details,
         delivery,
         onLateError: (error) => { snapshot.notifyError = error instanceof Error ? error.message : String(error); },
       });
