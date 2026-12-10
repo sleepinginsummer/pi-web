@@ -91,7 +91,7 @@ export async function checkExtensionDialogs(page, artifacts, width) {
       assert.ok(await page.locator(":focus").evaluate(element => element.closest('[role="dialog"]')));
       if (mode === "input" || mode === "editor") {
         await dialog.getByRole("textbox").fill("Preserved draft");
-        await dialog.getByRole("button", { name: "Collapse", exact: true }).click({ force: true });
+        await dialog.getByRole("button", { name: "Collapse question", exact: true }).click({ force: true });
         await page.getByRole("button", { name: new RegExp(`Awaiting response.*E2E ${mode}`) }).evaluate((button) => button.click());
         assert.equal(await dialog.getByRole("textbox").inputValue(), "Preserved draft");
       }
@@ -175,7 +175,6 @@ export async function checkExtensionDialogs(page, artifacts, width) {
       const dialog = page.getByRole("dialog", { name: "E2E custom", exact: true });
       await dialog.waitFor();
       await loadingText.first().waitFor();
-      await dialog.getByRole("button", { name: "3. Type something." }).click();
       const typed = dialog.getByRole("textbox");
       await typed.fill("E2E half");
       await typed.press("End");
@@ -206,7 +205,7 @@ export async function checkExtensionDialogs(page, artifacts, width) {
       await dialog.waitFor();
       await loadingText.first().waitFor();
       await dialog.getByRole("button", { name: "Collapse question", exact: true }).click({ force: true });
-      const collapsedBar = page.getByRole("button", { name: "Expand question", exact: true });
+      const collapsedBar = page.getByRole("button", { name: /Awaiting response.*E2E custom/ });
       await collapsedBar.waitFor();
       hold.release();
       await page.locator("textarea").last().waitFor();
@@ -248,22 +247,20 @@ async function settledWidth(page, dialog) {
     check();
   }));
 }
-
-/** Width the dialog may use: the content region minus the overlay's own 20px padding. */
-function availableWidth(dialog) {
-  return dialog.evaluate(element => element.parentElement.clientWidth - 40);
-}
-
 function scrollsSideways(dialog) {
   return dialog.evaluate(element => [...element.querySelectorAll("pre, .markdown-table-wrap")]
     .some(block => block.scrollWidth - block.clientWidth > 1));
 }
 
+/** 卡片所在的浮层内容宽度：卡片本身按它铺满。 */
+function columnWidth(dialog) {
+  return dialog.evaluate(element => element.parentElement.getBoundingClientRect().width);
+}
+
 /**
- * Dialogs fit their code blocks without any hint from the extension (#947): prose keeps
- * the 560px default, code that does not fit makes the dialog just wide enough (or as
- * wide as the screen allows, the code wrapping past that, #1360), and maximize/restore
- * is a per-dialog override.
+ * 扩展请求卡和 ask 问卷同宽：贴在输入框上方、正好是输入框那一列（手机上是可用宽度）。
+ * 正文里的代码围栏按卡片宽度换行，不再由宿主测量后把卡片撑宽，也不再提供放大按钮；
+ * 终端式面板例外，扩展按自己量好的列数排版，允许比输入框更宽，但仍不越过聊天区。
  */
 export async function checkExtensionDialogSizing(page, width) {
   const start = async (mode, name = `E2E ${mode}`) => {
@@ -290,44 +287,34 @@ export async function checkExtensionDialogSizing(page, width) {
 
   const prose = await start("prose");
   const proseWidth = await settledWidth(page, prose);
-  const available = await availableWidth(prose);
-  assert.ok(Math.abs(proseWidth - Math.min(560, available)) <= 1, `Prose keeps the default width, got ${proseWidth}px of ${available}px`);
+  const column = await columnWidth(prose);
+  assert.ok(Math.abs(proseWidth - column) <= 1, `The card fills the composer column, got ${proseWidth}px of ${column}px`);
+  assert.equal(await prose.getByRole("button", { name: "Maximize", exact: true }).count(), 0, "The card has no maximize button");
   await close(prose, "prose", "false");
 
+  // 代码围栏跟着卡片换行，不横向滚动，也不会把卡片撑宽。
   const code = await start("code");
-  const codeWidth = await settledWidth(page, code);
-  assert.ok(codeWidth >= proseWidth, "A code block never makes the dialog narrower");
-  assert.ok(codeWidth <= available + 1, "The dialog stays inside the content region");
-  if (width > 600) assert.ok(codeWidth > 560, `Code that cannot fit in 560px widens the dialog, got ${codeWidth}px`);
-  assert.equal(await scrollsSideways(code), false, "The code block shows whole, or wraps where the screen is the limit");
-
-  // Maximize is a per-dialog override: full width, and restore goes back to the fitted width.
-  await code.getByRole("button", { name: "Maximize", exact: true }).click();
-  assert.ok(Math.abs((await settledWidth(page, code)) - available) <= 1, "Maximize fills the content region");
-  await code.getByRole("button", { name: "Restore size", exact: true }).click();
-  assert.equal(await settledWidth(page, code), codeWidth, "Restore returns to the fitted width");
+  assert.ok(Math.abs((await settledWidth(page, code)) - proseWidth) <= 1, "A code block does not resize the card");
+  assert.equal(await scrollsSideways(code), false, "Code wraps inside the card");
   await close(code, "code", "false");
 
-  // The next dialog starts from its own content, not from the last maximize or fit.
-  // Give its result a distinct label: the first prose notice may still be visible, and must
-  // neither make the strict locator ambiguous nor satisfy this second command's result check.
+  // 下一条请求从同样的宽度开始，不继承上一条的任何尺寸。
   const again = await start("prose-again", "E2E prose");
-  assert.ok(Math.abs((await settledWidth(page, again)) - proseWidth) <= 1, "A later dialog does not inherit the previous size");
+  assert.ok(Math.abs((await settledWidth(page, again)) - proseWidth) <= 1, "A later card starts at the same width");
   await close(again, "prose-again", "false");
 
   const huge = await start("huge");
-  assert.ok(Math.abs((await settledWidth(page, huge)) - available) <= 1, "Content wider than the screen caps at the content region");
-  assert.equal(await scrollsSideways(huge), false, "Code wider than the screen wraps instead of scrolling sideways");
+  assert.ok(Math.abs((await settledWidth(page, huge)) - proseWidth) <= 1, "Content wider than the card wraps instead of widening it");
+  assert.equal(await scrollsSideways(huge), false, "Code wider than the card wraps instead of scrolling sideways");
   await close(huge, "huge", "false");
 
-  // A custom panel shows its lines whole when they are wider than 920px and the screen allows.
+  // 终端式面板：允许比输入框宽（上限 1120px），但仍待在聊天区里。
   const panel = await start("panel", null);
   const panelWidth = await settledWidth(page, panel);
-  const panelAvailable = await availableWidth(panel);
-  assert.ok(panelWidth <= panelAvailable + 1, "The panel stays inside the content region");
-  if (panelWidth < panelAvailable - 1) assert.equal(await scrollsSideways(panel), false, "A panel that is not capped shows its lines whole");
-  assert.ok(panelWidth >= Math.min(920, panelAvailable) - 1, "The panel is never narrower than before");
+  const panelColumn = await columnWidth(panel);
+  assert.ok(panelWidth <= panelColumn + 1, "The panel stays inside the chat region");
+  assert.ok(panelWidth >= Math.min(proseWidth, panelColumn) - 1, "The panel is never narrower than the composer column");
   await close(panel, "panel", "closed");
 
-  console.log(`PASS: ${width}px extension dialogs fit their content (prose ${Math.round(proseWidth)}px, code ${Math.round(codeWidth)}px, panel ${Math.round(panelWidth)}px of ${Math.round(available)}px)`);
+  console.log(`PASS: ${width}px extension cards follow the composer column (card ${Math.round(proseWidth)}px, panel ${Math.round(panelWidth)}px of ${Math.round(panelColumn)}px)`);
 }

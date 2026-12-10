@@ -12,9 +12,11 @@
 - 输入框的所有重算统一调用 `autoGrowTextarea()`：空值只按单行高度，不能把折行的 placeholder 算进正文。另用 `ResizeObserver` 监听 textarea 的实际宽度（只响应宽度，不响应自身增高），这样窗口、侧栏和文件面板改宽后，已有草稿不必再打一个字才重新折行。
 - `InputPalettes` 的斜杠、文件提及和历史菜单由 `ChatInput.activeInputPalette` 选择唯一可见者，渲染与键盘处理共用该选择；`@` token 内跳过斜杠查询和命令/技能加载，只走文件补全，Escape 收起后也不露出路径中的斜杠菜单。菜单按锚点到聊天区可见顶部的距离限高，头部保留、列表收缩并滚动；若标题和至少一条结果放不下，通过 `onDraftMaxHeightChange` 临时降低草稿上限，选中、关闭或可见空间变大后恢复正常的 200px 上限。预算使用「菜单可用空间 + 草稿实际高度」，避免反复按短缺量减高形成反馈循环。不能仅按 `vh` 限高：键盘和多行草稿会同时缩小输入框上方空间。
 
-## Ask 浮层在移动端的可用高度
+## 输入框上方的提示卡（ask 问卷与扩展请求）
 
-`AskInputFlyout` 从输入框锚点的真实底边到 `.chat-window` 可见顶部测量空间，写入局部 `--ask-available-height`，与问卷、普通 select 卡片和消息区预留空间共用。不能只按 `100dvh` 减固定值：输入框、顶栏、排队行和软键盘的高度都可能变化，过高的浮层顶部会被聊天容器裁掉，滚动正文也无法找回收起按钮。`ResizeObserver` 跟随聊天区和输入框变化，`visualViewport` 跟随键盘与可见区域变化。问卷头尾不收缩，只有正文滚动；切题重置正文滚动位置。收起时隐藏而不卸载卡片，展开后保留已填答案。
+所有会卡住一轮运行的询问都走同一处、同一套外观：ask 问卷（`AskQuestionnaire`）、扩展的 `select`（`AskDialog`）、`confirm` / `input` / `editor`（`ExtensionDialog`）和 `custom` 面板（`ExtensionCustomPanel`）都由 `ExtensionCard` 套上 `.ask-questionnaire` 卡片，由 `AskInputFlyout` 贴在输入框上方。此前 confirm 是聊天区正中的覆盖层、custom 是另一块更宽的面板、select 又有自己的卡片，同一个插件换一种方法就换一张脸。现在卡片宽度就是输入框那一列（终端式面板例外，上限 1120px，扩展按自己量好的列数排版），折叠、倒计时、Escape 和底栏按钮行为一致；同一时刻只显示一条，优先问卷、其次扩展请求、最后 custom 面板。卡片不再按内容测量加宽，代码围栏跟着卡片换行。
+
+`AskInputFlyout` 从输入框锚点的真实底边到 `.chat-window` 可见顶部测量空间，写入局部 `--ask-available-height`，与问卷、扩展请求卡和消息区预留空间共用。不能只按 `100dvh` 减固定值：输入框、顶栏、排队行和软键盘的高度都可能变化，过高的浮层顶部会被聊天容器裁掉，滚动正文也无法找回收起按钮。`ResizeObserver` 跟随聊天区和输入框变化，`visualViewport` 跟随键盘与可见区域变化。问卷头尾不收缩，只有正文滚动；切题重置正文滚动位置。收起时隐藏而不卸载卡片，展开后保留已填答案。
 
 ## Composer paste recovery (`handlePaste` in `components/ChatInput.tsx`)
 

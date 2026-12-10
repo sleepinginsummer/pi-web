@@ -6,7 +6,7 @@ const chatWindowSource = await readFile(new URL("./ChatWindow.tsx", import.meta.
 const flyoutSource = await readFile(new URL("./AskInputFlyout.tsx", import.meta.url), "utf8");
 const questionnaireSource = await readFile(new URL("./AskQuestionnaire.tsx", import.meta.url), "utf8");
 const askDialogSource = await readFile(new URL("./AskDialog.tsx", import.meta.url), "utf8");
-const askDialogStyles = await readFile(new URL("./AskDialog.module.css", import.meta.url), "utf8");
+const extensionCardSource = await readFile(new URL("./ExtensionCard.tsx", import.meta.url), "utf8");
 const globalStyles = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
 const agentSessionSource = await readFile(new URL("../hooks/useAgentSession.ts", import.meta.url), "utf8");
 
@@ -29,7 +29,10 @@ test("单问题结构化 ask 保留问题、描述和预览换行", () => {
 
 test("ask flyout supports collapse and preserves transcript scrolling", () => {
   assert.match(flyoutSource, /className="ask-input-flyout"/);
-  assert.match(flyoutSource, /<AskQuestionnaire/);
+  // 卡片本体由 ChatWindow 组装后作为 children 传给浮层：同一条浮层承载 ask 与扩展请求。
+  assert.match(chatWindowSource, /<AskQuestionnaire/);
+  assert.match(chatWindowSource, /<AskInputFlyout[\s\S]*?\{askFlyoutCard\}/);
+  assert.match(extensionCardSource, /className="ask-questionnaire/);
   assert.doesNotMatch(chatWindowSource, /ask-questionnaire-backdrop/);
   const chatRule = globalStyles.slice(globalStyles.indexOf(".chat-window {"), globalStyles.indexOf(".ask-input-flyout {"));
   assert.ok(chatRule.includes("--ask-max-height: min(620px, var(--ask-available-height,"));
@@ -45,9 +48,10 @@ test("ask flyout supports collapse and preserves transcript scrolling", () => {
   assert.match(globalStyles, /\.chat-scroll-ask-reserve\s*\{[\s\S]*?padding-bottom: calc\(var\(--ask-max-height\) \+ var\(--ask-gap\)\)/);
   assert.match(globalStyles, /\.chat-window:has\(\.ask-input-flyout-content\.is-collapsed\) \.chat-scroll-ask-reserve\s*\{[\s\S]*?padding-bottom: calc\(var\(--ask-collapsed-height\) \+ var\(--ask-gap\)\)/);
   assert.ok(globalStyles.includes("--ask-max-height: min(560px, var(--ask-available-height, calc(var(--app-viewport-height, 100dvh) - 130px)))"));
-  assert.match(askDialogSource, /onCollapse[\s\S]*?className=\{styles\.collapse\}/);
-  assert.match(askDialogStyles, /\.card\s*\{[\s\S]*?max-height: var\(--ask-max-height\)/);
-  assert.doesNotMatch(askDialogStyles, /max-height: min\(/);
+  // 选择弹窗与扩展请求共用 ask 卡：折叠按钮来自同一个外壳。
+  assert.match(askDialogSource, /onCollapse=\{onCollapse\}/);
+  assert.match(extensionCardSource, /className="ask-collapse-button"[\s\S]*?chat\.askCollapse/);
+  assert.match(globalStyles, /\.ask-questionnaire\s*\{[\s\S]*?max-height: var\(--ask-max-height\)/);
   assert.doesNotMatch(globalStyles, /\.ask-questionnaire-backdrop/);
 });
 

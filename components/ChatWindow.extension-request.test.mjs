@@ -6,96 +6,99 @@ const source = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf
 const dialogSource = source.slice(source.indexOf("function ExtensionDialog"));
 const customSource = source.slice(source.indexOf("function ExtensionCustomPanel"));
 const askSource = await readFile(new URL("./AskDialog.tsx", import.meta.url), "utf8");
+const cardSource = await readFile(new URL("./ExtensionCard.tsx", import.meta.url), "utf8");
+const flyoutSource = await readFile(new URL("./AskInputFlyout.tsx", import.meta.url), "utf8");
+const globalStyles = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
 
-test("confines extension overlays to the content region above the composer", () => {
-  assert.doesNotMatch(source, /function ExtensionRequestSheet/);
+/**
+ * 扩展请求（确认 / 输入 / 编辑 / 终端式面板）和 ask 问卷走同一条浮层、同一套卡片样式：
+ * 以前 confirm 是聊天区正中的覆盖层、custom 是另一个更宽的面板、select 又是自己的卡片，
+ * 同一个插件换一种方法就换一张脸。
+ */
+test("extension prompts render in the composer flyout, not as an overlay in the chat region", () => {
   assert.match(
     source,
-    /className="chat-scroll-pane relative flex min-h-0 min-w-0 flex-1 overflow-hidden"[\s\S]*?<ExtensionDialog[\s\S]*?<ExtensionCustomPanel[\s\S]*?className="chat-main-pane relative flex min-h-0 flex-col"[\s\S]*?{chatInputElement}/,
+    /const askFlyoutCard = askQuestionnaire \?[\s\S]*?<AskQuestionnaire[\s\S]*?extensionDialog\?\.method === "select"[\s\S]*?<AskDialog[\s\S]*?pendingExtensionDialog \?[\s\S]*?<ExtensionDialog[\s\S]*?pendingCustomUi \?[\s\S]*?<ExtensionCustomPanel/,
   );
-  assert.match(dialogSource, /position: "absolute"[\s\S]*?inset: 0/);
-  assert.match(dialogSource, /pointerEvents: "none"/);
-  assert.match(dialogSource, /pointerEvents: "auto"/);
-  assert.match(customSource, /position: "absolute"[\s\S]*?inset: 0/);
-  assert.match(customSource, /pointerEvents: "none"/);
+  assert.match(source, /<AskInputFlyout[\s\S]*?\{askFlyoutCard\}[\s\S]*?<\/AskInputFlyout>/);
+  // 聊天区里不再有绝对定位的覆盖层与遮罩。
+  assert.doesNotMatch(source, /function ExtensionRequestSheet/);
+  assert.doesNotMatch(dialogSource, /position: "absolute"[\s\S]{0,80}inset: 0/);
+  assert.doesNotMatch(customSource, /position: "absolute"[\s\S]{0,80}inset: 0/);
   assert.doesNotMatch(source, /z-\[100\]|zIndex: 100/);
-  assert.match(customSource, /maxHeight: "min\(760px, 100%\)"/);
+  assert.doesNotMatch(customSource, /maxHeight: "min\(760px, 100%\)"/);
 });
 
-test("adds collapse without replacing cancel", () => {
-  assert.match(dialogSource, /setCollapsed\(true\)/);
-  assert.match(dialogSource, /chat\.extensionCollapse/);
-  assert.match(dialogSource, /chat\.cancel/);
+test("all four cards are the ask card shell", () => {
+  assert.match(cardSource, /className=\{`ask-questionnaire/);
+  assert.match(cardSource, /className="ask-questionnaire-header"/);
+  assert.match(cardSource, /className=\{`ask-questionnaire-body/);
+  assert.match(cardSource, /className="ask-questionnaire-actions"/);
+  assert.match(askSource, /<ExtensionCard[\s\S]*?className="ask-questionnaire-options"/);
+  assert.match(dialogSource, /<ExtensionCard[\s\S]*?className="ask-questionnaire-field"/);
+  assert.match(customSource, /<ExtensionCard[\s\S]*?wide[\s\S]*?flushBody/);
+});
+
+test("collapse replaces the centered modal, cancel stays available", () => {
+  // 折叠由外层浮层持有：卡片只请求收起，不再自己维护第二套折叠状态。
+  assert.match(cardSource, /onCollapse/);
+  assert.match(askSource, /onCollapse=\{onCollapse\}/);
+  assert.match(dialogSource, /onCollapse=\{onCollapse\}/);
+  assert.match(customSource, /onCollapse=\{onCollapse\}/);
+  assert.doesNotMatch(dialogSource, /setCollapsed\(true\)/);
+  assert.doesNotMatch(customSource, /setCollapsed\(true\)/);
+  assert.match(dialogSource, /t\("chat\.cancel"\)/);
   assert.doesNotMatch(dialogSource, /chat\.extensionSkip/);
+  // 提交/确认按钮沿用问卷底栏的主按钮样式。
+  assert.match(dialogSource, /className="is-primary"/);
+  assert.match(globalStyles, /\.ask-questionnaire-actions button\.is-primary\s*\{[\s\S]*?background: var\(--accent\)/);
 });
 
 test("renders extension confirmation and options as markdown", () => {
   assert.match(source, /import \{ MarkdownBody \} from "\.\/MarkdownBody"/);
   assert.match(dialogSource, /<MarkdownBody>\{stripAnsi\(request\.message\)\}<\/MarkdownBody>/);
-  assert.match(askSource, /role="button"[\s\S]*?data-ask-option[\s\S]*?<div inert><MarkdownBody>\{stripAnsi\(option\)\}<\/MarkdownBody>/);
+  assert.match(askSource, /data-ask-option[\s\S]*?<span inert><MarkdownBody>\{stripAnsi\(option\)\}<\/MarkdownBody>/);
   assert.match(askSource, /querySelector<HTMLElement>\("\[data-ask-option\]"\)/);
 });
 
-test("preserves title newlines like pi's TUI and keeps long titles from hiding the body", () => {
-  const header = dialogSource.slice(dialogSource.indexOf('role="dialog"'), dialogSource.indexOf("{request.method === \"confirm\""));
-  assert.match(header, /whiteSpace: "pre-wrap", overflowWrap: "anywhere" \}\}>\s*\{stripAnsi\(request\.title\)\}/);
-  // The dialog's own height is content-driven (only max-height is set), so a percentage
-  // cap on the header never resolves and a non-shrinkable header grows to its full text
-  // height, pushing the option list and the footer past the dialog's overflow edge (#890).
-  // The cap has to be viewport-based and the header has to be allowed to shrink and scroll.
-  assert.match(header, /flexShrink: 1, minHeight: 0,[\s\S]*?maxHeight: "50vh", overflowY: "auto" \}\}>[\s\S]*?\{stripAnsi\(request\.title\)\}/);
-  assert.doesNotMatch(header, /maxHeight: "50%"/);
+test("titles keep pi's newlines and long text wraps instead of pushing the body away", () => {
+  const body = dialogSource.slice(dialogSource.indexOf("<h2>"), dialogSource.indexOf("{request.method === \"input\""));
+  assert.match(body, /<h2>\{stripAnsi\(request\.title\)\}<\/h2>/);
+  assert.match(globalStyles, /\.ask-questionnaire-body h2\s*\{[\s\S]*?white-space: pre-wrap/);
+  assert.match(globalStyles, /\.ask-questionnaire-body h2\s*\{[\s\S]*?overflow-wrap: anywhere/);
 });
 
 test("resets collapse state when a new extension request arrives", () => {
-  assert.match(source, /<ExtensionDialog key=\{extensionDialog.id\}/);
-  assert.match(source, /<ExtensionCustomPanel key=\{extensionCustomUi.id\}/);
-  assert.match(customSource, /if \(!collapsed\) inputRef.current\?\.focus\(\);\s*}, \[collapsed\]\)/);
+  assert.match(source, /<ExtensionDialog\s+key=\{pendingExtensionDialog\.id\}/);
+  assert.match(source, /<ExtensionCustomPanel\s+key=\{pendingCustomUi\.id\}/);
+  // 收起状态按请求 id 记在 ChatWindow：换一条请求就自然展开。
+  assert.match(source, /const askFlyoutCollapsed = askFlyoutId !== null && collapsedAskId === askFlyoutId/);
+  assert.match(source, /collapsed=\{askFlyoutCollapsed\}/);
 });
 
-test("单例扩展请求保留身份，数量提示默认隐藏", () => {
-  const expandedHeader = dialogSource.slice(dialogSource.indexOf('role="dialog"'), dialogSource.indexOf("{request.method === \"confirm\""));
-  const collapsedButton = dialogSource.slice(dialogSource.indexOf("{collapsed ? ("), dialogSource.indexOf('role="dialog"'));
-  const customCollapsed = customSource.slice(customSource.indexOf("{collapsed ? ("), customSource.indexOf('role="dialog"'));
-  const customExpanded = customSource.slice(customSource.indexOf('role="dialog"'));
-  const waitingSource = source.slice(source.indexOf("function ExtensionWaitingCount"), source.indexOf("function ExtensionDialog("));
-
-  assert.match(source, /<ExtensionDialog key=\{extensionDialog.id\} request=\{extensionDialog\} onRespond=\{respondToExtensionUi\}/);
-  assert.match(source, /<ExtensionCustomPanel key=\{extensionCustomUi.id\} request=\{extensionCustomUi\} onInput=\{sendExtensionCustomInput\}/);
-  assert.match(dialogSource, /waitingCount = 0/);
-  assert.match(waitingSource, /if \(count <= 0\) return null;[\s\S]*?t\("chat\.extensionMoreWaiting", \{ count \}\)/);
-  assert.match(expandedHeader, /chat\.extensionRequest"\)\}<\/span>\s+<ExtensionWaitingCount count=\{waitingCount\} \/>\s+\{countdown\}/);
-  assert.match(collapsedButton, /<ExtensionWaitingCount count=\{waitingCount\} \/>\s+\{countdown\}/);
-  assert.match(customCollapsed, /<ExtensionWaitingCount count=\{waitingCount\} \/>\s+<span[^>]*>\s+\{t\("chat\.extensionExpand"\)\}/);
-  assert.match(customExpanded, /chat\.extensionPanel"\)\}<\/div>\s+<div[^>]*>\s+<ExtensionWaitingCount count=\{waitingCount\} \/>/);
+test("倒计时与排队提示留在卡片头部", () => {
+  const dialogHeader = dialogSource.slice(0, dialogSource.indexOf("<h2>"));
+  assert.match(dialogHeader, /chat\.extensionExpiresIn/);
+  assert.match(askSource, /chat\.extensionMoreWaiting/);
+  assert.match(askSource, /chat\.extensionExpiresIn/);
+  assert.match(flyoutSource, /chat\.extensionPending[\s\S]*?chat\.askExpand/);
 });
 
-test("fits dialogs to their code blocks and lets the user maximize them (#947)", () => {
-  const dialogOnly = dialogSource.slice(0, dialogSource.indexOf("function ExtensionCustomPanel"));
-  // Plain pi compatibility: nothing about size travels in the request or comes from an extension.
-  assert.doesNotMatch(source, /dialogSize/);
+test("custom panels keep their characters, keystrokes and phone keys", () => {
+  // 终端式面板：字符画原样显示、隐藏 textarea 收键盘、手机上的方向键仍然在。
+  assert.match(customSource, /<pre>/);
+  assert.match(customSource, /renderAnsiLine\(line, `line-\$\{index\}`\)/);
+  assert.match(customSource, /toTerminalKeyData\(event\)/);
+  assert.match(customSource, /<TerminalExtraKeys /);
+  assert.match(customSource, /className="extension-custom-panel"/);
+  assert.match(globalStyles, /\.extension-card-terminal pre\s*\{[\s\S]*?white-space: pre/);
+  // 扩展按自己量好的列数排版，卡片允许比输入框宽。
+  assert.match(globalStyles, /\.ask-input-flyout-content:has\(\.ask-questionnaire\.is-wide\)\s*\{[\s\S]*?max-width: min\(1120px, 100%\)/);
+});
 
-  // A dialog opens at the historical 560px and only grows through the measured fit.
-  assert.match(
-    dialogOnly,
-    /width: full \? "100%" : `min\(\$\{fitWidth \?\? EXTENSION_DIALOG_BASE_WIDTH\}px, 100%\)`,\s+maxHeight: full \? "100%" : "min\(760px, 100%\)"/,
-  );
-  // Only blocks that scroll sideways count, and the fit never shrinks again while it is read.
-  assert.match(dialogOnly, /querySelectorAll<HTMLElement>\("pre, \.markdown-table-wrap"\)/);
-  assert.match(dialogOnly, /block\.scrollWidth - block\.clientWidth/);
-  assert.match(dialogOnly, /prev !== null && prev >= needed \? prev : needed/);
-  // Highlighted code swaps in after the first paint, so the fit watches the body.
-  assert.match(dialogOnly, /new MutationObserver\(fit\)[\s\S]*?observe\(body, \{ childList: true, subtree: true, characterData: true \}\)/);
-
-  // The maximize/restore button sits next to the collapse chevron and only affects this dialog.
-  const header = dialogOnly.slice(dialogOnly.indexOf('role="dialog"'), dialogOnly.indexOf("{request.method === \"confirm\""));
-  assert.match(header, /onClick=\{toggleFull\}[\s\S]*?t\("chat\.extensionMaximize"\)[\s\S]*?t\("chat\.extensionRestoreSize"\)[\s\S]*?<ExtensionSizeIcon expanded=\{full\} \/>[\s\S]*?onClick=\{\(\) => setCollapsed\(true\)\}/);
+test("the old width fitting and maximize button are gone", () => {
+  // 卡片宽度跟随输入框一侧的浮层，不再按扩展正文测量后放大。
+  assert.doesNotMatch(source, /extension-dialog-fit|fitExtensionDialogWidth|EXTENSION_DIALOG_BASE_WIDTH/);
+  assert.doesNotMatch(dialogSource, /toggleFull|extensionMaximize|extensionRestoreSize|ExtensionSizeIcon/);
   assert.doesNotMatch(source, /localStorage|pi-extension-/);
-});
-
-test("shows a custom panel's lines whole instead of scrolling when they are wider than 920px (#947)", () => {
-  // The extension wraps its lines to the width it asked for, so the panel only has to be
-  // as wide as the widest of them, capped to the content region.
-  assert.match(customSource, /width: "max-content",\s+minWidth: "min\(920px, 100%\)",\s+maxWidth: "100%"/);
-  assert.doesNotMatch(customSource.slice(0, customSource.indexOf("\n}\n")), /toggleFull|extensionMaximize/);
 });

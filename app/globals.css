@@ -1700,11 +1700,6 @@ pre, code {
   content-visibility: auto;
   contain-intrinsic-block-size: auto calc(64 * 1.62em);
 }
-/* An extension dialog measures its fences unwrapped (ChatWindow), so it still
-   grows to show them whole where the screen allows. */
-.extension-dialog-measuring .markdown-code-line-text {
-  white-space: pre;
-}
 .markdown-code-header {
   padding: 5px 10px;
   background: var(--bg-panel);
@@ -2996,7 +2991,7 @@ span.token.table {
   gap: 8px;
 }
 
-.ask-questionnaire-options > button {
+.ask-questionnaire-options > :is(button, [role="button"]) {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr);
   gap: 9px;
@@ -3011,9 +3006,9 @@ span.token.table {
   cursor: pointer;
 }
 
-.ask-questionnaire-options > button:hover,
-.ask-questionnaire-options > button:focus-visible,
-.ask-questionnaire-options > button.is-selected {
+.ask-questionnaire-options > :is(button, [role="button"]):hover,
+.ask-questionnaire-options > :is(button, [role="button"]):focus-visible,
+.ask-questionnaire-options > :is(button, [role="button"]).is-selected {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 7%, var(--bg-panel));
 }
@@ -3033,7 +3028,7 @@ span.token.table {
   border-radius: 5px;
 }
 
-.ask-questionnaire-options > button.is-selected .ask-questionnaire-choice {
+.ask-questionnaire-options > :is(button, [role="button"]).is-selected .ask-questionnaire-choice {
   border-color: var(--accent);
   background: var(--accent);
 }
@@ -3045,7 +3040,7 @@ span.token.table {
   white-space: pre-wrap;
 }
 
-.ask-questionnaire-options > button > span:nth-child(2) {
+.ask-questionnaire-options > :is(button, [role="button"]) > span:nth-child(2) {
   min-width: 0;
 }
 
@@ -3158,6 +3153,136 @@ span.token.table {
   cursor: not-allowed;
   opacity: 0.55;
 }
+/* 扩展请求卡（components/ExtensionCard.tsx）：与 ask 问卷同一张卡，只多一个方法徽标与一个动作按钮（custom 面板的关闭）。 */
+.ask-questionnaire.is-wide {
+  max-width: 100%;
+}
+
+.extension-card-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 7px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ask-questionnaire-tabs .extension-card-meta {
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.extension-card-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  padding-right: 12px;
+}
+
+.extension-card-stop {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-muted);
+  background: var(--bg-panel);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.extension-card-stop:hover,
+.extension-card-stop:focus-visible {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.ask-questionnaire-body.is-flush {
+  padding: 0;
+}
+
+/* select 选项的正文是 markdown：段落收紧，不能把行高撑成一段话。 */
+.ask-questionnaire-options .ask-questionnaire-option-text {
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.ask-questionnaire-options .ask-questionnaire-option-text .markdown-body > :first-child {
+  margin-top: 0;
+}
+
+.ask-questionnaire-options .ask-questionnaire-option-text .markdown-body > :last-child {
+  margin-bottom: 0;
+}
+
+.ask-questionnaire-options .ask-questionnaire-option-text pre,
+.ask-questionnaire-options .ask-questionnaire-option-text .markdown-table-wrap {
+  margin: 6px 0 0;
+}
+
+/* confirm/input/editor 的正文控件与 select 的自定义答案走同一套输入框外观。 */
+.ask-questionnaire-body .ask-questionnaire-field {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 2px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  outline: none;
+  color: var(--text);
+  background: var(--bg-panel);
+  font: inherit;
+}
+
+.ask-questionnaire-body .ask-questionnaire-field:focus-visible {
+  border-color: var(--accent);
+}
+
+.ask-questionnaire-body textarea.ask-questionnaire-field.is-editor {
+  min-height: 220px;
+  resize: vertical;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+/* 终端式扩展面板：字符画自己滚动，卡片正文不留内边距。 */
+.extension-card-terminal {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.extension-card-terminal pre {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 14px;
+  overflow: auto;
+  color: var(--text);
+  background: var(--bg-panel);
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.ask-questionnaire-body.is-flush {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 终端式面板按扩展自己量好的列数排版，允许比输入框更宽；其余卡片仍与输入框等宽。 */
+.ask-input-flyout-content:has(.ask-questionnaire.is-wide) {
+  max-width: min(1120px, 100%);
+}
+
 
 @media (max-width: 640px) {
   .chat-window {

@@ -26,9 +26,9 @@ Object.defineProperties(globalThis, {
 const { act, cleanup, fireEvent, render, screen } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, {
   jsx: { runtime: "automatic" }, tsconfigPaths: true,
-  virtualModules: { "./AskDialog.module.css": new Proxy({}, { get: (_target, key) => String(key) }) },
 });
 const { AskInputFlyout } = await jiti.import("./AskInputFlyout.tsx");
+const { AskQuestionnaire } = await jiti.import("./AskQuestionnaire.tsx");
 const { I18nContext } = await jiti.import("@/hooks/useI18n");
 const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
 const I18nProvider = createEnglishTestProvider(I18nContext);
@@ -51,13 +51,23 @@ function mount(t, questions = [question]) {
     if (this.classList.contains("ask-input-flyout")) return { top: bounds.bottom - 560, bottom: bounds.bottom };
     return { top: 0, bottom: 0 };
   });
-  const ask = { kind: "questionnaire", value: { toolCallId: "ask-mobile", questions, submitting: false, error: null } };
+  const questionnaire = { toolCallId: "ask-mobile", questions, submitting: false, error: null };
   const submitted = [];
-  const actions = { submitQuestionnaire: (answers) => submitted.push(answers), cancelQuestionnaire() {}, select() {}, cancelSelect() {}, submitCustom() {}, stop() {} };
   // 收起状态由父级持有（首屏重挂载时不会复位），所以这里也得给它一个状态容器。
   const Harness = () => {
     const [collapsed, setCollapsed] = React.useState(false);
-    return React.createElement(AskInputFlyout, { ask, actions, isMobile: true, collapsed, onCollapsedChange: setCollapsed });
+    return React.createElement(AskInputFlyout, {
+      flyoutId: "ask-mobile",
+      title: questions[0]?.question ?? "",
+      isMobile: true,
+      collapsed,
+      onCollapsedChange: setCollapsed,
+    }, React.createElement(AskQuestionnaire, {
+      questionnaire,
+      onSubmit: (answers) => submitted.push(answers),
+      onCancel() {},
+      onCollapse: () => setCollapsed(true),
+    }));
   };
   const view = render(React.createElement(I18nProvider, null,
     React.createElement("div", { className: "chat-window" },
@@ -95,7 +105,7 @@ test("移动端收起再展开保留已填答案和滚动位置，底部提交�
   body.scrollTop = 350;
   fireEvent.click(screen.getByRole("button", { name: "Collapse question" }));
   assert.equal(screen.queryByRole("dialog"), null);
-  fireEvent.click(screen.getByRole("button", { name: "Expand question" }));
+  fireEvent.click(screen.getByRole("button", { name: /Awaiting response/ }));
   assert.equal(view.container.querySelector(".ask-questionnaire-body"), body);
   assert.equal(body.scrollTop, 350);
   fireEvent.click(screen.getByRole("button", { name: "Submit answers" }));

@@ -10,7 +10,6 @@ import { normalizeCustomPanelLines, parseAnsiLine, stripAnsi } from "@/lib/ansi"
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
 import { collapsesProcessDetails, countToolCallBlocks, hasAssistantAnswer, hasAssistantFinalAnswer, getDisplayableAssistantBlocks, isAssistantBodyBlock, isHiddenCustomMessage, getTurnAnchors, hasTurnRef, LIVE_OUTPUT_PREVIEW_LINES, liveOutputPreview } from "@/lib/message-display";
-import { EXTENSION_DIALOG_BASE_WIDTH, fitExtensionDialogWidth } from "@/lib/extension-dialog-fit";
 import { windowOffsetForGroup } from "@/lib/render-window-offset";
 import { getTurnDurationMs } from "@/lib/turn-duration";
 import { compactNotificationText, getAssistantNotificationPreview, NOTIFICATION_TITLE_CHARS } from "@/lib/notification-text";
@@ -24,6 +23,9 @@ import { StreamingReply } from "./StreamingReply";
 import { selectHasStreamingContent, selectIsStreaming, selectStreamingProcessBlockCount, useStreamingSelector } from "@/hooks/useStreamingSelector";
 import { MarkdownBody } from "./MarkdownBody";
 import { AskInputFlyout } from "./AskInputFlyout";
+import { AskDialog } from "./AskDialog";
+import { AskQuestionnaire } from "./AskQuestionnaire";
+import { ExtensionCard } from "./ExtensionCard";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { ChatMinimap, useMessageRefs } from "./ChatMinimap";
@@ -1405,44 +1407,80 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     />
   );
 
-  // ask 浮层锚定在输入框上方，内部自行管理折叠和新请求重置。
-  const selectAskRequest = extensionDialog?.method === "select" ? extensionDialog : null;
-  const askFlyoutRequest = askQuestionnaire
-    ? { kind: "questionnaire" as const, value: askQuestionnaire }
-    : selectAskRequest
-      ? { kind: "select" as const, value: selectAskRequest }
-      : null;
-  const askFlyoutId = askFlyoutRequest
-    ? askFlyoutRequest.kind === "questionnaire" ? askFlyoutRequest.value.toolCallId : askFlyoutRequest.value.id
+  // 提示浮层锚定在输入框上方：ask 问卷、扩展请求（选择/确认/输入/编辑）与终端式面板共用同一处，
+  // 卡片外观也统一成 ask 问卷那一套（components/ExtensionCard.tsx）。同一时刻只显示一条，优先
+  // 问卷、其次扩展请求、最后 custom 面板：以前它们分别是三套浮层，会互相叠在一起。
+  const pendingExtensionDialog = !askQuestionnaire && extensionDialog && extensionDialog.method !== "select"
+    ? extensionDialog
     : null;
-  const askDialogElement = askFlyoutRequest ? (
-    <AskInputFlyout
-      ask={askFlyoutRequest}
-      isMobile={isMobile}
-      collapsed={askFlyoutId !== null && collapsedAskId === askFlyoutId}
-      onCollapsedChange={(nextCollapsed) => setCollapsedAskId(nextCollapsed ? askFlyoutId : null)}
-      actions={{
-        submitQuestionnaire: submitAskQuestionnaire,
-        cancelQuestionnaire: cancelAskQuestionnaire,
-        select: (request, value) => respondToExtensionUi(request, { value }),
-        cancelSelect: (request) => respondToExtensionUi(request, { cancelled: true }),
-        submitCustom: (request, sentinelText, text) => {
-          // 先回送 sentinel 原文触发 pi 的 input 分支，同时登记待提交文本，
-          // 随后的 input 请求到达时由 useAgentSession 自动应答（不弹窗）。
-          const prefix = request.title.split("\n\n--- ")[0];
-          armCustomAnswer(prefix, text);
-          respondToExtensionUi(request, { value: sentinelText });
-        },
-        stop: handleAbort,
-      }}
+  const pendingCustomUi = !askQuestionnaire && !extensionDialog ? extensionCustomUi : null;
+  const askFlyoutId = askQuestionnaire?.toolCallId ?? extensionDialog?.id ?? pendingCustomUi?.id ?? null;
+  const askFlyoutTitle = askQuestionnaire
+    ? askQuestionnaire.questions[0]?.question ?? ""
+    : extensionDialog
+      ? stripAnsi(extensionDialog.title)
+      : t("chat.extensionPanel");
+  // 收起时卡片只是隐藏，不卸载：展开回来要知道该让哪个控件重新拿到焦点。
+  const askFlyoutCollapsed = askFlyoutId !== null && collapsedAskId === askFlyoutId;
+  const askFlyoutCard = askQuestionnaire ? (
+    <AskQuestionnaire
+      key={askQuestionnaire.toolCallId}
+      questionnaire={askQuestionnaire}
+      onSubmit={submitAskQuestionnaire}
+      onCancel={cancelAskQuestionnaire}
+      onCollapse={() => setCollapsedAskId(askQuestionnaire.toolCallId)}
     />
+  ) : extensionDialog?.method === "select" ? (
+    <AskDialog
+      request={extensionDialog}
+      onSelect={(request, value) => respondToExtensionUi(request, { value })}
+      onCancel={(request) => respondToExtensionUi(request, { cancelled: true })}
+      onCustomSubmit={(request, sentinelText, text) => {
+        // 先回送 sentinel 原文触发 pi 的 input 分支，同时登记待提交文本，
+        // 随后的 input 请求到达时由 useAgentSession 自动应答（不弹窗）。
+        const prefix = request.title.split("\n\n--- ")[0];
+        armCustomAnswer(prefix, text);
+        respondToExtensionUi(request, { value: sentinelText });
+      }}
+      onCollapse={() => setCollapsedAskId(extensionDialog.id)}
+    />
+  ) : pendingExtensionDialog ? (
+    <ExtensionDialog
+      key={pendingExtensionDialog.id}
+      request={pendingExtensionDialog}
+      onRespond={respondToExtensionUi}
+      onCollapse={() => setCollapsedAskId(pendingExtensionDialog.id)}
+      collapsed={askFlyoutCollapsed}
+    />
+  ) : pendingCustomUi ? (
+    <ExtensionCustomPanel
+      key={pendingCustomUi.id}
+      request={pendingCustomUi}
+      onInput={sendExtensionCustomInput}
+      onCollapse={() => setCollapsedAskId(pendingCustomUi.id)}
+      collapsed={askFlyoutCollapsed}
+    />
+  ) : null;
+  const askDialogElement = askFlyoutId !== null && askFlyoutCard ? (
+    <AskInputFlyout
+      flyoutId={askFlyoutId}
+      title={askFlyoutTitle}
+      expiresAt={!askQuestionnaire && extensionDialog?.method === "select" ? extensionDialog.expiresAt : undefined}
+      isMobile={isMobile}
+      collapsed={askFlyoutCollapsed}
+      onCollapsedChange={(nextCollapsed) => setCollapsedAskId(nextCollapsed ? askFlyoutId : null)}
+    >
+      {askFlyoutCard}
+    </AskInputFlyout>
   ) : null;
   // 首屏加载中或加载失败时整块聊天区被空状态替换，输入框也还没挂载；但 ask 问卷与待处理
   // 选择只依赖事件流（服务端按连接重放），与 /context 的进度无关。把它单独锚在面板底部，
   // 切换到一个很长的会话、慢网，或首屏被外部写入挡住时，用户不必等首屏落地（或刷新）才看到。
-  const pendingAskSlot = askDialogElement ? (
+  // 扩展请求（确认/输入）只在正常分支渲染：它们要能回送响应，加载失败时挂出来只是死路。
+  const askOnlyElement = askQuestionnaire || extensionDialog?.method === "select" ? askDialogElement : null;
+  const pendingAskSlot = askOnlyElement ? (
     <div className="chat-main-pane relative flex flex-shrink-0 flex-col pb-4">
-      <div className="relative">{askDialogElement}</div>
+      <div className="relative">{askOnlyElement}</div>
     </div>
   ) : null;
 
@@ -1654,12 +1692,6 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       ) : (
       <>
       <div className="chat-scroll-pane relative flex min-h-0 min-w-0 flex-1 overflow-hidden">
-        {extensionDialog && extensionDialog.method !== "select" && !askQuestionnaire && (
-          <ExtensionDialog key={extensionDialog.id} request={extensionDialog} onRespond={respondToExtensionUi} />
-        )}
-        {extensionCustomUi && (
-          <ExtensionCustomPanel key={extensionCustomUi.id} request={extensionCustomUi} onInput={sendExtensionCustomInput} />
-        )}
         <div className="notice-shelf-overlay">
           <NoticeShelf
             notices={notices}
@@ -2386,91 +2418,29 @@ type ExtensionDialogRequest = Extract<ExtensionUiRequest, { method: "confirm" | 
 const SECRET_INPUT_MARKER = "\u0000";
 
 
-function getExtensionDialogSummary(request: ExtensionDialogRequest): string | undefined {
-  if (request.method !== "confirm") return undefined;
-  return stripAnsi(request.message).split("\n").find((line) => line.trim())?.trim();
-}
-
-/** "+N more": requests of the same kind queued behind the one on screen, each shown once that one closes. */
-function ExtensionWaitingCount({ count }: { count: number }) {
-  const { t } = useI18n();
-  if (count <= 0) return null;
-  return (
-    <span style={{ fontSize: 11, fontWeight: 650, color: "var(--accent)", whiteSpace: "nowrap", flexShrink: 0 }}>
-      {t("chat.extensionMoreWaiting", { count })}
-    </span>
-  );
-}
-
-/** Corner brackets pointing outward; when expanded they point inward (restore). */
-function ExtensionSizeIcon({ expanded }: { expanded: boolean }) {
-  return (
-    <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      {expanded
-        ? <path d="M3.5 1v2.5H1M6.5 1v2.5H9M6.5 9v-2.5H9M3.5 9v-2.5H1" />
-        : <path d="M1 3.5V1h2.5M6.5 1H9v2.5M9 6.5V9H6.5M3.5 9H1V6.5" />}
-    </svg>
-  );
-}
 
 function ExtensionDialog({
   request,
-  waitingCount = 0,
   onRespond,
+  onCollapse,
+  collapsed,
 }: {
   request: ExtensionDialogRequest;
-  /** Further dialogs queued behind this one; each opens after this one is answered. */
-  waitingCount?: number;
+  /** 排在后面的同类请求由服务端按序下发，答完这条才轮到下一条。 */
   onRespond: (request: ExtensionDialogRequest, response: { value: string } | { confirmed: boolean } | { cancelled: true }) => void;
+  onCollapse: () => void;
+  /** 卡片在浮层里只是被隐藏：展开回来要把焦点还给输入框。 */
+  collapsed: boolean;
 }) {
   const { t } = useI18n();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const [value, setValue] = useState(request.method === "editor" ? request.prefill ?? "" : "");
-  const [collapsed, setCollapsed] = useState(false);
-  // Dialogs open at the historical width and grow only when their own content cannot
-  // fit (a code block or table that would scroll sideways), so no extension has to ask
-  // for room. The maximize button is the user's own override for this dialog (#947).
-  const dialogRef = useRef<HTMLDivElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const [fitWidth, setFitWidth] = useState<number | null>(null);
-  const [full, setFull] = useState(false);
-  const toggleFull = useCallback(() => setFull((prev) => !prev), []);
   const [now, setNow] = useState(() => Date.now());
-  const summary = getExtensionDialogSummary(request);
   const remainingSeconds = request.expiresAt === undefined
     ? null
     : Math.max(0, Math.ceil((request.expiresAt - now) / 1000));
-
-  useLayoutEffect(() => {
-    if (collapsed) return;
-    const dialog = dialogRef.current;
-    const body = bodyRef.current;
-    if (!dialog || !body) return;
-    let disposed = false;
-    const fit = () => {
-      if (disposed) return;
-      const blocks = body.querySelectorAll<HTMLElement>("pre, .markdown-table-wrap");
-      if (blocks.length === 0) return;
-      // Code fences wrap their long lines; measured unwrapped, they still widen
-      // the dialog as far as the screen allows and wrap only past that. The
-      // class is an attribute change, which the observer below does not watch.
-      body.classList.add("extension-dialog-measuring");
-      const overflows = Array.from(blocks, (block) => block.scrollWidth - block.clientWidth);
-      body.classList.remove("extension-dialog-measuring");
-      const needed = fitExtensionDialogWidth(dialog.offsetWidth, overflows);
-      // Only ever grow: shrinking again would make the dialog jump while it is read.
-      if (needed !== null) setFitWidth((prev) => (prev !== null && prev >= needed ? prev : needed));
-    };
-    fit();
-    // Highlighted code replaces its plain fallback after the first paint, and a web
-    // font can change glyph widths once it arrives.
-    const mutations = new MutationObserver(fit);
-    mutations.observe(body, { childList: true, subtree: true, characterData: true });
-    void document.fonts?.ready.then(fit);
-    return () => {
-      disposed = true;
-      mutations.disconnect();
-    };
-  }, [collapsed]);
+  const secret = request.method === "input" && request.placeholder?.startsWith(SECRET_INPUT_MARKER);
 
   useEffect(() => {
     setValue(request.method === "editor" ? request.prefill ?? "" : "");
@@ -2483,11 +2453,11 @@ function ExtensionDialog({
     return () => clearInterval(timer);
   }, [request.expiresAt]);
 
-  const countdown = remainingSeconds !== null && (
-    <span style={{ fontSize: 11, color: "var(--text-dim)", whiteSpace: "nowrap", flexShrink: 0 }}>
-      {t("chat.extensionExpiresIn", { seconds: remainingSeconds })}
-    </span>
-  );
+  // 收起时卡片只是隐藏、不卸载；展开回来把焦点还给输入框，接着打就是继续填。
+  useEffect(() => {
+    if (collapsed || request.method === "confirm") return;
+    (request.method === "editor" ? editorRef.current : inputRef.current)?.focus();
+  }, [collapsed, request.method]);
 
   const submitValue = () => {
     if (request.method === "confirm") {
@@ -2496,249 +2466,66 @@ function ExtensionDialog({
       onRespond(request, { value });
     }
   };
+  const cancel = () => onRespond(request, { cancelled: true });
 
   return (
-    <div
+    <ExtensionCard
+      ariaLabel={stripAnsi(request.title)}
+      pill={t("chat.extensionRequest")}
+      meta={remainingSeconds !== null ? (
+        <span className="extension-card-meta">{t("chat.extensionExpiresIn", { seconds: remainingSeconds })}</span>
+      ) : undefined}
+      onCollapse={onCollapse}
       onKeyDown={(event) => {
         if (event.key !== "Escape" || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
         event.preventDefault();
         event.stopPropagation();
-        onRespond(request, { cancelled: true });
+        cancel();
       }}
-      style={{
-        position: "absolute",
-        inset: 0,
-        zIndex: 90,
-        display: "flex",
-        alignItems: collapsed ? "flex-start" : "center",
-        justifyContent: "center",
-        padding: 20,
-        pointerEvents: "none",
-      }}
-    >
-      {collapsed ? (
-        <button
-          type="button"
-          onClick={() => setCollapsed(false)}
-          aria-expanded={false}
-          style={{
-            pointerEvents: "auto",
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            maxWidth: "min(560px, 100%)",
-            width: "100%",
-            padding: "10px 12px",
-            border: "1px solid var(--border)",
-            borderRadius: 8,
-            background: "var(--bg)",
-            boxShadow: "0 12px 32px rgba(0,0,0,0.18)",
-            color: "var(--text)",
-            cursor: "pointer",
-            textAlign: "left",
-          }}
-        >
-          <span style={{ fontSize: 11, fontWeight: 650, color: "var(--accent)", flexShrink: 0 }}>
-            {t("chat.extensionPending")}
-          </span>
-          <span style={{ fontSize: 13, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
-            {stripAnsi(request.title)}
-          </span>
-          {summary && (
-            <span style={{ fontSize: 12, color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "34%", flexShrink: 1 }}>
-              {summary}
-            </span>
-          )}
-          <ExtensionWaitingCount count={waitingCount} />
-          {countdown}
-          <span style={{ fontSize: 12, color: "var(--text-muted)", flexShrink: 0 }}>
-            {t("chat.extensionExpand")}
-          </span>
-        </button>
-      ) : (
-      <div
-        ref={dialogRef}
-        role="dialog"
-        aria-label={stripAnsi(request.title)}
-        style={{
-          pointerEvents: "auto",
-          // "Full" fills the content region above the composer: the overlay is inset:0 with
-          // 20px padding, so 100% keeps that breathing room without covering the input.
-          width: full ? "100%" : `min(${fitWidth ?? EXTENSION_DIALOG_BASE_WIDTH}px, 100%)`,
-          maxHeight: full ? "100%" : "min(760px, 100%)",
-          display: "flex",
-          flexDirection: "column",
-          border: "1px solid var(--border)",
-          borderRadius: 8,
-          background: "var(--bg)",
-          boxShadow: "0 20px 60px rgba(0,0,0,0.28)",
-          overflow: "hidden",
-        }}
-      >
-        <div style={{ flexShrink: 1, minHeight: 0, display: "flex", alignItems: "flex-start", gap: 8, padding: "12px 14px", borderBottom: "1px solid var(--border)", maxHeight: "50vh", overflowY: "auto" }}>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            {/* Pi's TUI shows the title verbatim, newlines included; select/input have no
-                separate message field, so extensions put multi-line text here. */}
-            <div style={{ color: "var(--text)", fontSize: 14, fontWeight: 650, lineHeight: 1.45, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{stripAnsi(request.title)}</div>
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 3, color: "var(--text-dim)", fontSize: 11, fontFamily: "var(--font-mono)" }}>
-              <span>{t("chat.extensionRequest")}</span>
-              <ExtensionWaitingCount count={waitingCount} />
-              {countdown}
-            </div>
+      footer={(
+        <>
+          <button type="button" autoFocus={request.method === "confirm"} onClick={cancel}>{t("chat.cancel")}</button>
+          <div>
+            <button type="button" className="is-primary" onClick={submitValue}>
+              {request.method === "confirm" ? t("chat.confirm") : t("chat.submit")}
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={toggleFull}
-            title={full ? t("chat.extensionRestoreSize") : t("chat.extensionMaximize")}
-            aria-label={full ? t("chat.extensionRestoreSize") : t("chat.extensionMaximize")}
-            style={{
-              display: "grid",
-              placeItems: "center",
-              width: 28,
-              height: 28,
-              borderRadius: 6,
-              border: "1px solid var(--border)",
-              background: "var(--bg-panel)",
-              color: "var(--text-muted)",
-              cursor: "pointer",
-              flexShrink: 0,
-            }}
-          >
-            <ExtensionSizeIcon expanded={full} />
-          </button>
-          <button
-            type="button"
-            onClick={() => setCollapsed(true)}
-            aria-expanded={true}
-            title={t("chat.extensionCollapse")}
-            aria-label={t("chat.extensionCollapse")}
-            style={{
-              display: "grid",
-              placeItems: "center",
-              width: 28,
-              height: 28,
-              borderRadius: 6,
-              border: "1px solid var(--border)",
-              background: "var(--bg-panel)",
-              color: "var(--text-muted)",
-              cursor: "pointer",
-              flexShrink: 0,
-            }}
-          >
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <polyline points="2 3.5 5 6.5 8 3.5" />
-            </svg>
-          </button>
-        </div>
-
-        <div
-          ref={bodyRef}
-          style={{
-            padding: 14,
-            flex: "1 1 auto", minHeight: 0, overflowY: "auto",
-          }}
-        >
-          {request.method === "confirm" && (
-            <MarkdownBody>{stripAnsi(request.message)}</MarkdownBody>
-          )}
-          {request.method === "input" && (
-            <input
-              autoFocus
-              type={request.placeholder?.startsWith(SECRET_INPUT_MARKER) ? "password" : "text"}
-              autoComplete={request.placeholder?.startsWith(SECRET_INPUT_MARKER) ? "new-password" : undefined}
-              spellCheck={request.placeholder?.startsWith(SECRET_INPUT_MARKER) ? false : undefined}
-              value={value}
-              placeholder={request.placeholder?.replace(SECRET_INPUT_MARKER, "")}
-              onChange={(e) => setValue(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) submitValue();
-              }}
-              style={{
-                width: "100%",
-                padding: "9px 10px",
-                borderRadius: 7,
-                border: "1px solid var(--border)",
-                background: "var(--bg-panel)",
-                color: "var(--text)",
-                outline: "none",
-                fontSize: 13,
-              }}
-            />
-          )}
-          {request.method === "editor" && (
-            <textarea
-              autoFocus
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) submitValue();
-              }}
-              style={{
-                width: "100%",
-                minHeight: 220,
-                padding: 10,
-                borderRadius: 7,
-                border: "1px solid var(--border)",
-                background: "var(--bg-panel)",
-                color: "var(--text)",
-                outline: "none",
-                resize: "vertical",
-                fontSize: 13,
-                lineHeight: 1.55,
-                fontFamily: "var(--font-mono)",
-              }}
-            />
-          )}
-        </div>
-
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, padding: "10px 14px", borderTop: "1px solid var(--border)", background: "var(--bg-panel)" }}>
-          <button
-            autoFocus={request.method === "confirm"}
-            onClick={() => onRespond(request, { cancelled: true })}
-            style={{
-              padding: "6px 10px",
-              borderRadius: 6,
-              border: "1px solid var(--border)",
-              background: "var(--bg)",
-              color: "var(--text-muted)",
-              cursor: "pointer",
-            }}
-          >
-             {t("chat.cancel")}
-          </button>
-          {request.method === "confirm" ? (
-            <button
-              onClick={submitValue}
-              style={{
-                padding: "6px 10px",
-                borderRadius: 6,
-                border: "1px solid var(--accent)",
-                background: "var(--accent)",
-                color: "var(--accent-contrast)",
-                cursor: "pointer",
-              }}
-            >
-               {t("chat.confirm")}
-            </button>
-          ) : (
-            <button
-              onClick={submitValue}
-              style={{
-                padding: "6px 10px",
-                borderRadius: 6,
-                border: "1px solid var(--accent)",
-                background: "var(--accent)",
-                color: "var(--accent-contrast)",
-                cursor: "pointer",
-              }}
-            >
-               {t("chat.submit")}
-            </button>
-          )}
-        </div>
-      </div>
+        </>
       )}
-    </div>
+    >
+      {/* pi 的 TUI 原样显示 title（含换行）：select/input/editor 没有独立的 message 字段，
+          多行说明都写在 title 里。 */}
+      <h2>{stripAnsi(request.title)}</h2>
+      {request.method === "confirm" && <MarkdownBody>{stripAnsi(request.message)}</MarkdownBody>}
+      {request.method === "input" && (
+        <input
+          ref={inputRef}
+          autoFocus
+          className="ask-questionnaire-field"
+          type={secret ? "password" : "text"}
+          autoComplete={secret ? "new-password" : undefined}
+          spellCheck={secret ? false : undefined}
+          value={value}
+          placeholder={request.placeholder?.replace(SECRET_INPUT_MARKER, "")}
+          onChange={(event) => setValue(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) submitValue();
+          }}
+        />
+      )}
+      {request.method === "editor" && (
+        <textarea
+          ref={editorRef}
+          autoFocus
+          className="ask-questionnaire-field is-editor"
+          value={value}
+          onChange={(event) => setValue(event.target.value)}
+          onKeyDown={(event) => {
+            if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) submitValue();
+          }}
+        />
+      )}
+    </ExtensionCard>
   );
 }
 
@@ -2754,20 +2541,20 @@ function renderAnsiLine(line: string, keyPrefix: string): ReactNode[] {
 
 function ExtensionCustomPanel({
   request,
-  waitingCount = 0,
   onInput,
+  onCollapse,
+  collapsed,
 }: {
   request: ExtensionCustomRequest;
-  /** Further custom panels queued behind this one; each opens after this one closes. */
-  waitingCount?: number;
   onInput: (request: ExtensionCustomRequest, data: string) => void;
+  onCollapse: () => void;
+  /** 收起时卡片只是隐藏、不卸载：展开回来要把键盘焦点还给面板。 */
+  collapsed: boolean;
 }) {
   const { t } = useI18n();
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const composingRef = useRef(false);
-  const [collapsed, setCollapsed] = useState(false);
   const displayLines = normalizeCustomPanelLines(request.lines);
-  const summary = displayLines.map(stripAnsi).find((line) => line.trim())?.trim();
   // A phone's soft keyboard has no arrows or Esc, which most panels navigate with.
   // The panel is keyed by its request, so a pending CTRL or ALT ends with it.
   const showExtraKeys = useTerminalExtraKeysVisible();
@@ -2777,90 +2564,32 @@ function ExtensionCustomPanel({
   // CSI arrows (`ESC [ A`), as a hardware arrow key does here (toTerminalKeyData).
   const sendExtraKey = (key: TerminalExtraKey) => onInput(request, terminalExtraKeySequence(key, consumeModifiers(), false));
 
+  // 补回被收起时夺走的焦点：面板靠隐藏的 textarea 收键盘，没有焦点就敲不进命令。
   useEffect(() => {
     if (!collapsed) inputRef.current?.focus();
   }, [collapsed]);
 
   return (
-    <div
-      style={{
-        position: "absolute",
-        inset: 0,
-        zIndex: 95,
-        display: "flex",
-        alignItems: collapsed ? "flex-start" : "center",
-        justifyContent: "center",
-        padding: 20,
-        pointerEvents: "none",
-      }}
+    // 终端式面板：扩展自己画好整块字符画，这里只给同一张请求卡的外壳与按键通道。
+    <ExtensionCard
+      ariaLabel={t("chat.extensionPanel")}
+      pill={t("chat.extensionPanel")}
+      className="extension-custom-panel"
+      wide
+      flushBody
+      onCollapse={onCollapse}
+      onStop={() => onInput(request, "\x03")}
+      stopLabel={t("chat.close")}
     >
-      {collapsed ? (
-        <button
-          type="button"
-          onClick={() => setCollapsed(false)}
-          aria-expanded={false}
-          style={{
-            pointerEvents: "auto",
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            maxWidth: "min(920px, 100%)",
-            width: "100%",
-            padding: "10px 12px",
-            border: "1px solid var(--border)",
-            borderRadius: 8,
-            background: "var(--bg)",
-            boxShadow: "0 12px 32px rgba(0,0,0,0.18)",
-            color: "var(--text)",
-            cursor: "pointer",
-            textAlign: "left",
-          }}
-        >
-          <span style={{ fontSize: 11, fontWeight: 650, color: "var(--accent)", flexShrink: 0 }}>
-            {t("chat.extensionPending")}
-          </span>
-          <span style={{ fontSize: 13, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
-            {t("chat.extensionPanel")}
-          </span>
-          {summary && (
-            <span style={{ fontSize: 12, color: "var(--text-dim)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "34%", flexShrink: 1 }}>
-              {summary}
-            </span>
-          )}
-          <ExtensionWaitingCount count={waitingCount} />
-          <span style={{ fontSize: 12, color: "var(--text-muted)", flexShrink: 0 }}>
-            {t("chat.extensionExpand")}
-          </span>
-        </button>
-      ) : (
       <div
-        role="dialog"
-        className="extension-custom-panel"
+        className="extension-card-terminal"
         onClick={(event) => {
           if (!(event.target as HTMLElement).closest("button")) inputRef.current?.focus();
-        }}
-        style={{
-          pointerEvents: "auto",
-          position: "relative",
-          // The extension already wrapped its lines to the width it asked for; show them
-          // whole when that is wider than the usual 920px instead of scrolling sideways.
-          width: "max-content",
-          minWidth: "min(920px, 100%)",
-          maxWidth: "100%",
-          maxHeight: "min(760px, 100%)",
-          display: "flex",
-          flexDirection: "column",
-          border: "1px solid var(--border)",
-          borderRadius: 8,
-          background: "var(--bg)",
-          boxShadow: "0 20px 60px rgba(0,0,0,0.28)",
-          overflow: "hidden",
-          outline: "none",
         }}
       >
         <textarea
           ref={inputRef}
-           aria-label={t("chat.extensionInput")}
+          aria-label={t("chat.extensionInput")}
           autoCapitalize="off"
           autoComplete="off"
           autoCorrect="off"
@@ -2906,63 +2635,7 @@ function ExtensionCustomPanel({
             pointerEvents: "none",
           }}
         />
-        <div style={{ flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "10px 12px", borderBottom: "1px solid var(--border)" }}>
-           <div style={{ color: "var(--text)", fontSize: 13, fontWeight: 650 }}>{t("chat.extensionPanel")}</div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <ExtensionWaitingCount count={waitingCount} />
-            <button
-              type="button"
-              onClick={() => setCollapsed(true)}
-              aria-expanded={true}
-              title={t("chat.extensionCollapse")}
-              aria-label={t("chat.extensionCollapse")}
-              style={{
-                display: "grid",
-                placeItems: "center",
-                width: 28,
-                height: 28,
-                borderRadius: 6,
-                border: "1px solid var(--border)",
-                background: "var(--bg-panel)",
-                color: "var(--text-muted)",
-                cursor: "pointer",
-                flexShrink: 0,
-              }}
-            >
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <polyline points="2 3.5 5 6.5 8 3.5" />
-              </svg>
-            </button>
-            <button
-              onClick={() => onInput(request, "\x03")}
-              style={{
-                padding: "5px 9px",
-                borderRadius: 6,
-                border: "1px solid var(--border)",
-                background: "var(--bg-panel)",
-                color: "var(--text-muted)",
-                cursor: "pointer",
-                fontSize: 12,
-              }}
-            >
-               {t("chat.close")}
-            </button>
-          </div>
-        </div>
-        <pre
-          style={{
-            margin: 0,
-            padding: 14,
-            minHeight: 0,
-            overflow: "auto",
-            background: "var(--bg-panel)",
-            color: "var(--text)",
-            fontFamily: "var(--font-mono)",
-            fontSize: 13,
-            lineHeight: 1.45,
-            whiteSpace: "pre",
-          }}
-        >
+        <pre>
           {(displayLines.length ? displayLines : [""]).map((line, index, allLines) => (
             <Fragment key={index}>
               {renderAnsiLine(line, `line-${index}`)}
@@ -2972,7 +2645,7 @@ function ExtensionCustomPanel({
         </pre>
         {showExtraKeys && <TerminalExtraKeys modifiers={modifiers} onKey={sendExtraKey} onToggleModifier={toggleModifier} />}
       </div>
-      )}
-    </div>
+    </ExtensionCard>
   );
 }
+
