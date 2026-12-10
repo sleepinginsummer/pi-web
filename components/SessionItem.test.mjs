@@ -38,7 +38,9 @@ test("置顶装饰标记在桌面选中和悬浮时保持置顶显示", () => {
   assert.match(source, /aria-pressed=\{tone === "pin" \|\| tone === "topPin" \? pressed : undefined\}/);
   assert.doesNotMatch(source, /paddingRight: !isMobile \? DESKTOP_SESSION_ACTIONS_WIDTH \+ 8 : 0/);
   assert.match(source, /background: hovered \|\| isSelected \? \(isSelected \? "var\(--session-selected-bg\)" : "var\(--bg-hover\)"\) : "transparent"/);
-  assert.match(source, /pointerEvents: hovered \|\| isSelected \? "auto" : "none"/);
+  // 容器只做底衬，命中交给按钮：hover 时不能整条盖住标题（点标题会误触删除）。
+  assert.match(source, /pointerEvents: "none"/);
+  assert.match(source, /pointerEvents: "auto"/);
 });
 
 

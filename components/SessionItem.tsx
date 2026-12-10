@@ -118,7 +118,7 @@ function SessionActionButton({ mobile, open, label, pressed, tone, onClick, chil
       aria-label={label}
       aria-pressed={tone === "pin" || tone === "topPin" ? pressed : undefined}
       onClick={onClick}
-      style={{ width: mobile ? SESSION_SWIPE_ACTION_BUTTON_WIDTH : DESKTOP_ACTION_BUTTON_WIDTH, height: mobile ? ITEM_HEIGHT : 32, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, flexShrink: 0, border: mobile ? "none" : `1px solid ${borderColor}`, borderRadius: mobile ? 0 : 7, boxShadow: mobile ? "inset 1px 0 var(--border)" : undefined, background, color, cursor: "pointer", touchAction: "manipulation", transition: "background 0.12s, color 0.12s, border-color 0.12s" }}
+      style={{ width: mobile ? SESSION_SWIPE_ACTION_BUTTON_WIDTH : DESKTOP_ACTION_BUTTON_WIDTH, height: mobile ? ITEM_HEIGHT : 32, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, flexShrink: 0, border: mobile ? "none" : `1px solid ${borderColor}`, borderRadius: mobile ? 0 : 7, boxShadow: mobile ? "inset 1px 0 var(--border)" : undefined, pointerEvents: "auto", background, color, cursor: "pointer", touchAction: "manipulation", transition: "background 0.12s, color 0.12s, border-color 0.12s" }}
     >
       {children}
     </button>
@@ -433,7 +433,9 @@ function SessionRowContent({ session, view, actions }: {
               width: DESKTOP_SESSION_ACTIONS_WIDTH,
               height: 32,
               transform: "translateY(-50%)",
-              pointerEvents: hovered || isSelected ? "auto" : "none",
+              // 容器只负责底衬：命中交给里面的按钮，否则 hover 时它会盖住标题右半边，
+              // 点标题会落到「删除」这类按钮上。
+              pointerEvents: "none",
               background: hovered || isSelected ? (isSelected ? "var(--session-selected-bg)" : "var(--bg-hover)") : "transparent",
               boxShadow: hovered || isSelected ? `-10px 0 8px -2px ${isSelected ? "var(--session-selected-bg)" : "var(--bg-hover)"}` : "none",
               zIndex: 2,
