@@ -520,14 +520,16 @@ export function TreeNode({
     }
   }, [node.fullPath, node.outsideLinkEncloses, pendingLinkTarget, loadChildren, t]);
 
-  // 桌面悬浮与移动端左滑共用同一组操作按钮；移动端位置紧，只留图标。
-  const renderTreeNodeActions = (compact?: boolean) => (
+  // 桌面悬浮与移动端左滑共用同一组操作按钮。桌面只留图标（标签比图标宽三倍，
+  // 336px 的侧栏里会把文件名挤成 0 宽），移动端左滑更窄，只剩一个 @。
+  const renderTreeNodeActions = (options?: { compact?: boolean; iconOnly?: boolean }) => (
     <FileTreeNodeActions
       fullPath={node.fullPath}
       isDirectory={node.isDir}
       cwd={cwd}
       onAtMention={onAtMention}
-      compact={compact}
+      compact={options?.compact}
+      iconOnly={options?.iconOnly}
       labels={{
         download: t("files.download"),
         insertPath: t("files.insertPath"),
@@ -716,7 +718,7 @@ export function TreeNode({
         )}
         {!isMobile && !renaming && (hovered || manage?.menuPath === node.fullPath) && (
           <>
-            {renderTreeNodeActions()}
+            {renderTreeNodeActions({ iconOnly: true })}
             {manage && (
               <button
                 type="button"
@@ -771,7 +773,7 @@ export function TreeNode({
               zIndex: 2,
             }}
           >
-            {renderTreeNodeActions(true)}
+            {renderTreeNodeActions({ compact: true })}
           </div>
         )}
       </div>

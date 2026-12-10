@@ -44,9 +44,9 @@
 - Open folders are kept per cwd for the page's life (`lib/file-tree-expansion.ts`: a module-level LRU of 20 folders, the one left longest ago dropped first; gone on reload). A cwd change saves the outgoing folder's set and restores the incoming one's (none for a folder not kept), so picking a session in another project and coming back does not fold the tree; an explorer that unmounts saves its set too. Highlights and the upload summary, conflict and error still start over. Nothing is listed ahead: the roots unmount while the new cwd loads, so each restored folder mounts open and lists itself (`TreeNode`'s mount effect), level by level as its parents list. A folder gone since is never listed, so its path never matches and stays inert; one that fails to list shows the error in place. The set saved is the one last committed (`expandedPathsRef`, synced by an effect declared before the cwd effect), never the state a cwd-change render still holds.
 
 ## 文件行的操作按钮（桌面悬浮 / 移动端左滑）
-- 桌面：鼠标悬浮这一行时右侧显示 `@提及 / 下载 / 定位`，移开就收起（`components/FileTreeNodeActions.tsx`）。
+- 桌面：鼠标悬浮这一行时右侧只显示三个图标（`@` / 下载 / 定位），移开就收起（`components/FileTreeNodeActions.tsx` 的 `iconOnly`）。**不要把这些按钮换回文字标签**：`@提及`、`在访达中打开` 三个字的宽度是图标的数倍，336px 的侧栏里会把文件名挤成 0 宽——鼠标奔着文件名去点，文件名在悬停瞬间消失，手一落就点到旁边的按钮上（CI 的 `e2e/file-panel.mjs` 也曾因此 30 秒点不到文件）。文字说明留在 `title` / `aria-label` 里。
 - 移动端没有 hover（见 `docs/agents/sessions.md` 的「Message actions on a touch screen」），改成左滑：`TreeNode` 用共用的 `hooks/useSwipeActions.ts`，手势终点是 `FILE_ROW_SWIPE_WIDTH`；操作条是行内绝对定位的一块，跟着 `offset` 从右侧滑入，盖住行尾。悬停状态在移动端直接忽略（`if (!isMobile) setHovered(true)`），所以 Git 标记不会被「一直悬停」吃掉。
-- 操作条在移动端只放一个 `@`（把路径插入聊天，`compact`）：宽 30px，手势终点 40px；没有 `onAtMention` 的场合不接手势，免得滑出一块空白。桌面仍是带文字的 `@提及`、`下载`、`在访达中打开`。
+- 操作条在移动端只放一个 `@`（把路径插入聊天，`compact`）：宽 30px，手势终点 40px；没有 `onAtMention` 的场合不接手势，免得滑出一块空白。桌面走 `iconOnly`，同样只有图标。
 - 一行同一时间只展开一条（`FileExplorer` 的 `swipeOpenPath`）；点这一行只当作收起（`consumeClick()`），点别的行会顺带收起它。`touch-action: pan-y` 保留竖向滚动。
 
 ## File viewer watches (`components/FileViewer.tsx`)
