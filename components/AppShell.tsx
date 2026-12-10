@@ -530,7 +530,7 @@ export function AppShell() {
   const handleSearchTargetHandled = useCallback((target: { sessionId: string; entryId: string }) => {
     setSearchTarget((current) => current === target ? null : current);
   }, []);
-  const { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime } = useRunningSessions();
+  const { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime, getServerNow } = useRunningSessions();
   const hudSubagents = useMemo(() => (
     activeSessionFamily?.subagents.map((sub) => ({
       session: sub,
@@ -1178,6 +1178,7 @@ export function AppShell() {
           : notificationSessionLocateRequest}
         readAt={readAt}
         getUnreadMarkTime={getUnreadMarkTime}
+        getServerNow={getServerNow}
         selectedCwd={selectedSession?.cwd ?? newSessionCwd ?? null}
         onCwdChange={handleCwdChange}
         worktreeState={worktreeState}

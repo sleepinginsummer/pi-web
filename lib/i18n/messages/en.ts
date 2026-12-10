@@ -700,6 +700,7 @@ export const enLocale: LocalePlugin = {
     "sidebar.messagesUnreadOnly": "Unread only",
     "sidebar.readMessages": "Read",
     "sidebar.removeMessage": "Remove this message",
+    "sidebar.sessionGone": "archived or deleted",
     "sidebar.projectFiles": "Files",
     "sidebar.justNow": "just now",
     "sidebar.minutesAgo": "{count} min ago",

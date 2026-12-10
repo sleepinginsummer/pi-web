@@ -154,6 +154,8 @@ interface Props {
   runningSessionTransitions: RunningSessionTransitionEvent;
   readAt: Readonly<Record<string, number>>;
   getUnreadMarkTime: (id: string) => number;
+  /** 服务端时钟的估计：消息时间要和已读回执同域才能判断「别的设备看过没有」。 */
+  getServerNow: () => number;
   locateSessionRequest?: { sessionId: string; revision: number } | null;
   selectedCwd?: string | null;
   onCwdChange?: (cwd: string | null, projectRoot?: string | null, projectKey?: string | null) => void;
@@ -265,7 +267,7 @@ function WorktreeProjectList({
   );
 }
 
-export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onFileEntryMoved, onFileEntryDeleted, onSessionsChange, onOpenSettings }: Props) {
+export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, getServerNow, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onFileEntryMoved, onFileEntryDeleted, onSessionsChange, onOpenSettings }: Props) {
   const { t } = useI18n();
   const isMobile = useIsMobile();
   const {
@@ -557,6 +559,9 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
       ?? (selectedSession?.id === selectedSessionId ? selectedSession?.modified : undefined),
     selectedSessionId && Object.hasOwn(readAt, selectedSessionId) ? readAt[selectedSessionId] : undefined,
     selectedSessionId !== null ? unreadMarks.get(selectedSessionId) : undefined,
+    // 停在「等你回答」上的会话仍算运行中，但用户看到的就是要回答的问题：这时也要写回执，
+    // 否则另一台设备打开它看过之后，这边的黄点消息永远不会跟着已读。
+    selectedSessionId !== null && awaitingInputSessionIds.has(selectedSessionId),
   );
 
   useEffect(() => {
@@ -687,11 +692,11 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   // open session after manually switching worktrees.
   const handleSelectSessionFromList = useCallback((s: SessionInfo, entryId?: string, blockIndex?: number) => {
     setOpenSwipeSessionId(null);
-    if (s.id === selectedSessionId && !entryId) return;
+    // 当前会话同样交给导航层：它不会重开会话，只收起移动端抽屉并把侧栏定位过去。
     if (s.cwd) setSelectedCwd(s.cwd);
     if (!s.path) return;
     onSelectSession(s, false, entryId, blockIndex);
-  }, [onSelectSession, selectedSessionId]);
+  }, [onSelectSession]);
 
   const handleNewSession = useCallback((cwd: string, options?: { topPinOnCreate?: boolean }) => {
     setSelectedCwd(cwd);
@@ -765,7 +770,13 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     project: session ? projectName(sidebarProjectPath(session)) : "",
   }), []);
 
-  // 消息记录 + 已读状态是导轨红点和消息列表的唯一来源，操作后两边同时更新。
+  // 会话归档/删除后消息记录还在：这些行只当历史留着，灰掉并且不响应点击。
+  // 列表还没读完（首次加载或出错）时不判存档，否则所有行会先灰一下。
+  const knownSessionIds = useMemo(() => new Set(visibleSessions.map((session) => session.id)), [visibleSessions]);
+  const sessionAvailableForMessages = useCallback(
+    (sessionId: string) => loading || Boolean(error) || knownSessionIds.has(sessionId),
+    [error, knownSessionIds, loading],
+  );
   const sidebarMessages = useSidebarMessages({
     sessions: visibleSessions,
     unreadSessionIds,
@@ -774,6 +785,9 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     completedTransitions: runningSessionTransitions,
     teamMemberSessionIds,
     leaderSessionIds,
+    selectedSessionId,
+    readAt,
+    getServerNow,
     resolveBucket: resolveMessageBucket,
     describeSession: describeMessageSession,
   });
@@ -1318,6 +1332,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
               {railView === "messages" && (
                 <SidebarMessages
                   messages={sidebarMessages.messages}
+                  sessionAvailable={sessionAvailableForMessages}
                   onOpen={(message) => {
                     sidebarMessages.markRead([message.id]);
                     const target = visibleSessions.find((session) => session.id === message.sessionId);

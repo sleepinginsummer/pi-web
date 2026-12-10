@@ -14,6 +14,8 @@ export function useSessionReadReceipt(
   modified: string | undefined,
   readAt: number | undefined,
   markedAt: number | undefined,
+  /** 会话停在「等你回答」上：仍算运行中，但用户看的就是要回答的问题，可以写回执。 */
+  awaitingInput = false,
 ): void {
   const viewRef = useRef<{
     sessionId: string;
@@ -36,7 +38,8 @@ export function useSessionReadReceipt(
     view.running = running;
 
     const sendRead = () => {
-      if (view.running || !isPageAttended()) return;
+      // 运行中的输出还没看完，不记已读；但停在「等你回答」上是例外——用户看到的就是要回答的问题。
+      if ((view.running && !awaitingInput) || !isPageAttended()) return;
       const completion = view.completion;
       const last = view.lastRequest;
       const known = last?.readAt === undefined ? readAt : Math.max(readAt ?? 0, last.readAt);
@@ -62,5 +65,5 @@ export function useSessionReadReceipt(
     const unsubscribe = subscribePageAttention(sendRead);
     sendRead();
     return unsubscribe;
-  }, [markedAt, modified, readAt, running, sessionId]);
+  }, [awaitingInput, markedAt, modified, readAt, running, sessionId]);
 }

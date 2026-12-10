@@ -15,6 +15,28 @@ test("消息列表是受控组件：状态由 useSidebarMessages 提供", () => 
   assert.doesNotMatch(source, /useState<.*Set<string>/);
 });
 
+test("会话已归档或删除的消息行灰掉、不渲染成按钮", () => {
+  assert.match(source, /sessionAvailable: \(sessionId: string\) => boolean/);
+  assert.match(source, /available=\{sessionAvailable\(message\.sessionId\)\}/);
+  // 打得开才给按钮；打不开给的是不可点的 div，点它不会有任何动作。
+  assert.match(source, /\{available \? \(\n\s*<button type="button" className="sidebar-msg-main" onClick=\{\(\) => onOpen\(message\)\}>/);
+  assert.match(source, /<div className="sidebar-msg-main" title=\{unavailableHint\} aria-disabled="true">/);
+  assert.match(source, /is-unavailable/);
+});
+
+test("已经打开过的会话不必逐条点：页面被看着时它的消息自动算已读", () => {
+  assert.match(hookSource, /subscribePageAttention/);
+  assert.match(hookSource, /if \(!pageAttended \|\| !selectedSessionId\) return;/);
+  assert.match(hookSource, /markSeenSessionsRead\(new Set\(\[selectedSessionId\]\)\)/);
+  // 后台标签页上挂着同一个会话不等于看过。
+  assert.match(hookSource, /isPageAttended\(\)/);
+});
+
+test("别的标签页或另一台设备看过之后，这边的消息也清", () => {
+  assert.match(hookSource, /readAt: Readonly<Record<string, number>>/);
+  assert.match(hookSource, /markReceiptsRead\(current, readAt\)/);
+});
+
 test("事件级 id：ask / 未读 / 完成 / 通知各自按事件生成", () => {
   assert.match(hookSource, /id: `ask:\$\{sessionId\}:\$\{now\}`/);
   assert.match(hookSource, /id: `unread:\$\{sessionId\}:\$\{stamp\}`/);
@@ -37,4 +59,11 @@ test("未读全留、已读只保留最近 30 条；首帧不覆盖已存记录"
   assert.match(libSource, /slice\(0, READ_HISTORY_LIMIT\)/);
   assert.match(hookSource, /skipFirstSaveRef/);
   assert.match(hookSource, /setMessages\(loadSidebarMessages\(\)\)/);
+});
+
+// 消息时间必须和已读回执（服务端时钟）同域，否则「另一台设备已经看过」会因本机时钟偏差误判。
+test("消息时间用服务端时钟，完成消息按服务端记录的完成时间比较", () => {
+  assert.match(hookSource, /const now = getServerNow\(\);/);
+  assert.match(hookSource, /createdAt: getUnreadMarkTime\(sessionId\) \|\| now,/);
+  assert.doesNotMatch(hookSource, /createdAt: Date\.now\(\)/);
 });

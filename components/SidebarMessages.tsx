@@ -38,29 +38,52 @@ function MessageRow({
   onRemove,
   removeLabel,
   timeLabel,
+  available,
+  unavailableHint,
 }: {
   message: SidebarMessage;
   onOpen: (message: SidebarMessage) => void;
   onRemove: (message: SidebarMessage) => void;
+  /** 会话还在列表里才打得开；归档或删除后只留标题快照，行要灰掉。 */
+  available: boolean;
+  unavailableHint: string;
   removeLabel: string;
   timeLabel: string;
 }) {
   const { t } = useI18n();
-  return (
-    <div className={`sidebar-msg is-${message.kind}`}>
-      <button type="button" className="sidebar-msg-main" onClick={() => onOpen(message)}>
-        <span className="sidebar-msg-dot" style={{ background: KIND_DOT[message.kind] }} aria-hidden="true" />
-        <span className="sidebar-msg-body">
-          <span className="sidebar-msg-title">{message.text || message.title}</span>
-          <span className="sidebar-msg-meta">
-            <span>{t(KIND_LABEL_KEYS[message.kind])}</span>
-            <span>·</span>
-            <span>{message.project}</span>
-            <span>·</span>
-            <span>{timeLabel}</span>
-          </span>
+  // 不可用的行不渲染成按钮：点了打不开任何东西，灰掉比留一个死按钮更老实。
+  const body = (
+    <>
+      <span className="sidebar-msg-dot" style={{ background: KIND_DOT[message.kind] }} aria-hidden="true" />
+      <span className="sidebar-msg-body">
+        <span className="sidebar-msg-title">{message.text || message.title}</span>
+        <span className="sidebar-msg-meta">
+          <span>{t(KIND_LABEL_KEYS[message.kind])}</span>
+          <span>·</span>
+          <span>{message.project}</span>
+          <span>·</span>
+          <span>{timeLabel}</span>
+          {!available && (
+            <>
+              <span>·</span>
+              <span>{unavailableHint}</span>
+            </>
+          )}
         </span>
-      </button>
+      </span>
+    </>
+  );
+  return (
+    <div className={`sidebar-msg is-${message.kind}${available ? "" : " is-unavailable"}`}>
+      {available ? (
+        <button type="button" className="sidebar-msg-main" onClick={() => onOpen(message)}>
+          {body}
+        </button>
+      ) : (
+        <div className="sidebar-msg-main" title={unavailableHint} aria-disabled="true">
+          {body}
+        </div>
+      )}
       <button
         type="button"
         className="sidebar-msg-remove"
@@ -82,18 +105,22 @@ export function SidebarMessages({
   onMarkAllRead,
   onClearAll,
   onRemove,
+  sessionAvailable,
 }: {
   messages: readonly SidebarMessage[];
   onOpen: (message: SidebarMessage) => void;
   onMarkAllRead: () => void;
   onClearAll: () => void;
   onRemove: (message: SidebarMessage) => void;
+  /** 会话是否还存在于侧栏列表里；归档或删除后消息只作历史留着，点了也打不开。 */
+  sessionAvailable: (sessionId: string) => boolean;
 }) {
   const { t } = useI18n();
   const [showRead, setShowRead] = useState(false);
   const pending = useMemo(() => messages.filter((message) => !message.read), [messages]);
   const read = useMemo(() => messages.filter((message) => message.read), [messages]);
   const removeLabel = t("sidebar.removeMessage");
+  const unavailableHint = t("sidebar.sessionGone");
 
   return (
     <div className="sidebar-messages">
@@ -116,6 +143,8 @@ export function SidebarMessages({
           message={message}
           onOpen={onOpen}
           onRemove={onRemove}
+          available={sessionAvailable(message.sessionId)}
+          unavailableHint={unavailableHint}
           removeLabel={removeLabel}
           timeLabel={relativeTime(message.createdAt, t)}
         />
@@ -134,6 +163,8 @@ export function SidebarMessages({
               message={message}
               onOpen={onOpen}
               onRemove={onRemove}
+              available={sessionAvailable(message.sessionId)}
+              unavailableHint={unavailableHint}
               removeLabel={removeLabel}
               timeLabel={relativeTime(message.createdAt, t)}
             />

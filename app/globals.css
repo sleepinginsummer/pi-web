@@ -6512,6 +6512,21 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   background: var(--bg-hover);
 }
 
+/* 会话已归档或删除：标题快照还留着，但这行点不开任何东西，灰掉且不参与悬停高亮。 */
+.sidebar-msg.is-unavailable:hover {
+  background: none;
+}
+
+.sidebar-msg.is-unavailable .sidebar-msg-main {
+  cursor: default;
+}
+
+.sidebar-msg.is-unavailable .sidebar-msg-dot,
+.sidebar-msg.is-unavailable .sidebar-msg-title,
+.sidebar-msg.is-unavailable .sidebar-msg-meta {
+  opacity: 0.45;
+}
+
 .sidebar-msg-main {
   flex: 1;
   min-width: 0;

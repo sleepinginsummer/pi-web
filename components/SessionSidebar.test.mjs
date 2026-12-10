@@ -35,8 +35,14 @@ test("仅在服务端列表缺失时合并已转正的当前会话", () => {
   );
 });
 
-test("does not reselect the active session", () => {
-  assert.match(source, /if \(s\.id === selectedSessionId && !entryId\) return/);
+test("点会话一律交给导航层，由它决定同一会话不重开", () => {
+  const handler = source.slice(
+    source.indexOf("const handleSelectSessionFromList = useCallback"),
+    source.indexOf("const handleNewSession = useCallback"),
+  );
+  // 侧栏不再自己拦掉当前会话（那会连移动端抽屉都不收），重开的判断只在 applySessionSelection。
+  assert.doesNotMatch(handler, /s\.id === selectedSessionId/);
+  assert.match(handler, /onSelectSession\(s, false, entryId, blockIndex\)/);
 });
 
 test("polls running sessions only while the tab is visible", () => {
@@ -191,4 +197,14 @@ test("侧栏配色按参考稿覆盖，只作用在侧栏容器上", () => {
   // 其他主题回退到主题自己的颜色。
   assert.match(sidebarCssSource, /--session-selected-bg: var\(--bg-selected\);/);
   assert.match(sidebarCssSource, /--session-selected-text: #1d4ed8;/);
+});
+
+test("等待回答时也写已读回执：另一台设备看过，这边的黄点消息才会跟着清", () => {
+  // 停在「等你回答」上仍算运行中，回执必须放行，否则跨设备打开它永远不产生 readAt。
+  assert.match(source, /awaitingInputSessionIds\.has\(selectedSessionId\),/);
+  assert.match(appShellSource, /getServerNow=\{getServerNow\}/);
+  // 服务端时钟由运行态轮询带回的 serverNow 估算：消息时间要和 readAt 同域。
+  assert.match(appShellSource, /getServerNow \} = useRunningSessions\(\);/);
+  assert.match(runningSessionsHookSource, /const getServerNow = useCallback\(/);
+  assert.match(runningSessionsHookSource, /serverClockRef\.current = \{ at: data\.serverNow, local: Date\.now\(\) \};/);
 });

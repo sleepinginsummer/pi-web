@@ -40,6 +40,13 @@ export function useRunningSessions() {
   const getUnreadMarkTime = useCallback((id: string) => finishedAtRef.current.get(id) ?? 0, []);
   const completionSummariesRef = useRef<ReadonlyMap<string, SessionCompletionSummary>>(new Map());
   const getCompletionSummary = useCallback((sessionId: string) => completionSummariesRef.current.get(sessionId), []);
+  // 服务端时钟的估计：轮询每次带回 serverNow，消息时间必须和已读回执（readAt，服务端时钟）
+  // 在同一个时间域，否则「另一台设备已经看过」会因为本机时钟快慢而误判。
+  const serverClockRef = useRef<{ at: number; local: number } | null>(null);
+  const getServerNow = useCallback(() => {
+    const clock = serverClockRef.current;
+    return clock ? clock.at + (Date.now() - clock.local) : Date.now();
+  }, []);
 
   const commitSnapshot = useCallback((ids: string[], awaitingIds: string[], subagentsActiveIds: string[], suppressedIds: string[]) => {
     setRunningSessionIds((current) => stabilizeStringSet(current, ids));
@@ -100,6 +107,7 @@ export function useRunningSessions() {
         // 先于集合提交：集合变化触发的完成通知要读到同一次响应的摘要。
         completionSummariesRef.current = new Map((data.completionSummaries ?? []).map((summary) => [summary.sessionId, summary]));
         if (typeof data.serverNow === "number") {
+          serverClockRef.current = { at: data.serverNow, local: Date.now() };
           const active = new Set([...(data.runningSessionIds ?? []), ...(data.subagentsActiveSessionIds ?? [])]);
           finishedAtRef.current = new Map([...lastRunningAtRef.current].filter(([id]) => !active.has(id)));
           const now = data.serverNow;
@@ -153,5 +161,5 @@ export function useRunningSessions() {
     };
   }, [commitSnapshot]);
 
-  return { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime };
+  return { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime, getServerNow };
 }

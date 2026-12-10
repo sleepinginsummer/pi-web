@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { SessionInfo } from "@/lib/types";
 import type { RunningSessionTransitionEvent } from "@/hooks/useRunningSessionTransitions";
 import { subscribeAttentionEvents } from "@/lib/attention-events";
-import { loadSidebarMessages, mergeSidebarMessages, saveSidebarMessages, trimSidebarMessages, type SidebarMessage, type SidebarMessageBucket } from "@/lib/sidebar-messages";
+import { isPageAttended, subscribePageAttention } from "@/lib/user-attention";
+import { loadSidebarMessages, markReceiptsRead, markSessionsRead, mergeSidebarMessages, saveSidebarMessages, trimSidebarMessages, type SidebarMessage, type SidebarMessageBucket } from "@/lib/sidebar-messages";
 
 /**
  * 侧栏「消息」的数据层：把未读、等你回答、完成、Leader 主动通知都落成事件记录。
@@ -34,20 +35,29 @@ export function useSidebarMessages({
   sessions,
   unreadSessionIds,
   getUnreadMarkTime,
+  getServerNow,
   awaitingInputSessionIds,
   completedTransitions,
   teamMemberSessionIds,
   leaderSessionIds,
+  selectedSessionId,
+  readAt,
   resolveBucket,
   describeSession,
 }: {
   sessions: readonly SessionInfo[];
   unreadSessionIds: ReadonlySet<string>;
   getUnreadMarkTime: (sessionId: string) => number;
+  /** 服务端时钟的估计：消息时间要和已读回执（readAt）同域。 */
+  getServerNow: () => number;
   awaitingInputSessionIds: ReadonlySet<string>;
   completedTransitions: RunningSessionTransitionEvent | null;
   teamMemberSessionIds: ReadonlySet<string>;
   leaderSessionIds: ReadonlySet<string>;
+  /** 当前打开的会话：已经打开过的消息算看过，不必再点一次。 */
+  selectedSessionId: string | null;
+  /** 服务端记下的每个会话最近一次被看的时间：别的页面/设备看过也算看过。 */
+  readAt: Readonly<Record<string, number>>;
   resolveBucket: (sessionId: string) => SidebarMessageBucket;
   describeSession: (session: SessionInfo | undefined) => SessionSnapshot;
 }): SidebarMessagesResult {
@@ -84,16 +94,38 @@ export function useSidebarMessages({
     if (incoming.length === 0) return;
     setMessages((current) => mergeSidebarMessages(current, incoming));
   }, []);
-
   const describe = useCallback((sessionId: string): SessionSnapshot => {
     return describeRef.current(sessionByIdRef.current.get(sessionId));
   }, []);
+
+  // 已经看过的事件不必再点：会话被打开（切换过去、在里面发过消息）之后，
+  // 它的消息直接算已读，否则红点会为已经知道的事一直亮着。
+  const markSeenSessionsRead = useCallback((sessionIds: ReadonlySet<string>) => {
+    setMessages((current) => markSessionsRead(current, sessionIds));
+  }, []);
+
+  // 页面真的被人看着才算看过：后台标签页上挂着的那个会话不算。
+  const [pageAttended, setPageAttended] = useState(false);
+  useEffect(() => {
+    const sync = () => setPageAttended(isPageAttended());
+    sync();
+    return subscribePageAttention(sync);
+  }, []);
+  useEffect(() => {
+    if (!pageAttended || !selectedSessionId) return;
+    markSeenSessionsRead(new Set([selectedSessionId]));
+  }, [markSeenSessionsRead, messages, pageAttended, selectedSessionId]);
+  // 别的标签页 / 另一台设备看过这个会话后，这里的红点也该灭：按服务端的已读回执清。
+  useEffect(() => {
+    setMessages((current) => markReceiptsRead(current, readAt));
+  }, [messages, readAt]);
 
   // ask：会话每次进入「等你回答」都是一条新消息，事件时间作为 id 的一部分。
   const askSinceRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
     const since = askSinceRef.current;
-    const now = Date.now();
+    // 事件时间用服务端时钟：已读回执（readAt）也是服务端时钟，两边同域才能判断「看过没有」。
+    const now = getServerNow();
     const fresh: SidebarMessage[] = [];
     for (const sessionId of awaitingInputSessionIds) {
       if (since.has(sessionId)) continue;
@@ -112,13 +144,13 @@ export function useSidebarMessages({
       if (!awaitingInputSessionIds.has(sessionId)) since.delete(sessionId);
     }
     addMessages(fresh);
-  }, [awaitingInputSessionIds, addMessages, describe]);
+  }, [awaitingInputSessionIds, addMessages, describe, getServerNow]);
 
   // 未读：按未读标记的时间区分事件，同一个会话再来新消息就是新记录。
   // 团队里只有 Leader 的动静进消息，普通成员跑完不加红点（ask 不受这条限制，见上一段）。
   const unreadSinceRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
-    const now = Date.now();
+    const now = getServerNow();
     const since = unreadSinceRef.current;
     const fresh: SidebarMessage[] = [];
     for (const sessionId of unreadSessionIds) {
@@ -143,7 +175,7 @@ export function useSidebarMessages({
       if (!unreadSessionIds.has(sessionId)) since.delete(sessionId);
     }
     addMessages(fresh);
-  }, [unreadSessionIds, getUnreadMarkTime, addMessages, describe]);
+  }, [addMessages, describe, getServerNow, getUnreadMarkTime, unreadSessionIds]);
 
   // 完成：一次性 transition 本身就是事件；团队的普通成员跑完不进消息（只有 Leader 的完成计入）。
   const handledTransitionRef = useRef(0);
@@ -151,7 +183,7 @@ export function useSidebarMessages({
     if (!completedTransitions) return;
     if (completedTransitions.revision === handledTransitionRef.current) return;
     handledTransitionRef.current = completedTransitions.revision;
-    const now = Date.now();
+    const now = getServerNow();
     const fresh: SidebarMessage[] = [];
     for (const sessionId of completedTransitions.completedInBackground) {
       const isTeamMember = teamMemberIdsRef.current.has(sessionId);
@@ -162,12 +194,14 @@ export function useSidebarMessages({
         sessionId,
         bucket: resolveBucketRef.current(sessionId),
         ...describe(sessionId),
-        createdAt: now,
+        // 本页可能隔了一阵（后台标签页、断线）才发现这一轮跑完：那时 Date.now() 已经很晚，
+        // 用它比较会把「另一台设备早就看过」判成没看过。服务端记的完成时间才是事件时间。
+        createdAt: getUnreadMarkTime(sessionId) || now,
         read: false,
       });
     }
     addMessages(fresh);
-  }, [completedTransitions, addMessages, describe]);
+  }, [addMessages, completedTransitions, describe, getServerNow, getUnreadMarkTime]);
 
   // Leader 主动通知（team_notify_user → publishUserNotificationEvent）：不等后台运行结束也要进消息列表。
   useEffect(() => {
@@ -182,11 +216,11 @@ export function useSidebarMessages({
         title: event.title?.trim() || snapshot.title,
         project: snapshot.project,
         text: event.body,
-        createdAt: Date.now(),
+        createdAt: getServerNow(),
         read: false,
       }]);
     });
-  }, [addMessages]);
+  }, [addMessages, getServerNow]);
 
   const markRead = useCallback((ids: readonly string[]) => {
     if (ids.length === 0) return;

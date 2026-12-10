@@ -61,6 +61,19 @@ export function saveSidebarMessages(messages: readonly SidebarMessage[]): void {
 }
 
 /**
+ * 一次后台完成会同时落下「已完成」事件和一条未读标记，两者都会被镜像成列表记录：
+ * 同一次完成因此显示成两条内容相同的消息，导轨红点也把它算两次。完成记录信息更具体，
+ * 所以同一会话只要有完成记录，就不再保留它的「有新活动」镜像。
+ * 未读标记只由后台完成产生（跨标签页同步的是同一份标记），别的事件不会被误删。
+ */
+function withoutCompletionMirrors(messages: readonly SidebarMessage[]): readonly SidebarMessage[] {
+  const completed = new Set<string>();
+  for (const message of messages) if (message.kind === "done") completed.add(message.sessionId);
+  if (completed.size === 0) return messages;
+  return messages.filter((message) => message.kind !== "unread" || !completed.has(message.sessionId));
+}
+
+/**
  * 合并新事件：只按事件 id 去重，同一会话的新事件（新的 ask、新的完成、新的未读标记）
  * 都是不同 id，因此旧的「已读 / 移除」不会盖住它们。
  */
@@ -78,7 +91,50 @@ export function mergeSidebarMessages(
 /** 未读全部保留（有上限防爆），已读按事件时间只留最近 30 条。 */
 export function trimSidebarMessages(messages: readonly SidebarMessage[]): SidebarMessage[] {
   const byTime = (a: SidebarMessage, b: SidebarMessage) => b.createdAt - a.createdAt;
-  const pending = messages.filter((message) => !message.read).sort(byTime).slice(0, PENDING_LIMIT);
-  const read = messages.filter((message) => message.read).sort(byTime).slice(0, READ_HISTORY_LIMIT);
+  const kept = withoutCompletionMirrors(messages);
+  const pending = kept.filter((message) => !message.read).sort(byTime).slice(0, PENDING_LIMIT);
+  const read = kept.filter((message) => message.read).sort(byTime).slice(0, READ_HISTORY_LIMIT);
   return [...pending, ...read].sort(byTime);
+}
+
+/**
+ * 已经打开过的会话，它的消息就算看过：切过去、在里面发消息都说明用户已经知道这件事，
+ * 不该再让红点一直亮着等用户逐条点。没有要改的就原样返回，避免无意义的重渲染。
+ */
+export function markSessionsRead(
+  messages: readonly SidebarMessage[],
+  sessionIds: ReadonlySet<string>,
+): SidebarMessage[] {
+  if (sessionIds.size === 0) return messages as SidebarMessage[];
+  let changed = false;
+  const next = messages.map((message) => {
+    if (message.read || !sessionIds.has(message.sessionId)) return message;
+    changed = true;
+    return { ...message, read: true };
+  });
+  return changed ? trimSidebarMessages(next) : messages as SidebarMessage[];
+}
+
+/** 已读回执与消息时间的容差：浏览器和服务器时钟总有偏差，宁可多清一条也别留着红点。 */
+export const READ_RECEIPT_SLACK_MS = 2_000;
+
+/**
+ * 别的页面或设备看过这个会话之后，这条消息就算看过：`readAt` 是服务端记下的已读回执，
+ * 晚于消息时间就说明有人在那之后打开过它。浏览器也是多设备用的，红点清了消息却没清，
+ * 用户还得再点一遍，所以这里按回执清。没有要改的就原样返回。
+ */
+export function markReceiptsRead(
+  messages: readonly SidebarMessage[],
+  readAt: Readonly<Record<string, number>> | null | undefined,
+): SidebarMessage[] {
+  if (!readAt) return messages as SidebarMessage[];
+  let changed = false;
+  const next = messages.map((message) => {
+    if (message.read) return message;
+    const at = readAt[message.sessionId];
+    if (typeof at !== "number" || at <= 0 || message.createdAt > at + READ_RECEIPT_SLACK_MS) return message;
+    changed = true;
+    return { ...message, read: true };
+  });
+  return changed ? trimSidebarMessages(next) : messages as SidebarMessage[];
 }

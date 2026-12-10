@@ -96,7 +96,13 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     setNotificationSessionLocateRequest({ sessionId, revision });
   }, []);
   const applySessionSelection = useCallback((session: SessionInfo, isRestore = false) => {
-    if (!isRestore && activeSessionIdRef.current === session.id) return;
+    if (!isRestore && activeSessionIdRef.current === session.id) {
+      // 点的就是当前会话：不重开它（大会话会整页重读），但要给出回应——收起移动端抽屉、
+      // 把侧栏定位到这个会话。否则从「消息」里点自己这条看起来完全没反应。
+      if (isMobile) onMobileSelect();
+      requestSidebarLocate(session.id);
+      return;
+    }
     if (!isRestore) {
       performance.clearMarks(`pi-session:${session.id}:click`);
       performance.mark(`pi-session:${session.id}:click`);
