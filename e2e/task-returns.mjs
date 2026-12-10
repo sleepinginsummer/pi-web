@@ -24,7 +24,7 @@ export function taskReturnFixture(timestamp) {
   append({ type: "message", message: { role: "user", content: "E2E task return question" } });
   reply("E2E original answer stays visible");
   command("c1", "E2E successful background command", 0);
-  reply("E2E background answer must stay folded");
+  reply("E2E background answer stays outside the fold");
   command("c2", "E2E failed background command", 1);
   reply("E2E failed command answer");
   review("E2E review report body");
@@ -42,7 +42,8 @@ export async function checkTaskReturns(page, { base, sessionId, artifacts }) {
   assert.equal(await summary.locator(".failed").count(), 1);
   assert.equal(await page.locator(".task-return-row").count(), 1, "只留最新的独立 review 报告");
   assert.equal(await page.getByText("E2E latest standalone review report", { exact: true }).count(), 0);
-  assert.equal(await page.getByText("E2E background answer must stay folded", { exact: true }).count(), 0);
+  // 汇总收起时更早的任务回合根本没挂载，回复自然也看不到。
+  assert.equal(await page.getByText("E2E background answer stays outside the fold", { exact: true }).count(), 0);
   assert.match(await page.locator(".task-return-row").innerText(), /review/);
 
   await page.locator(".task-return-row").click();
@@ -59,10 +60,13 @@ export async function checkTaskReturns(page, { base, sessionId, artifacts }) {
   assert.doesNotMatch(await command.innerText(), /✓/);
   const failed = page.locator(".task-return-row").filter({ hasText: "E2E failed background command" });
   assert.match(await failed.locator(".task-return-outcome").innerText(), /✗/);
+  // 任务行折叠时，本轮最后那条回复就露在外面：不用点开「后台 bash」才看得到结论。
+  await page.getByText("E2E background answer stays outside the fold", { exact: true }).waitFor();
+  assert.equal(await page.getByText("E2E background answer stays outside the fold", { exact: true }).count(), 1);
   await command.click();
-  await page.getByText("E2E background answer must stay folded", { exact: true }).waitFor();
+  assert.equal(await page.getByText("E2E background answer stays outside the fold", { exact: true }).count(), 1, "展开后回复不得重复");
   await command.click();
-  await page.getByText("E2E background answer must stay folded", { exact: true }).waitFor({ state: "detached" });
+  assert.equal(await page.getByText("E2E background answer stays outside the fold", { exact: true }).count(), 1, "再次收起后回复仍留在外面");
 
   // 常驻的回复时间不能跟 token 数字一起透明，触屏无需 hover 也可阅读。
   const answer = page.locator('[data-message-role="assistant"]').filter({ hasText: "E2E original answer stays visible" });
@@ -82,7 +86,7 @@ export async function checkTaskReturns(page, { base, sessionId, artifacts }) {
   await summary.click();
   assert.equal(await page.locator(".task-return-row").count(), 1);
   await page.screenshot({ path: join(artifacts, `task-returns-${width}.png`) });
-  console.log(`PASS: task returns, folded replies, timestamps and usage footer (${width}px)`);
+  console.log(`PASS: task returns, trailing reply outside the fold, timestamps and usage footer (${width}px)`);
 }
 
 /** 回归夹具：旧任务有可恢复的长回复，最新任务后跟随一条用户手动命令。 */

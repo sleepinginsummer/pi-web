@@ -10,7 +10,7 @@ import { normalizeCustomPanelLines, parseAnsiLine, stripAnsi } from "@/lib/ansi"
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
 import { collapsesProcessDetails, countToolCallBlocks, hasAssistantAnswer, hasAssistantFinalAnswer, getDisplayableAssistantBlocks, isAssistantBodyBlock, isHiddenCustomMessage, getTurnAnchors, hasTurnRef, LIVE_OUTPUT_PREVIEW_LINES, liveOutputPreview } from "@/lib/message-display";
-import { canFoldTaskReturnGroup, isTaskReturnFailure, taskReturnSources, taskReturnRuns, taskReturnRevealToken, type TaskReturnInfo } from "@/lib/task-return";
+import { canFoldTaskReturnGroup, isTaskReturnFailure, taskReturnSources, taskReturnRuns, taskReturnRevealToken, taskTurnTrailingReplyIndex, type TaskReturnInfo } from "@/lib/task-return";
 import { windowOffsetForGroup } from "@/lib/render-window-offset";
 import { getTurnDurationMs } from "@/lib/turn-duration";
 import { compactNotificationText, getAssistantNotificationPreview, NOTIFICATION_TITLE_CHARS } from "@/lib/notification-text";
@@ -1864,14 +1864,23 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 const hasAnchor = displayAnchors[start];
                 const processStart = hasAnchor ? start + 1 : start;
                 // 隐藏的整轮不构造消息 JSX；展开时再沿普通渲染入口挂载。
-                if (options.taskReturn) return (
-                  <TaskReturnTurn
-                    key={"task-turn-" + (messageKeys[start] ?? start)}
-                    revealToken={options.revealToken}
-                    renderRow={(expanded, toggle) => renderMessage(start, { taskReturnExpanded: expanded, onToggleTaskReturn: toggle })}
-                    renderRest={() => renderGroup(group, { skipAnchor: true })}
-                  />
-                );
+                if (options.taskReturn) {
+                  // 折叠只收过程：本轮最后的正式回复留在折叠外面，不点开也能读到结论。
+                  const trailingReplyIndex = taskTurnTrailingReplyIndex(messages, group);
+                  return (
+                    <TaskReturnTurn
+                      key={"task-turn-" + (messageKeys[start] ?? start)}
+                      revealToken={options.revealToken}
+                      renderRow={(expanded, toggle) => (
+                        <>
+                          {renderMessage(start, { taskReturnExpanded: expanded, onToggleTaskReturn: toggle })}
+                          {!expanded && trailingReplyIndex !== undefined ? renderMessage(trailingReplyIndex) : null}
+                        </>
+                      )}
+                      renderRest={() => renderGroup(group, { skipAnchor: true })}
+                    />
+                  );
+                }
                 const nodes: ReactNode[] = [];
                 const finish = (): ReactNode => <Fragment key={"group-" + (messageKeys[start] ?? start)}>{nodes}</Fragment>;
                 if (isLiveTail) {

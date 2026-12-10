@@ -278,3 +278,23 @@ export function canFoldTaskReturnGroup(
   }
   return true;
 }
+
+/**
+ * 这一轮任务结束时模型给出的正式回复：组里最后一条带正文的助手消息。
+ * 任务回合整轮折成一行事件条时，这条回复不能一起折进去——它常常就是用户要的结论，
+ * 藏在「后台 bash」那一行后面得点开才看得到。折叠只收过程，回复留在折叠外面。
+ */
+export function taskTurnTrailingReplyIndex(
+  messages: readonly TaskReturnMessage[],
+  group: { start: number; end: number },
+): number | undefined {
+  const last = group.end - 1;
+  if (last <= group.start) return undefined;
+  const message = messages[last];
+  if (message?.role !== "assistant" || !Array.isArray(message.content)) return undefined;
+  const hasText = message.content.some((block) => {
+    const record = asRecord(block);
+    return record?.type === "text" && typeof record.text === "string" && record.text.trim().length > 0;
+  });
+  return hasText ? last : undefined;
+}
