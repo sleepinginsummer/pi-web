@@ -29,7 +29,15 @@ export async function checkFilePanel(page, filePath) {
   if (await showSidebar.isVisible()) await showSidebar.click();
   // The DOM title normalizes Windows paths to forward slashes
   // (lib/file-paths.ts normalizeFilePathSlashes), so match in that form.
-  await page.getByTitle(filePath.replace(/\\/g, "/"), { exact: true }).click();
+  // 点整行靠左的图标区，不要点文件名本身：桌面端悬停这一行时右侧会浮出下载 /
+  // @提及 / 打开所在文件夹三个带文字的按钮，窄侧栏里它们会把文件名挤成 0 宽，
+  // Playwright 于是报「被 .file-tree-row 挡住指针」（Linux 字体更宽，CI 必现）。
+  // 行的 onClick 覆盖整行，点图标区一样能打开文件。
+  const fileRow = page
+    .locator(".file-tree-row")
+    .filter({ has: page.getByTitle(filePath.replace(/\\/g, "/"), { exact: true }) })
+    .last();
+  await fileRow.click({ position: { x: 10, y: 10 } });
   const panel = page.locator("#file-panel");
   const iframe = panel.locator("iframe");
   const nextMetaResponse = () => page.waitForResponse((response) => {
