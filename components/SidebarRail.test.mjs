@@ -36,3 +36,12 @@ test("支持桌面竖排与移动端横排两种布局", () => {
   assert.match(railSource, /is-horizontal/);
   assert.match(cssSource, /\.sidebar-rail\.is-horizontal \{/);
 });
+
+test("双击红点定位下一个未读会话", () => {
+  assert.match(railSource, /title="双击定位下一个未读会话"/);
+  // 红点在按钮里，双击会先触发两次 click：必须拦下，否则会把视图切走。
+  assert.match(railSource, /onDoubleClick=\{\(event\) => \{[\s\S]*?event\.stopPropagation\(\);\s*onJump\?\.\(\);/);
+  // 每次双击都按自己那一项的范围走。
+  assert.match(railSource, /onJump=\{onUnreadDoubleClick \? \(\) => onUnreadDoubleClick\(item\) : undefined\}/);
+  assert.match(railSource, /onUnreadDoubleClick\?: \(view: SidebarRailView\) => void;/);
+});

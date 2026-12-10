@@ -56,13 +56,21 @@ const LABEL_KEYS: Record<SidebarRailView, string> = {
   projects: "sidebar.projects",
 };
 
-function RailBadges({ count }: { count: SidebarRailCount }) {
+function RailBadges({ count, onJump }: { count: SidebarRailCount; onJump?: () => void }) {
   if (!count.running && count.unread === 0 && count.ask === 0) return null;
   return (
     <>
       {count.running && <span className="sidebar-rail-run" title="有运行中的会话" aria-hidden="true" />}
       {count.unread > 0 && (
-        <span className="sidebar-rail-badge is-unread">{count.unread > 99 ? "99+" : count.unread}</span>
+        <span
+          className="sidebar-rail-badge is-unread"
+          title="双击定位下一个未读会话"
+          onDoubleClick={(event) => {
+            // 双击也会触发两次 click：别再让它在下面把视图切一遍。
+            event.stopPropagation();
+            onJump?.();
+          }}
+        >{count.unread > 99 ? "99+" : count.unread}</span>
       )}
       {count.ask > 0 && (
         <span className="sidebar-rail-badge is-ask">{count.ask > 99 ? "99+" : count.ask}</span>
@@ -77,6 +85,7 @@ export function SidebarRail({
   onChange,
   onOpenTrash,
   onOpenSettings,
+  onUnreadDoubleClick,
   variant = "vertical",
   brand,
 }: {
@@ -85,6 +94,8 @@ export function SidebarRail({
   onChange: (view: SidebarRailView) => void;
   onOpenTrash: () => void;
   onOpenSettings: () => void;
+  /** 双击红点：在该视图的未读会话里依次定位（到底回到第一个）。 */
+  onUnreadDoubleClick?: (view: SidebarRailView) => void;
   variant?: "vertical" | "horizontal";
   brand?: ReactNode;
 }) {
@@ -113,7 +124,7 @@ export function SidebarRail({
                 <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   {ICONS[item]}
                 </svg>
-                <RailBadges count={counts[item]} />
+                <RailBadges count={counts[item]} onJump={onUnreadDoubleClick ? () => onUnreadDoubleClick(item) : undefined} />
               </span>
               <span className="sidebar-rail-label">{t(LABEL_KEYS[item])}</span>
             </button>

@@ -6125,7 +6125,7 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   color: #ef4444;
 }
 
-/* 折叠态的工具调用是一行，没有卡片边框（components/MessageView.tsx）。 */
+/* 折叠态的工具调用是一行，边框按状态保留（components/MessageView.tsx）。 */
 .tool-call-row:hover {
   background: var(--bg-subtle);
 }

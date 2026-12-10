@@ -28,7 +28,7 @@ test("does not register row-level session deletion shortcuts", () => {
 });
 
 test("置顶装饰标记在桌面选中和悬浮时保持置顶显示", () => {
-  assert.match(source, /paddingRight: isPinned \? 32 : isMobile \? 10 : 8/);
+  assert.match(source, /paddingRight: isPinned \? 32 : 8/);
   assert.match(source, /background: mutations\.confirmDelete \? "rgba\(239,68,68,0\.06\)" : isSelected/);
   assert.match(source, /isPinned && <button type="button" data-session-pin-marker/);
   assert.match(source, /data-session-pin-marker[\s\S]*?zIndex: 3/);
@@ -42,9 +42,9 @@ test("置顶装饰标记在桌面选中和悬浮时保持置顶显示", () => {
 });
 
 
-test("移动端列表卡片：选中用内描边，不再画左边框", () => {
-  assert.doesNotMatch(source, /borderLeft: mobile/);
-  assert.match(source, /boxShadow: isSelected && isMobile \? "inset 0 0 0 1px rgba\(37,99,235,0\.16\)" : "none"/);
+test("移动端会话行保持满宽，不做圆角卡片（回到 merge.15 的观感）", () => {
+  assert.doesNotMatch(source, /borderRadius: isMobile \? 10 : 0/);
+  assert.doesNotMatch(source, /paddingLeft: isMobile \? 6 : 0/);
   assert.match(source, /borderLeft: mutations\.confirmDelete \? "2px solid #ef4444" : isSelected \? "2px solid var\(--accent\)" : "2px solid transparent"/);
 });
 

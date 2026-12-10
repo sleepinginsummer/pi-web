@@ -1237,9 +1237,18 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
         borderRadius: 7,
         overflow: "hidden",
         fontSize: 12,
-        // 折叠态是一行：没有卡片边框和底色，只有一个状态点；展开后才成卡片。
-        border: !expanded ? "1px solid transparent" : isError ? "1px solid rgba(248,113,113,0.45)" : "1px solid rgba(34,197,94,0.25)",
-        background: !expanded ? undefined : isError ? "rgba(248,113,113,0.05)" : "rgba(34,197,94,0.04)",
+        // 折叠态仍是一行，但保留状态边框（成功绿 / 失败红 / 运行中与未执行中性色）：
+        // 没有边框时整条命令在瀑布流里没有落点，分不清哪几行是同一次调用。
+        border: isError
+          ? "1px solid rgba(248,113,113,0.45)"
+          : notRun || running || !result
+            ? "1px solid var(--border)"
+            : "1px solid rgba(34,197,94,0.25)",
+        background: isError
+          ? "rgba(248,113,113,0.05)"
+          : notRun || running || !result
+            ? undefined
+            : "rgba(34,197,94,0.04)",
       }}
     >
       {/* ── Tool call header ── */}

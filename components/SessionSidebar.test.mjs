@@ -152,10 +152,12 @@ test("通知定位同样先切视图（视图互斥挂载）", () => {
   assert.match(source, /if \(targetView !== railView\) setRailView\(targetView\);/);
 });
 
-test("侧栏红点与消息列表共用同一份消息记录", () => {
+test("侧栏红点与消息列表共用同一份消息记录", async () => {
+  const railCountsSource = await readFile(new URL("../lib/sidebar-rail-counts.ts", import.meta.url), "utf8");
   assert.match(source, /const sidebarMessages = useSidebarMessages\(\{/);
-  assert.match(source, /counts\[message\.bucket\]\.unread \+= 1/);
-  assert.match(source, /unread: sidebarMessages\.unreadCount/);
+  // 角标统计收在 lib/sidebar-rail-counts，数据仍来自同一份消息记录。
+  assert.match(source, /buildRailCounts\(\{\s*messages: sidebarMessages\.messages,/);
+  assert.match(railCountsSource, /counts\.messages\.unread = unreadMessages\.length;/);
 });
 
 test("文件浏览器是浮出的底栏：展开不改变列表高度", () => {
@@ -163,6 +165,22 @@ test("文件浏览器是浮出的底栏：展开不改变列表高度", () => {
   assert.match(sidebarCssSource, /\.sidebar-panel:has\(\.sidebar-explorer-section\) \{[^}]*padding-bottom: var\(--explorer-bar-height\)/s);
   assert.match(sidebarCssSource, /\.sidebar-explorer-section \{[^}]*position: absolute;/s);
   assert.match(sidebarCssSource, /\.sidebar-explorer-section\.is-open \{[^}]*height: min\(62%, 460px\);/s);
+});
+
+test("消息视图导轨只显示未读与等待，不显示运行中转圈", async () => {
+  const railCountsSource = await readFile(new URL("../lib/sidebar-rail-counts.ts", import.meta.url), "utf8");
+  // 消息视图：红点是未读消息条数，运行中转圈只落在置顶 / 团队 / 项目上。
+  assert.match(railCountsSource, /counts\.messages\.unread = unreadMessages\.length;/);
+  assert.doesNotMatch(railCountsSource, /counts\.messages\.running = true/);
+  assert.match(railCountsSource, /counts\[resolveSessionBucket\(sessionId, input\)\]\.running = true;/);
+});
+
+test("会话只归一个分组：置顶优先于团队与项目", async () => {
+  const railCountsSource = await readFile(new URL("../lib/sidebar-rail-counts.ts", import.meta.url), "utf8");
+  assert.match(railCountsSource, /if \(input\.pinnedSessionIds\.has\(sessionId\) \|\| input\.topPinnedSessionIds\.has\(sessionId\)\) return "pinned";/);
+  assert.match(railCountsSource, /if \(input\.teamSessionIds\.has\(sessionId\)\) return "teams";/);
+  // 分组红点是未读会话数（按会话去重），不是消息条数。
+  assert.match(railCountsSource, /const unreadSessions = new Set\(unreadMessages\.map\(\(message\) => message\.sessionId\)\);/);
 });
 
 test("侧栏配色按参考稿覆盖，只作用在侧栏容器上", () => {

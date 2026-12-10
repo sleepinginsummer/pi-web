@@ -28,6 +28,7 @@ import { TrashPanel } from "./TrashPanel";
 import { SessionSearch } from "./SessionSearch";
 import { TeamSidebarSection } from "./TeamSidebarSection";
 import { SidebarRail, type SidebarRailCounts, type SidebarRailView } from "./SidebarRail";
+import { buildRailCounts, nextInCycle, resolveSessionBucket, unreadSessionsForView } from "@/lib/sidebar-rail-counts";
 import { SidebarMessages } from "./SidebarMessages";
 import { useSidebarMessages, type SidebarMessageBucket } from "@/hooks/useSidebarMessages";
 import { loadSidebarRailView, saveSidebarRailView } from "@/lib/sidebar-rail-view";
@@ -748,13 +749,16 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   );
   const projectGroupPaths = useMemo(() => projectGroups.map((group) => group.path), [projectGroups]);
 
+  // 会话归属只有一套实现：置顶（项目内 Pin 与顶部置顶区）优先，其次团队，最后项目。
+  // 置顶是用户显式的归类，同一个会话不该再在原分组里重复计数。
+  const sessionBucketInput = useMemo(() => ({
+    pinnedSessionIds: pinnedIds,
+    topPinnedSessionIds: topPinnedSectionIds,
+    teamSessionIds: teamMemberSessionIds,
+  }), [pinnedIds, topPinnedSectionIds, teamMemberSessionIds]);
   const resolveMessageBucket = useCallback((sessionId: string): SidebarMessageBucket => (
-    teamMemberSessionIds.has(sessionId)
-      ? "teams"
-      : topPinnedSectionIds.has(sessionId)
-        ? "pinned"
-        : "projects"
-  ), [teamMemberSessionIds, topPinnedSectionIds]);
+    resolveSessionBucket(sessionId, sessionBucketInput)
+  ), [sessionBucketInput]);
 
   const describeMessageSession = useCallback((session: SessionInfo | undefined) => ({
     title: session?.name || session?.firstMessage || session?.id || "",
@@ -774,34 +778,16 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     describeSession: describeMessageSession,
   });
 
-  // 导轨角标：红点=未读消息、黄点=等你回答（未解决的 ask）、蓝圈=有运行中的会话。
-  const railCounts = useMemo<SidebarRailCounts>(() => {
-    const empty = () => ({ unread: 0, ask: 0, running: false });
-    const counts: SidebarRailCounts = { messages: empty(), pinned: empty(), teams: empty(), projects: empty() };
-    for (const message of sidebarMessages.messages) {
-      if (message.read || message.kind === "ask") continue;
-      counts[message.bucket].unread += 1;
-    }
-    let askTotal = 0;
-    let runningTotal = 0;
-    for (const session of visibleSessions) {
-      const bucket = resolveMessageBucket(session.id);
-      if (awaitingInputSessionIds.has(session.id)) {
-        counts[bucket].ask += 1;
-        askTotal += 1;
-      }
-      if (runningSessionIds.has(session.id)) {
-        counts[bucket].running = true;
-        runningTotal += 1;
-      }
-    }
-    counts.messages = {
-      unread: sidebarMessages.unreadCount,
-      ask: askTotal,
-      running: runningTotal > 0,
-    };
-    return counts;
-  }, [sidebarMessages.messages, sidebarMessages.unreadCount, visibleSessions, resolveMessageBucket, awaitingInputSessionIds, runningSessionIds]);
+  // 导轨角标：消息视图红点是未读消息条数，置顶/团队/项目是未读会话数；
+  // 黄点=等你回答的会话；蓝圈=有运行中的会话（消息视图不显示）。
+  const railCounts = useMemo<SidebarRailCounts>(() => buildRailCounts({
+    messages: sidebarMessages.messages,
+    pinnedSessionIds: pinnedIds,
+    topPinnedSessionIds: topPinnedSectionIds,
+    teamSessionIds: teamMemberSessionIds,
+    awaitingInputSessionIds,
+    runningSessionIds,
+  }), [sidebarMessages.messages, pinnedIds, topPinnedSectionIds, teamMemberSessionIds, awaitingInputSessionIds, runningSessionIds]);
 
   const railTitle = railView === "messages"
     ? t("sidebar.messages")
@@ -873,15 +859,38 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     openProject(targetProject);
   }, [locateSessionRequest, openProject, projectGroups, topPinnedSectionIds, teamMemberSessionIds, railView, visibleSessions]);
 
+  // 双击导轨红点：在该视图的未读会话里依次打开下一个，到底回到第一个。
+  // 游标按视图分开记，切换视图不会串到别人的序列上。
+  const unreadJumpCursorRef = useRef<Partial<Record<SidebarRailView, string>>>({});
+  const handleJumpToNextUnread = useCallback((view: SidebarRailView) => {
+    const unreadSessionIds = new Set(
+      sidebarMessages.messages
+        .filter((message) => !message.read && message.kind !== "ask")
+        .map((message) => message.sessionId),
+    );
+    const candidates = unreadSessionsForView({
+      sessionIds: visibleSessions.map((session) => session.id),
+      unreadSessionIds,
+      view,
+      bucketOf: resolveMessageBucket,
+    });
+    const nextId = nextInCycle(candidates, unreadJumpCursorRef.current[view] ?? null);
+    if (!nextId) return;
+    unreadJumpCursorRef.current[view] = nextId;
+    const target = visibleSessions.find((session) => session.id === nextId);
+    if (!target) return;
+    // 消息视图不是会话树：打开会话后由定位切到它真正所在的视图，这里不主动切过去，
+    // 免得先闪一下消息列表再被覆盖。置顶 / 团队 / 项目则直接切到该项。
+    if (view !== "messages" && view !== railView) setRailView(view);
+    if (view === "projects") openProject(sidebarProjectPath(target));
+    onSelectSession(target);
+  }, [sidebarMessages.messages, visibleSessions, resolveMessageBucket, railView, openProject, onSelectSession]);
+
   const handleLocateCurrentSession = useCallback(() => {
     if (!selectedSessionId) return;
     const target = visibleSessions.find((session) => session.id === selectedSessionId);
     if (!target) return;
-    const targetView: SidebarRailView = teamMemberSessionIds.has(target.id)
-      ? "teams"
-      : topPinnedSectionIds.has(target.id)
-        ? "pinned"
-        : "projects";
+    const targetView: SidebarRailView = resolveMessageBucket(target.id);
     if (targetView !== railView) setRailView(targetView);
     if (targetView === "projects") openProject(sidebarProjectPath(target));
     setManualLocate({ sessionId: target.id, revision: Date.now() });
@@ -938,6 +947,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           onChange={setRailView}
           onOpenTrash={() => setTrashOpen(true)}
           onOpenSettings={() => onOpenSettings?.()}
+          onUnreadDoubleClick={handleJumpToNextUnread}
           brand={<div className="sidebar-rail-brand" title={`Pi Web ${process.env.NEXT_PUBLIC_APP_VERSION ?? ""}`.trim()}>Pi</div>}
         />
       )}
@@ -1000,6 +1010,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           onChange={setRailView}
           onOpenTrash={() => setTrashOpen(true)}
           onOpenSettings={() => onOpenSettings?.()}
+          onUnreadDoubleClick={handleJumpToNextUnread}
         />
       )}
       <div className="sidebar-panel-head">
