@@ -1,3 +1,5 @@
+import { portablePathIdentity } from "./path-equality";
+
 /** Pin 角标可选色；默认色不落盘，旧数据因此无需迁移。 */
 export const SESSION_PIN_COLORS = {
   yellow: { background: "#eab308", foreground: "#713f12" },
@@ -31,7 +33,16 @@ export interface SidebarPreferences {
   topPinnedProjectOrder: string[];
   /** 只保存已 Pin 且非默认色的会话。 */
   sessionPinColors: Record<string, SessionPinColor>;
+  /** 普通项目列表里折叠的项目，键为路径身份（portablePathIdentity），与置顶区互不影响。 */
+  collapsedProjects: string[];
+  /** 顶部置顶区里折叠的项目分组，键同 collapsedProjects；两者分开记录，同项目在两处可各自折叠。 */
+  collapsedTopPinnedProjects: string[];
+  /** 折叠的团队，按团队 id 记录。 */
+  collapsedTeams: string[];
 }
+
+/** 折叠作用域：普通项目列表、顶部置顶区分组、团队分组。 */
+export type SidebarCollapseGroup = "project" | "top-pinned-project" | "team";
 
 export type SidebarPreferenceAction =
   | { type: "move_project"; source: string; target: string; visibleIds: string[] }
@@ -44,7 +55,9 @@ export type SidebarPreferenceAction =
   | { type: "sync_top_pinned_projects"; projectIds: string[] }
   | { type: "remove_projects"; ids: string[] }
   | { type: "remove_sessions"; ids: string[]; removedTopPinnedProjectIds?: string[] }
-  | { type: "merge_legacy"; sessionOrder: string[]; pinnedSessionIds: string[] };
+  | { type: "merge_legacy"; sessionOrder: string[]; pinnedSessionIds: string[] }
+  | { type: "set_collapsed_groups"; group: SidebarCollapseGroup; ids: string[]; collapsed: boolean }
+  | { type: "merge_legacy_collapsed"; projects: string[]; topPinnedProjects: string[]; teams: string[] };
 
 export function uniquePreferenceIds(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -74,6 +87,41 @@ function uniqueNormalizedProjectIds(value: unknown): string[] {
   return normalized;
 }
 
+/** 折叠键统一成路径身份，浏览器按同一键判断折叠，worktree 行也能对上父组。 */
+export function uniqueCollapsedIds(group: SidebarCollapseGroup, value: unknown): string[] {
+  const ids = uniquePreferenceIds(value);
+  if (group === "team") return ids;
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    const identity = portablePathIdentity(id);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    normalized.push(identity);
+  }
+  return normalized;
+}
+
+function sameIdSet(left: string[], right: string[]): boolean {
+  if (left.length !== right.length) return false;
+  const values = new Set(left);
+  return right.every((id) => values.has(id));
+}
+
+/** 折叠动作带显式目标值，冲突重放不需要推断旧状态。 */
+function setCollapsedIds(ids: string[], targets: string[], collapsed: boolean): string[] {
+  const targetSet = new Set(targets);
+  const kept = ids.filter((id) => !targetSet.has(id));
+  return collapsed ? [...kept, ...targets] : kept;
+}
+
+function mergeCollapsedIds(current: string[], incoming: string[]): string[] {
+  if (incoming.length === 0) return current;
+  const existing = new Set(current);
+  const missing = incoming.filter((id) => !existing.has(id));
+  return missing.length === 0 ? current : [...current, ...missing];
+}
+
 export function emptySidebarPreferences(): SidebarPreferences {
   return {
     version: 1,
@@ -85,6 +133,9 @@ export function emptySidebarPreferences(): SidebarPreferences {
     topPinnedSessionIds: [],
     topPinnedProjectOrder: [],
     sessionPinColors: {},
+    collapsedProjects: [],
+    collapsedTopPinnedProjects: [],
+    collapsedTeams: [],
   };
 }
 
@@ -115,6 +166,9 @@ export function parseSidebarPreferences(value: unknown): SidebarPreferences {
     topPinnedSessionIds: uniquePreferenceIds(raw.topPinnedSessionIds),
     topPinnedProjectOrder: uniqueNormalizedProjectIds(raw.topPinnedProjectOrder),
     sessionPinColors: parseSessionPinColors(raw.sessionPinColors, pinnedSessionIds),
+    collapsedProjects: uniqueCollapsedIds("project", raw.collapsedProjects),
+    collapsedTopPinnedProjects: uniqueCollapsedIds("top-pinned-project", raw.collapsedTopPinnedProjects),
+    collapsedTeams: uniqueCollapsedIds("team", raw.collapsedTeams),
   };
 }
 
@@ -182,8 +236,24 @@ export function reduceSidebarPreferences(
     const projectOrder = removeIds(current.projectOrder, action.ids);
     const removedProjectIdentities = uniqueNormalizedProjectIds(action.ids);
     const topPinnedProjectOrder = removeIds(current.topPinnedProjectOrder, removedProjectIdentities);
-    if (sameIds(projectOrder, current.projectOrder) && sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)) return current;
-    return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), projectOrder, topPinnedProjectOrder };
+    // 折叠记录按路径身份清理，移除项目后不残留无法再显示的键。
+    const removedCollapseIds = uniqueCollapsedIds("project", action.ids);
+    const collapsedProjects = removeIds(current.collapsedProjects, removedCollapseIds);
+    const collapsedTopPinnedProjects = removeIds(current.collapsedTopPinnedProjects, removedCollapseIds);
+    if (
+      sameIds(projectOrder, current.projectOrder)
+      && sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)
+      && sameIds(collapsedProjects, current.collapsedProjects)
+      && sameIds(collapsedTopPinnedProjects, current.collapsedTopPinnedProjects)
+    ) return current;
+    return {
+      ...current,
+      revision: current.revision + (incrementRevision ? 1 : 0),
+      projectOrder,
+      topPinnedProjectOrder,
+      collapsedProjects,
+      collapsedTopPinnedProjects,
+    };
   }
   if (action.type === "remove_sessions") {
     const sessionOrder = removeIds(current.sessionOrder, action.ids);
@@ -207,6 +277,36 @@ export function reduceSidebarPreferences(
       topPinnedSessionIds,
       topPinnedProjectOrder,
       sessionPinColors: withoutPinColors(current.sessionPinColors, action.ids),
+    };
+  }
+  if (action.type === "set_collapsed_groups") {
+    const ids = uniqueCollapsedIds(action.group, action.ids);
+    if (ids.length === 0) return current;
+    const field = action.group === "project"
+      ? "collapsedProjects"
+      : action.group === "top-pinned-project" ? "collapsedTopPinnedProjects" : "collapsedTeams";
+    const nextIds = setCollapsedIds(current[field], ids, action.collapsed);
+    if (sameIdSet(nextIds, current[field])) return current;
+    const next: SidebarPreferences = { ...current, revision: current.revision + (incrementRevision ? 1 : 0) };
+    next[field] = nextIds;
+    return next;
+  }
+  if (action.type === "merge_legacy_collapsed") {
+    // 本机浏览器里的旧折叠记录只补进服务端，绝不删除服务端已有项。
+    const collapsedProjects = mergeCollapsedIds(current.collapsedProjects, uniqueCollapsedIds("project", action.projects));
+    const collapsedTopPinnedProjects = mergeCollapsedIds(current.collapsedTopPinnedProjects, uniqueCollapsedIds("top-pinned-project", action.topPinnedProjects));
+    const collapsedTeams = mergeCollapsedIds(current.collapsedTeams, uniqueCollapsedIds("team", action.teams));
+    if (
+      collapsedProjects === current.collapsedProjects
+      && collapsedTopPinnedProjects === current.collapsedTopPinnedProjects
+      && collapsedTeams === current.collapsedTeams
+    ) return current;
+    return {
+      ...current,
+      revision: current.revision + (incrementRevision ? 1 : 0),
+      collapsedProjects,
+      collapsedTopPinnedProjects,
+      collapsedTeams,
     };
   }
   if (action.type === "set_session_pin_color") {

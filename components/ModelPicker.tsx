@@ -76,6 +76,8 @@ export function calculateModelPickerPanelLayout(
         left: triggerLeft,
         width: "max-content",
         minWidth: triggerWidth,
+        // 触发按钮靠右时内容宽度会顶出视口，按剩余空间收窄（窄窗口 / 平板断点下实测溢出）。
+        maxWidth: Math.max(triggerWidth, viewportWidth - triggerLeft - 8),
         maxHeight: Math.max(120, Math.min(spaceBelow, viewportHeight * 0.6)),
       };
     }
@@ -84,6 +86,7 @@ export function calculateModelPickerPanelLayout(
       left: triggerLeft,
       width: "max-content",
       minWidth: triggerWidth,
+      maxWidth: Math.max(triggerWidth, viewportWidth - triggerLeft - 8),
       maxHeight: Math.max(120, Math.min(triggerTop - 8, viewportHeight * 0.6)),
     };
   }

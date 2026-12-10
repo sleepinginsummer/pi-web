@@ -22,16 +22,15 @@ test("历史页从轮次中途开始时仍将前缀处理消息分为一组", ()
   assert.match(source, /if \(hasAnchor\) nodes\.push\(renderMessage\(start\)\)/);
 });
 
-test("过程详情一律默认折叠，只有列表末尾这一轮折叠时先亮出最新几条", () => {
+test("过程详情一律默认折叠，折叠态不再预览最近几条", () => {
   assert.match(processSource, /const \[expanded, setExpanded\] = useState\(defaultExpanded\)/);
-  // 折叠时给最新几条：运行中的组和列表末尾的无答复轮次共用同一套窗口规则。
-  assert.match(processSource, /contentVisible \? \([\s\S]*?: renderRecent \? \(/);
-  assert.match(source, /<ProcessDetailsGroup[\s\S]*?renderRecent=\{showsRecentWhenFolded \? renderFoldPreview : undefined\}/);
-  // 折叠预览只给最后一段过程详情，且这一轮必须是列表末尾、答复前没有露出的正文。
-  assert.match(
-    source,
-    /const showsRecentWhenFolded = isLastProcessGroup\s+&& end === messages\.length\s+&& !hasExposedBodySegment\s+&& !collapsesProcessDetails\(finalAnswerMessage\);/,
-  );
+  // 折叠态只有折叠行：最近几条的实时预览只属于运行中的组（LiveProcessDetailsGroup）。
+  assert.doesNotMatch(source, /renderFoldPreview/);
+  assert.doesNotMatch(source, /showsRecentWhenFolded/);
+  // 过程段覆盖整组：没有最终回答时全部折叠，有答复时答复之后的工具链也算过程。
+  assert.match(source, /const processEnd = end - 1;/);
+  // 最终回答按原位置插回，答复之后的工具链仍进折叠段。
+  assert.match(source, /if \(finalAnswerMessage && segStart > finalAssistantIdx\) renderFinalAnswer\(\);/);
   // 不再按「有没有答复」决定整组展开（#906 的正文由折叠预览兜住）。
   assert.doesNotMatch(source, /defaultExpanded=\{!/);
 });

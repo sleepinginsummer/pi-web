@@ -39,6 +39,9 @@ interface Props {
   onOpenBoard: (teamId: string, teamName: string) => void;
   onTeamsChanged: (openSession?: { sessionId: string; cwd: string }) => void;
   onSessionsDeleted?: (sessionIds: string[]) => void;
+  /** 折叠状态由侧栏偏好（服务端 + 本机缓存）持有，组件本身不落地。 */
+  collapsedTeamIds?: ReadonlySet<string>;
+  onToggleTeamCollapsed?: (teamId: string) => void;
 }
 
 const INPUT_STYLE: React.CSSProperties = {
@@ -312,6 +315,8 @@ function TeamMemberRow({
 
 export function TeamSidebarSection({
   teams,
+  collapsedTeamIds: controlledCollapsedTeamIds,
+  onToggleTeamCollapsed,
   sessions,
   selectedSessionId,
   runningSessionIds,
@@ -332,7 +337,21 @@ export function TeamSidebarSection({
     }
     return map;
   }, [sessions]);
-  const [collapsedTeamIds, setCollapsedTeamIds] = useState<Set<string>>(new Set());
+  // 正常由侧栏偏好受控（服务端同步）；单独渲染时退回内部状态，行为与受控一致。
+  const [uncontrolledCollapsedTeamIds, setUncontrolledCollapsedTeamIds] = useState<Set<string>>(() => new Set());
+  const collapsedTeamIds = controlledCollapsedTeamIds ?? uncontrolledCollapsedTeamIds;
+  const toggleTeamCollapsed = (teamId: string) => {
+    if (onToggleTeamCollapsed) {
+      onToggleTeamCollapsed(teamId);
+      return;
+    }
+    setUncontrolledCollapsedTeamIds((current) => {
+      const next = new Set(current);
+      if (next.has(teamId)) next.delete(teamId);
+      else next.add(teamId);
+      return next;
+    });
+  };
   const [createOpen, setCreateOpen] = useState(false);
   const [editTeam, setEditTeam] = useState<TeamSummary | null>(null);
   const [presetsOpen, setPresetsOpen] = useState(false);
@@ -349,15 +368,6 @@ export function TeamSidebarSection({
   const [archiveTarget, setArchiveTarget] = useState<{ team: TeamSummary; member: TeamMember } | null>(null);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [archiveError, setArchiveError] = useState<string | null>(null);
-
-  const toggleTeamCollapsed = useCallback((teamId: string) => {
-    setCollapsedTeamIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(teamId)) next.delete(teamId);
-      else next.add(teamId);
-      return next;
-    });
-  }, []);
 
   const handleConfirmDelete = useCallback(async (mode: "archive" | "permanent") => {
     if (!deleteTarget || deleteBusy) return;

@@ -28,7 +28,7 @@ test("does not register row-level session deletion shortcuts", () => {
 });
 
 test("置顶装饰标记在桌面选中和悬浮时保持置顶显示", () => {
-  assert.match(source, /paddingRight: isPinned \? 32 : 8/);
+  assert.match(source, /paddingRight: isPinned \? 32 : isMobile \? 10 : 8/);
   assert.match(source, /background: mutations\.confirmDelete \? "rgba\(239,68,68,0\.06\)" : isSelected/);
   assert.match(source, /isPinned && <button type="button" data-session-pin-marker/);
   assert.match(source, /data-session-pin-marker[\s\S]*?zIndex: 3/);
@@ -37,14 +37,15 @@ test("置顶装饰标记在桌面选中和悬浮时保持置顶显示", () => {
   assert.match(source, /PinIcon size=\{mobile \? 17 : 14\}/);
   assert.match(source, /aria-pressed=\{tone === "pin" \|\| tone === "topPin" \? pressed : undefined\}/);
   assert.doesNotMatch(source, /paddingRight: !isMobile \? DESKTOP_SESSION_ACTIONS_WIDTH \+ 8 : 0/);
-  assert.match(source, /background: hovered \|\| isSelected \? \(isSelected \? "var\(--bg-selected\)" : "var\(--bg-hover\)"\) : "transparent"/);
+  assert.match(source, /background: hovered \|\| isSelected \? \(isSelected \? "var\(--session-selected-bg\)" : "var\(--bg-hover\)"\) : "transparent"/);
   assert.match(source, /pointerEvents: hovered \|\| isSelected \? "auto" : "none"/);
 });
 
 
-test("置顶按钮切换桌面布局后仍保留左边框", () => {
+test("移动端列表卡片：选中用内描边，不再画左边框", () => {
   assert.doesNotMatch(source, /borderLeft: mobile/);
-  assert.match(source, /boxShadow: mobile \? "inset 1px 0 var\(--border\)" : undefined/);
+  assert.match(source, /boxShadow: isSelected && isMobile \? "inset 0 0 0 1px rgba\(37,99,235,0\.16\)" : "none"/);
+  assert.match(source, /borderLeft: mutations\.confirmDelete \? "2px solid #ef4444" : isSelected \? "2px solid var\(--accent\)" : "2px solid transparent"/);
 });
 
 test("prefills rename with the displayed title and exposes the desktop context menu", () => {

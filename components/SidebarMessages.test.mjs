@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+
+const source = readFileSync(new URL("./SidebarMessages.tsx", import.meta.url), "utf8");
+const hookSource = readFileSync(new URL("../hooks/useSidebarMessages.ts", import.meta.url), "utf8");
+const libSource = readFileSync(new URL("../lib/sidebar-messages.ts", import.meta.url), "utf8");
+
+test("消息列表是受控组件：状态由 useSidebarMessages 提供", () => {
+  assert.match(source, /messages: readonly SidebarMessage\[\]/);
+  assert.match(source, /onMarkAllRead: \(\) => void/);
+  assert.match(source, /onRemove: \(message: SidebarMessage\) => void/);
+  // 已读/移除不再由列表组件自己记，避免角标与列表各算一套。
+  assert.doesNotMatch(source, /localStorage/);
+  assert.doesNotMatch(source, /useState<.*Set<string>/);
+});
+
+test("事件级 id：ask / 未读 / 完成 / 通知各自按事件生成", () => {
+  assert.match(hookSource, /id: `ask:\$\{sessionId\}:\$\{now\}`/);
+  assert.match(hookSource, /id: `unread:\$\{sessionId\}:\$\{stamp\}`/);
+  assert.match(hookSource, /id: `done:\$\{completedTransitions\.revision\}:\$\{sessionId\}`/);
+  assert.match(hookSource, /id: `notify:\$\{event\.sessionId\}:\$\{event\.requestId\}`/);
+});
+
+test("团队只有 Leader 的未读/完成进消息，普通成员跑完不计", () => {
+  assert.match(hookSource, /if \(isTeamMember && !leaderIdsRef\.current\.has\(sessionId\)\) continue;/);
+  assert.match(hookSource, /teamMemberIdsRef\.current\.has\(sessionId\) && !leaderIdsRef\.current\.has\(sessionId\)/);
+});
+
+test("Leader 主动通知接 attention 总线的 notify 事件", () => {
+  assert.match(hookSource, /subscribeAttentionEvents/);
+  assert.match(hookSource, /if \(event\.kind !== "notify"\) return;/);
+});
+
+test("未读全留、已读只保留最近 30 条；首帧不覆盖已存记录", () => {
+  assert.match(libSource, /READ_HISTORY_LIMIT = 30/);
+  assert.match(libSource, /slice\(0, READ_HISTORY_LIMIT\)/);
+  assert.match(hookSource, /skipFirstSaveRef/);
+  assert.match(hookSource, /setMessages\(loadSidebarMessages\(\)\)/);
+});

@@ -5689,21 +5689,29 @@ export async function startRpcSession(
 
     startupStage = "preferences";
     stageStartedAt = performance.now();
-    const persistedPreferences = await persistExplicitStartupPreferences(
-      services.settingsManager,
-      {
-        ...(effectiveInitialModel ? { model: effectiveInitialModel } : {}),
-        // 只有显式选择才更新全局默认档位；自动推荐只作用于这个会话。
-        ...(thinkingLevel && thinkingLevelExplicit ? { thinkingLevel } : {}),
-      },
-      {
-        ...(inner.model
-          ? { model: { provider: inner.model.provider, modelId: inner.model.id } }
-          : {}),
-        thinkingLevel: inner.thinkingLevel,
-        supportsThinking: inner.supportsThinking(),
-      },
-    );
+    // 记住默认偏好是附带动作：写 settings.json 撞上并发的文件锁（proper-lockfile 的
+    // "Lock file is already being held"）不该让整个会话创建失败，这次运行已经按上面的
+    // 显式选择生效，只是「下次新建会话的默认值」没更新。真实场景里连着开多个会话会撞上。
+    let persistedPreferences: { modelDefaultChanged: boolean } = { modelDefaultChanged: false };
+    try {
+      persistedPreferences = await persistExplicitStartupPreferences(
+        services.settingsManager,
+        {
+          ...(effectiveInitialModel ? { model: effectiveInitialModel } : {}),
+          // 只有显式选择才更新全局默认档位；自动推荐只作用于这个会话。
+          ...(thinkingLevel && thinkingLevelExplicit ? { thinkingLevel } : {}),
+        },
+        {
+          ...(inner.model
+            ? { model: { provider: inner.model.provider, modelId: inner.model.id } }
+            : {}),
+          thinkingLevel: inner.thinkingLevel,
+          supportsThinking: inner.supportsThinking(),
+        },
+      );
+    } catch (error) {
+      console.warn(`[rpc-manager] 未能记住默认偏好，会话按本次选择继续创建：${error instanceof Error ? error.message : String(error)}`);
+    }
     startupTimings.preferences = elapsedMs(stageStartedAt);
     if (persistedPreferences.modelDefaultChanged && inner.model) {
       updateCachedDefaultModel(sessionCwd, { provider: inner.model.provider, modelId: inner.model.id });

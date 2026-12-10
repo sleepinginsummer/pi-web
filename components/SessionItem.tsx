@@ -138,7 +138,7 @@ function SessionActions({ mobile, open, isPinned, isTopPinned, onToggleTopPinned
   const { t } = useI18n();
   const swipeWidth = SESSION_SWIPE_ACTION_BUTTON_WIDTH * (onToggleTopPinned ? 4 : 3);
   const containerStyle = mobile
-    ? { position: "absolute" as const, inset: "0 0 0 auto", width: swipeWidth, height: ITEM_HEIGHT, display: "flex", zIndex: 0 }
+    ? { position: "absolute" as const, inset: "0 6px 0 auto", width: swipeWidth, height: ITEM_HEIGHT, display: "flex", zIndex: 0 }
     : { display: "flex", justifyContent: "flex-end", gap: DESKTOP_ACTION_GAP, flexShrink: 0 };
   return (
     <div aria-hidden={mobile && !open} style={containerStyle}>
@@ -395,7 +395,7 @@ function SessionRowContent({ session, view, actions }: {
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true"><rect x="5" y="7" width="14" height="11" rx="2" /><path d="M9 11h.01M15 11h.01M9 15h6M12 7V4M10 4h4" /></svg>
       )}
       <div style={{ position: "relative", flex: 1, minWidth: 0, boxSizing: "border-box" }}>
-        <div title={title} style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, color: "var(--text)", fontSize: 12, fontWeight: isSelected ? 500 : 400, lineHeight: 1.4 }}>{modelBrandIcon && <ModelBrandIcon resolved={modelBrandIcon} size={14} title={modelTooltip} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{title}</span></div>
+        <div title={title} style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, color: isSelected ? "var(--session-selected-text)" : "var(--text)", fontSize: isMobile ? 13 : 12, fontWeight: isSelected || isUnread ? 600 : 400, lineHeight: 1.4 }}>{modelBrandIcon && <ModelBrandIcon resolved={modelBrandIcon} size={14} title={modelTooltip} />}<span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{title}</span></div>
         <div style={{ marginTop: 2, display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
           <div style={{ display: "flex", flex: 1, alignItems: "center", gap: project ? 6 : 8, minWidth: 0, overflow: "hidden", color: "var(--text-dim)", fontSize: 11, whiteSpace: "nowrap" }}>
             {project ? (
@@ -434,8 +434,8 @@ function SessionRowContent({ session, view, actions }: {
               height: 32,
               transform: "translateY(-50%)",
               pointerEvents: hovered || isSelected ? "auto" : "none",
-              background: hovered || isSelected ? (isSelected ? "var(--bg-selected)" : "var(--bg-hover)") : "transparent",
-              boxShadow: hovered || isSelected ? `-10px 0 8px -2px ${isSelected ? "var(--bg-selected)" : "var(--bg-hover)"}` : "none",
+              background: hovered || isSelected ? (isSelected ? "var(--session-selected-bg)" : "var(--bg-hover)") : "transparent",
+              boxShadow: hovered || isSelected ? `-10px 0 8px -2px ${isSelected ? "var(--session-selected-bg)" : "var(--bg-hover)"}` : "none",
               zIndex: 2,
             }}
           >
@@ -544,10 +544,11 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
   };
 
   return (
-    <div draggable={!isMobile && !mutations.renaming} style={{ height: ITEM_HEIGHT, position: "relative", overflow: "hidden" }}>
+    <div draggable={!isMobile && !mutations.renaming} style={{ height: ITEM_HEIGHT, position: "relative", overflow: "hidden", paddingLeft: isMobile ? 6 : 0, paddingRight: isMobile ? 6 : 0, boxSizing: "border-box" }}>
       {isMobile && !mutations.confirmDelete && !mutations.renaming && <SessionActions mobile open={swipeOpen} isPinned={isPinned} isTopPinned={isTopPinned} onToggleTopPinned={stopAndToggleTopPin} onTogglePinned={stopAndTogglePin} onRename={stopAndRename} onDelete={stopAndDelete} />}
       <div
         data-session-row
+        data-session-id={session.id}
         {...swipe.pointerHandlers}
         onPointerDown={handleRowPointerDown}
         onClick={handleRowClick}
@@ -555,7 +556,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
         onContextMenu={isMobile || mutations.confirmDelete || mutations.renaming ? undefined : handleContextMenu}
         onMouseEnter={handleRowMouseEnter}
         onMouseLeave={handleRowMouseLeave}
-        style={{ width: "100%", height: ITEM_HEIGHT, boxSizing: "border-box", display: "flex", position: "relative", zIndex: 1, alignItems: "center", paddingLeft: depth > 0 ? depth * 12 + 14 : 14, paddingRight: isPinned ? 32 : 8, cursor: mutations.confirmDelete || mutations.renaming ? "default" : "pointer", background: mutations.confirmDelete ? "rgba(239,68,68,0.06)" : isSelected ? "var(--bg-selected)" : hovered ? "var(--bg-hover)" : isMobile ? "var(--bg-panel)" : "transparent", borderLeft: mutations.confirmDelete ? "2px solid #ef4444" : isSelected ? "2px solid var(--accent)" : "2px solid transparent", transform: isMobile ? `translateX(${swipe.offset}px)` : "none", transition: swipe.dragging ? "none" : "background 0.1s, transform 0.18s ease-out", touchAction: isMobile ? "pan-y" : "auto", willChange: isMobile ? "transform" : "auto", opacity: mutations.deleting ? 0.5 : 1, gap: 6, overflow: "hidden" }}
+        style={{ width: "100%", margin: 0, borderRadius: isMobile ? 10 : 0, height: ITEM_HEIGHT, boxSizing: "border-box", display: "flex", position: "relative", zIndex: 1, alignItems: "center", paddingLeft: depth > 0 ? depth * 12 + (isMobile ? 10 : 14) : (isMobile ? 10 : 14), paddingRight: isPinned ? 32 : isMobile ? 10 : 8, cursor: mutations.confirmDelete || mutations.renaming ? "default" : "pointer", background: mutations.confirmDelete ? "rgba(239,68,68,0.06)" : isSelected ? "var(--session-selected-bg)" : hovered ? "var(--bg-hover)" : isMobile ? "var(--bg-panel)" : "transparent", boxShadow: isSelected && isMobile ? "inset 0 0 0 1px rgba(37,99,235,0.16)" : "none", borderLeft: mutations.confirmDelete ? "2px solid #ef4444" : isSelected ? "2px solid var(--accent)" : "2px solid transparent", transform: isMobile ? `translateX(${swipe.offset}px)` : "none", transition: swipe.dragging ? "none" : "background 0.1s, transform 0.18s ease-out", touchAction: isMobile ? "pan-y" : "auto", willChange: isMobile ? "transform" : "auto", opacity: mutations.deleting ? 0.5 : 1, gap: 6, overflow: "hidden" }}
       >
         {isPinned && <button type="button" data-session-pin-marker title={t("sidebar.pinColor")} aria-label={t("sidebar.pinColor")} aria-expanded={showPinColorPicker} onClick={(event) => { event.stopPropagation(); setPinColorPickerOpen((open) => !open); }} style={{ position: "absolute", top: 0, right: 0, width: 24, height: 16, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, border: "none", background: pinColorStyle.background, borderBottomLeftRadius: 5, color: pinColorStyle.foreground, boxShadow: "0 1px 2px rgba(0,0,0,0.24)", cursor: "pointer", zIndex: 3 }}><PinIcon size={12} strokeWidth={2.4} aria-hidden="true" style={{ transform: "rotate(45deg)" }} /></button>}
         {mutations.deleteStep ? (

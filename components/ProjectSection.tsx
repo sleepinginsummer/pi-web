@@ -2,7 +2,7 @@
 
 import { ChevronRight, Folder, FolderOpen } from "lucide-react";
 import type { BackgroundActivityMap } from "@/hooks/useRunningSessions";
-import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type ReactNode } from "react";
 import type { SessionInfo } from "@/lib/types";
 import { buildSessionTree, type SessionTreeNode } from "@/lib/session-tree";
 import { portablePathIdentity } from "@/lib/path-equality";
@@ -158,7 +158,7 @@ function ProjectHeader({
         alignItems: "center",
         minHeight: 34,
         borderRadius: 6,
-        background: project.active ? "var(--bg-hover)" : "transparent",
+        background: "transparent",
         cursor: project.isMobile ? "default" : "grab",
       }}
     >
@@ -177,7 +177,7 @@ function ProjectHeader({
           padding: "0 4px 0 7px",
           border: 0,
           background: "transparent",
-          color: project.active ? "var(--text)" : "var(--text-muted)",
+          color: "var(--text-muted)",
           cursor: "pointer",
           textAlign: "left",
         }}
@@ -255,21 +255,40 @@ export function PinnedSessionsSection({
   sessions,
   sessionOrder,
   projectOrder,
+  collapsedGroups: controlledCollapsedGroups,
+  onSetGroupCollapsed,
   onMoveProject,
   treeProps,
   onNewSession,
   formatNewSessionLabel,
 }: {
-  title: string;
+  /** 传空字符串时不渲染自己的小标题（侧栏导轨的面板标题已经写了「置顶」）。 */
+  title?: string;
   sessions: SessionInfo[];
   sessionOrder: string[];
   projectOrder?: readonly string[];
+  collapsedGroups?: ReadonlySet<string>;
+  onSetGroupCollapsed?: (identity: string, collapsed: boolean) => void;
   onMoveProject?: (source: string, target: string, visibleIds: string[]) => void;
   treeProps: SessionTreeSharedProps;
   onNewSession?: (path: string) => void;
   formatNewSessionLabel?: (name: string) => string;
 }) {
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  // 正常由侧栏偏好受控（服务端同步）；单独渲染时退回内部状态，行为与受控一致。
+  const [uncontrolledCollapsedGroups, setUncontrolledCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const collapsedGroups = controlledCollapsedGroups ?? uncontrolledCollapsedGroups;
+  const setGroupCollapsed = useCallback((identity: string, collapsed: boolean) => {
+    if (onSetGroupCollapsed) {
+      onSetGroupCollapsed(identity, collapsed);
+      return;
+    }
+    setUncontrolledCollapsedGroups((current) => {
+      const next = new Set(current);
+      if (collapsed) next.add(identity);
+      else next.delete(identity);
+      return next;
+    });
+  }, [onSetGroupCollapsed]);
   const handledGroupLocateRevisionRef = useRef(0);
   const groups = useMemo(
     () => groupPinnedSessions(
@@ -297,24 +316,23 @@ export function PinnedSessionsSection({
     const group = groups.find((candidate) => findSessionAncestorIds(candidate.tree, request.sessionId) !== null);
     if (!group) return;
     handledGroupLocateRevisionRef.current = request.revision;
-    setCollapsedGroups((current) => {
-      const rootNode = group.tree.find((node) => findSessionAncestorIds([node], request.sessionId) !== null);
-      const checkoutIdentity = rootNode ? portablePathIdentity(sidebarProjectPath(rootNode.session)) : group.identity;
-      if (!current.has(group.identity) && !current.has(checkoutIdentity)) return current;
-      const next = new Set(current);
-      next.delete(group.identity);
-      next.delete(checkoutIdentity);
-      return next;
-    });
-  }, [groups, treeProps.locateSessionRequest]);
+    const rootNode = group.tree.find((node) => findSessionAncestorIds([node], request.sessionId) !== null);
+    const checkoutIdentity = rootNode ? portablePathIdentity(sidebarProjectPath(rootNode.session)) : group.identity;
+    if (!collapsedGroups.has(group.identity) && !collapsedGroups.has(checkoutIdentity)) return;
+    // 定位到的分组要先展开；折叠状态由服务端偏好持有，这里按显式目标值请求。
+    setGroupCollapsed(group.identity, false);
+    if (checkoutIdentity !== group.identity) setGroupCollapsed(checkoutIdentity, false);
+  }, [collapsedGroups, groups, setGroupCollapsed, treeProps.locateSessionRequest]);
 
   if (groups.length === 0) return null;
   const canDragGroups = !treeProps.isMobile && Boolean(onMoveProject);
   return (
     <section data-pinned-sessions-section style={{ padding: "6px 6px 8px" }}>
-      <div style={{ padding: "4px 8px 4px 10px", fontSize: 11, fontWeight: 500, color: "var(--text-dim)", userSelect: "none" }}>
-        {title}
-      </div>
+      {title ? (
+        <div style={{ padding: "4px 8px 4px 10px", fontSize: 11, fontWeight: 500, color: "var(--text-dim)", userSelect: "none" }}>
+          {title}
+        </div>
+      ) : null}
       <div
         ref={groupReorder.containerRef}
         onDragOver={canDragGroups ? groupReorder.handleContainerDragOver : undefined}
@@ -330,12 +348,7 @@ export function PinnedSessionsSection({
             formatNewSessionLabel={formatNewSessionLabel}
             layoutVersion={collapsedGroups}
             collapsed={collapsedGroups.has(group.identity)}
-            onToggleGroup={(identity) => setCollapsedGroups((current) => {
-              const next = new Set(current);
-              if (next.has(identity)) next.delete(identity);
-              else next.add(identity);
-              return next;
-            })}
+            onToggleGroup={(identity) => setGroupCollapsed(identity, !collapsedGroups.has(identity))}
             drag={canDragGroups && group.identity !== "" ? {
               registerRef: groupReorder.registerItem(group.identity),
               registerHitRef: groupReorder.registerHitArea(group.identity),

@@ -11,7 +11,6 @@ import { TabBar, type Tab } from "./TabBar";
 import { movePanelTab, orderPanelTabs } from "@/lib/panel-tab-order";
 import { dropDeletedFileTabs, openFileTab, retargetFileTabId, retargetFileTabs, saveFileViewerState, saveParkedFileViewerState, switchFileWorkspace, type ParkedFileWorkspace } from "./file-tab-state";
 import dynamic from "next/dynamic";
-import { SettingsSectionIcon } from "./SettingsSectionIcon";
 import { ProjectTrustDialog } from "./ProjectTrustDialog";
 import { AppTopBar } from "./AppTopBar";
 import { ToolSettingsDialog } from "./ToolSettingsDialog";
@@ -65,7 +64,7 @@ import { DEFAULT_PENDING_NEW_SESSION_CONTROL, type PendingNewSessionControl } fr
 import type { ChatInputHandle } from "./ChatInput";
 import { AppTopPanels } from "./AppTopPanels";
 import { AgentMiniStrip } from "./AgentMiniStrip";
-import { getLastSettingsSection, settingsSectionRequiresProject, type SettingsSection } from "@/lib/settings-navigation";
+import { getLastSettingsSection, type SettingsSection } from "@/lib/settings-navigation";
 import { getAgentStripMembers, getAgentsBadge, getSessionFamily, isHiddenRelation, sideChatNameFrom, sideChatTitle } from "@/lib/session-family";
 import { focusIfLost } from "@/lib/stacked-dialog";
 import { startPageVisibilityTracking } from "@/lib/page-debug";
@@ -1193,42 +1192,11 @@ export function AppShell() {
         onAtMentions={handleAtMentions}
         hiddenFinishedSessionIds={hiddenFinishedSessionIds}
         onSessionsChange={setSessionCatalog}
+        onOpenSettings={() => {
+          setSettingsOpenAtHome(true);
+          setSettingsSection(getLastSettingsSection(projectTrustCwd));
+        }}
       />
-      <div className="sidebar-footer">
-        {([
-          ["models", translate("common.models")],
-          ["skills", translate("common.skills")],
-        ] as const).map(([section, label]) => {
-          const disabled = settingsSectionRequiresProject(section) && !projectTrustCwd;
-          return (
-            <button
-              key={section}
-              type="button"
-              onClick={() => openSettingsSection(section)}
-              disabled={disabled}
-              title={disabled ? translate("settings.projectRequired") : label}
-              aria-label={label}
-              className="sidebar-footer-btn"
-            >
-              <SettingsSectionIcon section={section} size={14} strokeWidth={2} />
-              <span>{label}</span>
-            </button>
-          );
-        })}
-        <button
-          type="button"
-          onClick={() => {
-            setSettingsOpenAtHome(true);
-            setSettingsSection(getLastSettingsSection(projectTrustCwd));
-          }}
-          title={translate("common.settings")}
-          aria-label={translate("common.settings")}
-          className="sidebar-footer-btn"
-        >
-          <SettingsSectionIcon section="general" size={14} strokeWidth={2} />
-          <span>{translate("common.settings")}</span>
-        </button>
-      </div>
     </>
   );
 

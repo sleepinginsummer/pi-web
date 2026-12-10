@@ -5,6 +5,7 @@ import {
   type SidebarPreferenceAction,
   type SidebarPreferences,
 } from "./sidebar-preference-state";
+import { readCollapsedCache } from "./sidebar-collapse-cache";
 
 const SESSION_ORDER_STORAGE_KEY = "pi-web:session-order";
 const PINNED_SESSIONS_STORAGE_KEY = "pi-web:pinned-session-ids";
@@ -19,10 +20,15 @@ function readLocalArray(key: string): string[] {
 }
 
 export function initialSidebarPreferences(): SidebarPreferences {
+  // 折叠状态先用本机缓存渲染首帧，服务端快照返回后再覆盖；排序和 Pin 的本地旧值仍走下面两条。
+  const collapsed = readCollapsedCache();
   return {
     ...emptySidebarPreferences(),
     sessionOrder: readLocalArray(SESSION_ORDER_STORAGE_KEY),
     pinnedSessionIds: readLocalArray(PINNED_SESSIONS_STORAGE_KEY),
+    collapsedProjects: collapsed.projects,
+    collapsedTopPinnedProjects: collapsed.topPinnedProjects,
+    collapsedTeams: collapsed.teams,
   };
 }
 

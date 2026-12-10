@@ -16,13 +16,14 @@ const enSource = await readFile(new URL("../lib/i18n/messages/en.ts", import.met
 const zhSource = await readFile(new URL("../lib/i18n/messages/zh-CN.ts", import.meta.url), "utf8");
 const stackedDialogSource = await readFile(new URL("../lib/stacked-dialog.ts", import.meta.url), "utf8");
 
-test("opens one settings panel from direct sidebar shortcuts", () => {
+test("opens one settings panel from the sidebar gear", () => {
   assert.match(shellSource, /<SettingsPanel/);
   assert.match(shellSource, /setSettingsSection\(section\)/);
   assert.match(shellSource, /initialSection=\{settingsSection\}/);
-  assert.match(shellSource, /translate\("common\.settings"\)/);
-  assert.match(shellSource, /<SettingsSectionIcon section=\{section\} size=\{14\} strokeWidth=\{2\} \/>\s*<span>\{label\}<\/span>/);
-  assert.match(shellSource, /<SettingsSectionIcon section="general" size=\{14\} strokeWidth=\{2\} \/>/);
+  // 侧栏底部的设置快捷菜单已删除：侧栏只有一个入口（导轨齿轮），交给 AppShell 的统一入口。
+  assert.doesNotMatch(shellSource, /translate\("common\.settings"\)/);
+  assert.match(shellSource, /const openSettingsSection = useCallback\(\(section: SettingsSection\) => \{/);
+  assert.match(shellSource, /onOpenSettings=\{openSettingsSection\}/);
   assert.doesNotMatch(shellSource, /\["plugins", translate\("common\.plugins"\)\]/);
   assert.doesNotMatch(shellSource, /setModelsConfigOpen|setSkillsConfigOpen|setAgentsConfigOpen|setPluginsConfigOpen/);
 });
@@ -45,8 +46,8 @@ test("Settings › MCP works without a project, and only project sections fall b
   assert.match(panelSource, /const sectionRequiresProject = settingsSectionRequiresProject\(section\);/);
   assert.match(panelSource, /if \(cwd \|\| !sectionRequiresProject\) return;/);
   assert.doesNotMatch(panelSource, /section !== "skills" && section !== "agents"/);
-  // The sidebar shortcuts ask the same function instead of naming sections by hand.
-  assert.match(shellSource, /const disabled = settingsSectionRequiresProject\(section\) && !projectTrustCwd;/);
+  // 侧栏快捷菜单已删除：需要项目的判断统一在面板内，按同一份 section 描述执行。
+  assert.match(panelSource, /const disabled = item\.requiresProject && !cwd;/);
   assert.doesNotMatch(shellSource, /section !== "models"/);
   // Its own glyph, not the Plugins fallback.
   assert.match(iconSource, /if \(section === "mcp"\) return <svg \{\.\.\.common\}>/);

@@ -39,7 +39,10 @@ test("助手消息显示时间，流式尾消息隐藏时间并允许分段覆�
 test("过程与答复拆分后只在答复显示同一条助手消息的时间", () => {
   // 过程副本被正文段落切开后，只有那段「切片的最后一块」带时间，且最终答复的答复副本不带。
   assert.match(source, /const sliceShowTimestamp = isLastSlice && \(processIdx !== finalAssistantIdx \|\| !finalAnswerMessage\);/);
-  assert.match(source, /if \(finalAnswerMessage\) nodes\.push\(renderMessage\(finalAssistantIdx, \{\s*messageOverride: finalAnswerMessage, writtenFiles,/);
+  assert.match(
+    source,
+    /const renderFinalAnswer = \(\) => \{[\s\S]*?nodes\.push\(renderMessage\(finalAssistantIdx, \{\s*messageOverride: finalAnswerMessage,\s*writtenFiles: turnWrittenFiles \? keepWrittenFiles\(finalViews, turnWrittenFiles\) : undefined,/,
+  );
   // 答复那一次渲染在容器上留标记：大纲跳转据此在同一条消息的过程副本里挑对节点。
   assert.match(source, /data-answer=\{options\.finalAnswer \? "1" : undefined\}/);
 });

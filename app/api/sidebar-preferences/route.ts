@@ -88,6 +88,21 @@ function parseAction(value: unknown): SidebarPreferenceAction | null {
       const removedTopPinnedProjectIds = stringArray(body.removedTopPinnedProjectIds, MAX_PROJECT_LENGTH);
       return removedTopPinnedProjectIds ? { type: body.type, ids, removedTopPinnedProjectIds } : null;
     }
+    case "set_collapsed_groups": {
+      const group = body.group;
+      if (group !== "project" && group !== "top-pinned-project" && group !== "team") return null;
+      const ids = stringArray(body.ids, group === "team" ? MAX_SESSION_ID_LENGTH : MAX_PROJECT_LENGTH);
+      if (!ids || ids.length === 0 || typeof body.collapsed !== "boolean") return null;
+      return { type: body.type, group, ids, collapsed: body.collapsed };
+    }
+    case "merge_legacy_collapsed": {
+      const projects = stringArray(body.projects, MAX_PROJECT_LENGTH);
+      const topPinnedProjects = stringArray(body.topPinnedProjects, MAX_PROJECT_LENGTH);
+      const teams = stringArray(body.teams, MAX_SESSION_ID_LENGTH);
+      return projects && topPinnedProjects && teams
+        ? { type: body.type, projects, topPinnedProjects, teams }
+        : null;
+    }
     case "merge_legacy": {
       const sessionOrder = stringArray(body.sessionOrder, MAX_SESSION_ID_LENGTH);
       const pinnedSessionIds = stringArray(body.pinnedSessionIds, MAX_SESSION_ID_LENGTH);

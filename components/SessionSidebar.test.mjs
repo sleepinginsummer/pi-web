@@ -15,14 +15,14 @@ test("restores and persists the file explorer state", () => {
   assert.match(source, /saveExplorerOpen\(nextOpen\)/);
 });
 
-test("restores collapsed projects before persisting further changes", () => {
-  assert.match(source, /setCollapsedProjects\(loadCollapsedProjects\(\)\)/);
-  assert.match(source, /if \(!collapsedProjectsReady\) return;\s*saveCollapsedProjects\(collapsedProjects\)/);
+test("折叠状态跟随多设备共享的侧栏偏好，不再单独写 localStorage", () => {
+  assert.doesNotMatch(source, /loadCollapsedProjects|saveCollapsedProjects/);
+  assert.match(source, /const \{\s*sessionOrder,[\s\S]*?collapsedProjects,\s*collapsedTopPinnedProjects,\s*collapsedTeams,\s*setCollapsedGroups,/);
 });
 
 test("点击项目文件夹只切换折叠状态，不切换工作区", () => {
-  const toggle = source.slice(source.indexOf("onToggleCollapsed: () => {"), source.indexOf("onMove: (source, target) =>"));
-  assert.match(toggle, /setCollapsedProjects\(\(current\) =>/);
+  const toggle = source.slice(source.indexOf("onToggleCollapsed:"), source.indexOf("onMove: (source, target) =>"));
+  assert.match(toggle, /setCollapsedGroups\("project", \[projectIdentity\], !collapsed\)/);
   assert.doesNotMatch(toggle, /commitCustomPath|setSelectedCwd|onSelectSession/);
 });
 
@@ -115,7 +115,8 @@ test("shows running and unread activity at project scope", () => {
 test("通知跳转会展开目标项目并让会话树执行一次定位", () => {
   assert.match(appShellSource, /locateSessionRequest=\{notificationSessionLocateRequest/);
   assert.match(source, /const targetProject = sidebarProjectPath\(targetSession\)/);
-  assert.ok(/expandSidebarProject\(projectGroups, current, targetProject\)/.test(source), "定位应按路径身份展开实际父组与 checkout");
+  assert.ok(/expandSidebarProject\(groups, new Set\(collapsedProjects\), path\)/.test(source), "定位应按路径身份展开实际父组与 checkout");
+  assert.match(source, /openProject\(targetProject\)/);
   assert.match(projectSectionSource, /handledLocateRevisionRef\.current === request\.revision/);
   assert.match(projectSectionSource, /scroll\.scrollTo\(\{ top, behavior: "auto" \}\)/);
 });
@@ -135,4 +136,41 @@ test("opening a session requests sidebar location from the shared navigation ent
   const navigation = await readFile(new URL("../hooks/useSessionNavigation.ts", import.meta.url), "utf8");
   assert.match(navigation, /const applySessionSelection = useCallback[\s\S]*?requestSidebarLocate\(session.id\)/);
   assert.match(navigation, /const sessionCreated = useCallback[\s\S]*?requestSidebarLocate\(session.id\)/);
+});
+
+const sidebarCssSource = await readFile(new URL("../app/globals.css", import.meta.url), "utf8");
+
+test("导轨的定位按钮先切到会话所属视图，再交给树滚动", () => {
+  assert.match(source, /const handleLocateCurrentSession = useCallback/);
+  assert.match(source, /sidebar\.locateCurrent/);
+  assert.match(source, /if \(targetView !== railView\) setRailView\(targetView\)/);
+  assert.match(source, /setManualLocate\(\{ sessionId: target\.id, revision: Date\.now\(\) \}\)/);
+});
+
+test("通知定位同样先切视图（视图互斥挂载）", () => {
+  assert.match(source, /const targetView: SidebarRailView = teamMemberSessionIds\.has\(targetSession\.id\)/);
+  assert.match(source, /if \(targetView !== railView\) setRailView\(targetView\);/);
+});
+
+test("侧栏红点与消息列表共用同一份消息记录", () => {
+  assert.match(source, /const sidebarMessages = useSidebarMessages\(\{/);
+  assert.match(source, /counts\[message\.bucket\]\.unread \+= 1/);
+  assert.match(source, /unread: sidebarMessages\.unreadCount/);
+});
+
+test("文件浏览器是浮出的底栏：展开不改变列表高度", () => {
+  assert.doesNotMatch(source, /flex: explorerOpen \? "1 1 0" : "0 0 auto"/);
+  assert.match(sidebarCssSource, /\.sidebar-panel:has\(\.sidebar-explorer-section\) \{[^}]*padding-bottom: var\(--explorer-bar-height\)/s);
+  assert.match(sidebarCssSource, /\.sidebar-explorer-section \{[^}]*position: absolute;/s);
+  assert.match(sidebarCssSource, /\.sidebar-explorer-section\.is-open \{[^}]*height: min\(62%, 460px\);/s);
+});
+
+test("侧栏配色按参考稿覆盖，只作用在侧栏容器上", () => {
+  assert.match(sidebarCssSource, /\[data-theme="light"\] \.sidebar-container \{[^}]*--bg-panel: #f5f6f8;/s);
+  // 只认 data-theme 精确值：html.dark 会把 zenburn / contrast-dark 等深色主题一起刷成参考稿深灰。
+  assert.match(sidebarCssSource, /\[data-theme="dark"\] \.sidebar-container \{[^}]*--bg-panel: #16161a;/s);
+  assert.doesNotMatch(sidebarCssSource, /html\.dark \.sidebar-container/);
+  // 其他主题回退到主题自己的颜色。
+  assert.match(sidebarCssSource, /--session-selected-bg: var\(--bg-selected\);/);
+  assert.match(sidebarCssSource, /--session-selected-text: #1d4ed8;/);
 });

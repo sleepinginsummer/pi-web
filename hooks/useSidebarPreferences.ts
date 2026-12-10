@@ -9,8 +9,10 @@ import {
   reduceSidebarPreferences,
   type SessionPinColor,
   type SidebarPreferenceAction,
+  type SidebarCollapseGroup,
   type SidebarPreferences,
 } from "@/lib/sidebar-preference-state";
+import { hasCollapsedMigrationCompleted, markCollapsedMigrationCompleted, readCollapsedCache, saveCollapsedCache } from "@/lib/sidebar-collapse-cache";
 import { pinnedProjectIdentity } from "@/lib/project-groups";
 import {
   clearLegacySidebarPreferences,
@@ -52,9 +54,19 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
   useEffect(() => {
     let cancelled = false;
     const loadAndMigrate = async () => {
+      // 迁移只读首帧缓存；服务端空快照会先覆盖并写回缓存，所以要在任何提交之前取样。
+      const legacyCollapsed = readCollapsedCache();
+      const hasLegacyCollapsed = legacyCollapsed.projects.length > 0
+        || legacyCollapsed.topPinnedProjects.length > 0
+        || legacyCollapsed.teams.length > 0;
+      const pendingCollapsedMigration = hasLegacyCollapsed && !hasCollapsedMigrationCompleted();
       try {
         let snapshot = await fetchSidebarPreferences();
         if (cancelled) return;
+        // 迁移尚未上报时先按本地值渲染，旧用户第一次打开不会先展开再收起。
+        if (pendingCollapsedMigration) {
+          snapshot = reduceSidebarPreferences(snapshot, { type: "merge_legacy_collapsed", ...legacyCollapsed }, false);
+        }
         commitSnapshot(snapshot);
 
         const legacy = readLegacySidebarPreferences();
@@ -70,6 +82,17 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
           commitSnapshot(snapshot);
         }
         if (snapshot.legacyMigrationCompleted) clearLegacySidebarPreferences();
+
+        if (pendingCollapsedMigration) {
+          // 旧版本只把折叠记在浏览器里；补进服务端后其他设备也能看到。
+          const action: SidebarPreferenceAction = { type: "merge_legacy_collapsed", ...legacyCollapsed };
+          let result = await patchSidebarPreferences(snapshot.revision, action);
+          if (result.conflict) result = await patchSidebarPreferences(result.preferences.revision, action);
+          snapshot = result.preferences;
+          if (cancelled) return;
+          commitSnapshot(snapshot);
+          markCollapsedMigrationCompleted();
+        }
         if (!cancelled) setInitialized(true);
       } catch (error) {
         if (!cancelled) console.error("初始化侧边栏偏好失败", error);
@@ -127,6 +150,35 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
       }
     });
   }, [commitSnapshot, refresh]);
+
+  const collapsedProjects = useMemo(
+    () => new Set(preferences.collapsedProjects),
+    [preferences.collapsedProjects],
+  );
+  const collapsedTopPinnedProjects = useMemo(
+    () => new Set(preferences.collapsedTopPinnedProjects),
+    [preferences.collapsedTopPinnedProjects],
+  );
+  const collapsedTeams = useMemo(
+    () => new Set(preferences.collapsedTeams),
+    [preferences.collapsedTeams],
+  );
+
+  useEffect(() => {
+    if (!initialized) return;
+    // 服务端快照与每次折叠都写回本机缓存，刷新页面的首帧才是刚点过的状态。
+    saveCollapsedCache({
+      collapsedProjects: preferences.collapsedProjects,
+      collapsedTopPinnedProjects: preferences.collapsedTopPinnedProjects,
+      collapsedTeams: preferences.collapsedTeams,
+    });
+  }, [initialized, preferences.collapsedProjects, preferences.collapsedTopPinnedProjects, preferences.collapsedTeams]);
+
+  /** 折叠以显式目标值上报，多设备或冲突重放时都按用户真正的意图落地。 */
+  const setCollapsedGroups = useCallback((group: SidebarCollapseGroup, ids: string[], collapsed: boolean) => {
+    if (ids.length === 0) return;
+    enqueue({ type: "set_collapsed_groups", group, ids, collapsed });
+  }, [enqueue]);
 
   useEffect(() => {
     if (!initialized || !sessionsReady) return;
@@ -303,6 +355,10 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
     rawTopPinnedSessionIds: preferences.topPinnedSessionIds,
     topPinnedSessionIdSet,
     topPinnedProjectOrder: preferences.topPinnedProjectOrder,
+    collapsedProjects,
+    collapsedTopPinnedProjects,
+    collapsedTeams,
+    setCollapsedGroups,
     sessionPinColors,
     getProjectOrder,
     moveSession,

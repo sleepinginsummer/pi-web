@@ -14,9 +14,8 @@ import { useSidebarNavigation } from "@/hooks/useSidebarNavigation";
 import { reconcileSessionPreferenceOrder } from "@/lib/sidebar-preference-state";
 import type { RunningSessionTransitionEvent } from "@/hooks/useRunningSessionTransitions";
 import { loadExplorerOpen, saveExplorerOpen } from "@/lib/file-explorer-state";
-import { loadCollapsedProjects, saveCollapsedProjects } from "@/lib/project-collapse-state";
 import { expandSidebarProject, resolveSidebarProjectMove, groupSidebarProjects, getProjectActivity, getRecentProjects, resolveSidebarProjectPath, sessionsForProject, sidebarProjectPath } from "@/lib/project-groups";
-import { samePortablePath } from "@/lib/path-equality";
+import { portablePathIdentity, samePortablePath } from "@/lib/path-equality";
 import { commitCustomProjectSelection } from "@/lib/custom-project-selection";
 import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
 import { DirectoryPicker } from "./DirectoryPicker";
@@ -28,6 +27,10 @@ import { collectTopPinnedSessionIds } from "@/lib/session-tree";
 import { TrashPanel } from "./TrashPanel";
 import { SessionSearch } from "./SessionSearch";
 import { TeamSidebarSection } from "./TeamSidebarSection";
+import { SidebarRail, type SidebarRailCounts, type SidebarRailView } from "./SidebarRail";
+import { SidebarMessages } from "./SidebarMessages";
+import { useSidebarMessages, type SidebarMessageBucket } from "@/hooks/useSidebarMessages";
+import { loadSidebarRailView, saveSidebarRailView } from "@/lib/sidebar-rail-view";
 import type { TeamSummary } from "@/lib/team-types";
 import { usePolledJson } from "@/hooks/usePolledJson";
 import { ensureProviderIconSpriteLoaded } from "@/lib/provider-icon-sprite";
@@ -175,6 +178,8 @@ interface Props {
   hiddenFinishedSessionIds?: Set<string>;
   onRunningSessionIdsChange?: (ids: Set<string>) => void;
   onSessionsChange?: (sessions: SessionInfo[]) => void;
+  /** 导轨底部的齿轮：打开统一设置面板。 */
+  onOpenSettings?: () => void;
 }
 
 const LAST_CUSTOM_CWD_STORAGE_KEY = "pi-web:last-custom-cwd";
@@ -215,93 +220,6 @@ function projectName(cwd: string): string {
 
 
 
-const SCRAMBLE_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*";
-
-function useScramble(target: string, running: boolean): string {
-  const [display, setDisplay] = useState(target);
-  const frameRef = useRef<number | null>(null);
-  const iterRef = useRef(0);
-
-  useEffect(() => {
-    if (!running) {
-      setDisplay(target);
-      return;
-    }
-    iterRef.current = 0;
-    const totalFrames = target.length * 4;
-
-    const step = () => {
-      iterRef.current += 1;
-      const progress = iterRef.current / totalFrames;
-      const resolved = Math.floor(progress * target.length);
-
-      setDisplay(
-        target
-          .split("")
-          .map((char, i) => {
-            if (char === " ") return " ";
-            if (i < resolved) return char;
-            return SCRAMBLE_CHARS[Math.floor(Math.random() * SCRAMBLE_CHARS.length)];
-          })
-          .join("")
-      );
-
-      if (iterRef.current < totalFrames) {
-        frameRef.current = requestAnimationFrame(step);
-      } else {
-        setDisplay(target);
-      }
-    };
-
-    frameRef.current = requestAnimationFrame(step);
-    return () => { if (frameRef.current) cancelAnimationFrame(frameRef.current); };
-  }, [target, running]);
-
-  return display;
-}
-
-function PiWebTitle() {
-  const [showVersion, setShowVersion] = useState(false);
-  const [scrambling, setScrambling] = useState(false);
-  const revertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const target = showVersion ? `${process.env.NEXT_PUBLIC_APP_VERSION ?? "0.0.0"}p${process.env.NEXT_PUBLIC_PI_VERSION ?? "0.0.0"}` : "Pi Web";
-  const display = useScramble(target, scrambling);
-
-  const triggerScramble = useCallback((toVersion: boolean) => {
-    setShowVersion(toVersion);
-    setScrambling(true);
-    setTimeout(() => setScrambling(false), (toVersion ? 6 : 8) * 4 * (1000 / 60) + 100);
-  }, []);
-
-  const handleClick = useCallback(() => {
-    if (revertTimerRef.current) clearTimeout(revertTimerRef.current);
-
-    const next = !showVersion;
-    triggerScramble(next);
-
-    if (next) {
-      revertTimerRef.current = setTimeout(() => triggerScramble(false), 3000);
-    }
-  }, [showVersion, triggerScramble]);
-
-  useEffect(() => () => { if (revertTimerRef.current) clearTimeout(revertTimerRef.current); }, []);
-
-  return (
-    <button
-      onClick={handleClick}
-      style={{
-        background: "none", border: "none", padding: 0, cursor: "default",
-        fontWeight: 700, fontSize: 15, letterSpacing: "-0.01em",
-        color: showVersion ? "var(--accent)" : "var(--text)",
-        fontFamily: "var(--font-mono)",
-        minWidth: "6ch",
-      }}
-    >
-      {display}
-    </button>
-  );
-}
 const EMPTY_SESSION_ID_SET: ReadonlySet<string> = new Set();
 
 function WorktreeProjectList({
@@ -346,7 +264,7 @@ function WorktreeProjectList({
   );
 }
 
-export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onFileEntryMoved, onFileEntryDeleted, onSessionsChange }: Props) {
+export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onFileEntryMoved, onFileEntryDeleted, onSessionsChange, onOpenSettings }: Props) {
   const { t } = useI18n();
   const isMobile = useIsMobile();
   const {
@@ -372,6 +290,10 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     moveTopPinnedProject,
     setSessionPinColor,
     moveProject,
+    collapsedProjects,
+    collapsedTopPinnedProjects,
+    collapsedTeams,
+    setCollapsedGroups,
     projects: knownProjects,
     addProject,
     removeProject,
@@ -400,9 +322,17 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     }
     return ids;
   }, [teams]);
+  // Leader 的主动通知与完成计入消息；普通成员的普通跑完不计（团队约定）。
+  const leaderSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const team of teams) {
+      for (const member of team.members) {
+        if (member.role === "leader") ids.add(member.sessionId);
+      }
+    }
+    return ids;
+  }, [teams]);
   const [validatedProject, setValidatedProject] = useState<{ cwd: string; projectRoot?: string; projectKey?: string } | null>(null);
-  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
-  const [collapsedProjectsReady, setCollapsedProjectsReady] = useState(false);
   const [projectPendingRemoval, setProjectPendingRemoval] = useState<string | null>(null);
   const [projectRemovalBusy, setProjectRemovalBusy] = useState(false);
   const [projectRemovalError, setProjectRemovalError] = useState<string | null>(null);
@@ -410,6 +340,10 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   const [customPathValue, setCustomPathValue] = useState("");
   const [customPathError, setCustomPathError] = useState<string | null>(null);
   const [customPathValidating, setCustomPathValidating] = useState(false);
+  const [railView, setRailView] = useState<SidebarRailView>(loadSidebarRailView);
+  useEffect(() => {
+    saveSidebarRailView(railView);
+  }, [railView]);
   const [explorerOpen, setExplorerOpen] = useState(false);
   const [explorerKey, setExplorerKey] = useState(0);
   const [explorerUploadBusy, setExplorerUploadBusy] = useState(false);
@@ -555,16 +489,6 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   useEffect(() => {
     void ensureProviderIconSpriteLoaded();
   }, []);
-
-  useEffect(() => {
-    setCollapsedProjects(loadCollapsedProjects());
-    setCollapsedProjectsReady(true);
-  }, []);
-
-  useEffect(() => {
-    if (!collapsedProjectsReady) return;
-    saveCollapsedProjects(collapsedProjects);
-  }, [collapsedProjects, collapsedProjectsReady]);
 
 
 
@@ -805,6 +729,77 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     [visibleProjects, visibleSessions, worktreeState, getProjectOrder],
   );
   const projectGroupPaths = useMemo(() => projectGroups.map((group) => group.path), [projectGroups]);
+
+  const resolveMessageBucket = useCallback((sessionId: string): SidebarMessageBucket => (
+    teamMemberSessionIds.has(sessionId)
+      ? "teams"
+      : topPinnedSectionIds.has(sessionId)
+        ? "pinned"
+        : "projects"
+  ), [teamMemberSessionIds, topPinnedSectionIds]);
+
+  const describeMessageSession = useCallback((session: SessionInfo | undefined) => ({
+    title: session?.name || session?.firstMessage || session?.id || "",
+    project: session ? projectName(sidebarProjectPath(session)) : "",
+  }), []);
+
+  // 消息记录 + 已读状态是导轨红点和消息列表的唯一来源，操作后两边同时更新。
+  const sidebarMessages = useSidebarMessages({
+    sessions: visibleSessions,
+    unreadSessionIds,
+    getUnreadMarkTime,
+    awaitingInputSessionIds,
+    completedTransitions: runningSessionTransitions,
+    teamMemberSessionIds,
+    leaderSessionIds,
+    resolveBucket: resolveMessageBucket,
+    describeSession: describeMessageSession,
+  });
+
+  // 导轨角标：红点=未读消息、黄点=等你回答（未解决的 ask）、蓝圈=有运行中的会话。
+  const railCounts = useMemo<SidebarRailCounts>(() => {
+    const empty = () => ({ unread: 0, ask: 0, running: false });
+    const counts: SidebarRailCounts = { messages: empty(), pinned: empty(), teams: empty(), projects: empty() };
+    for (const message of sidebarMessages.messages) {
+      if (message.read || message.kind === "ask") continue;
+      counts[message.bucket].unread += 1;
+    }
+    let askTotal = 0;
+    let runningTotal = 0;
+    for (const session of visibleSessions) {
+      const bucket = resolveMessageBucket(session.id);
+      if (awaitingInputSessionIds.has(session.id)) {
+        counts[bucket].ask += 1;
+        askTotal += 1;
+      }
+      if (runningSessionIds.has(session.id)) {
+        counts[bucket].running = true;
+        runningTotal += 1;
+      }
+    }
+    counts.messages = {
+      unread: sidebarMessages.unreadCount,
+      ask: askTotal,
+      running: runningTotal > 0,
+    };
+    return counts;
+  }, [sidebarMessages.messages, sidebarMessages.unreadCount, visibleSessions, resolveMessageBucket, awaitingInputSessionIds, runningSessionIds]);
+
+  const railTitle = railView === "messages"
+    ? t("sidebar.messages")
+    : railView === "pinned"
+      ? t("sidebar.pinned")
+      : railView === "teams"
+        ? t("teams.sectionTitle")
+        : t("sidebar.projects");
+  const railCount = railView === "projects"
+    ? visibleProjects.length
+    : railView === "pinned"
+      ? topPinnedSessions.length
+      : railView === "teams"
+        ? teams.length
+        : sidebarMessages.unreadCount + railCounts.messages.ask;
+
   const handleMoveSidebarProject = useCallback((source: string, target: string) => {
     const move = resolveSidebarProjectMove(projectGroups, source, target);
     if (move) moveProject(move.source, move.target, move.visibleIds);
@@ -815,22 +810,71 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     onCommit: handleMoveSidebarProject,
   });
   const selectedParentProject = projectGroups.find((group) => group.worktrees.some((path) => samePortablePath(path, selectedProject ?? "")))?.path;
+  // 折叠状态由服务端偏好持有：展开就是把目标项目从折叠集合里按显式目标值移除。
+  const openProject = useCallback((path: string, groups = projectGroups) => {
+    const next = expandSidebarProject(groups, new Set(collapsedProjects), path);
+    const opened = [...collapsedProjects].filter((identity) => !next.has(identity));
+    if (opened.length > 0) setCollapsedGroups("project", opened, false);
+  }, [collapsedProjects, projectGroups, setCollapsedGroups]);
+  // 切换父项目时展开一次；依赖 recent 回调会让用户手动折叠当前项目后又被这里展开。
+  const openProjectRef = useRef(openProject);
+  openProjectRef.current = openProject;
   useEffect(() => {
     if (!selectedParentProject) return;
-    setCollapsedProjects((current) => expandSidebarProject([{ path: selectedParentProject, worktrees: [] }], current, selectedParentProject));
+    openProjectRef.current(selectedParentProject, [{ path: selectedParentProject, worktrees: [] }]);
   }, [selectedParentProject]);
 
+  // 「定位到当前会话」：本地生成的定位请求优先于通知带来的请求，树组件负责展开与滚动。
+  const [manualLocate, setManualLocate] = useState<{ sessionId: string; revision: number } | null>(null);
+  useEffect(() => {
+    // 新的通知定位请求到达后交回给 props，避免本地请求把它挡住。
+    setManualLocate(null);
+  }, [locateSessionRequest]);
+  const effectiveLocateRequest = manualLocate ?? locateSessionRequest;
   const handledProjectLocateRevisionRef = useRef<number | null>(null);
   useEffect(() => {
     if (!locateSessionRequest || handledProjectLocateRevisionRef.current === locateSessionRequest.revision) return;
     const targetSession = visibleSessions.find((session) => session.id === locateSessionRequest.sessionId);
     if (!targetSession) return;
-    if (topPinnedSectionIds.has(targetSession.id)) return;
+    // 视图是互斥挂载的：先把侧栏切到目标所属视图，否则目标会话树根本没渲染，滚动定位无从执行。
+    const targetView: SidebarRailView = teamMemberSessionIds.has(targetSession.id)
+      ? "teams"
+      : topPinnedSectionIds.has(targetSession.id)
+        ? "pinned"
+        : "projects";
+    if (targetView !== railView) setRailView(targetView);
     const targetProject = sidebarProjectPath(targetSession);
-    if (!projectGroups.some((group) => samePortablePath(group.path, targetProject) || group.worktrees.some((path) => samePortablePath(path, targetProject)))) return;
+    const projectVisible = projectGroups.some((group) => samePortablePath(group.path, targetProject) || group.worktrees.some((path) => samePortablePath(path, targetProject)));
+    if (targetView !== "projects") {
+      // 置顶/团队视图由各自组件按 locateSessionRequest 展开并滚动，这里只负责切视图。
+      handledProjectLocateRevisionRef.current = locateSessionRequest.revision;
+      return;
+    }
+    if (!projectVisible) return;
     handledProjectLocateRevisionRef.current = locateSessionRequest.revision;
-    setCollapsedProjects((current) => expandSidebarProject(projectGroups, current, targetProject));
-  }, [locateSessionRequest, topPinnedSectionIds, visibleSessions, projectGroups]);
+    openProject(targetProject);
+  }, [locateSessionRequest, openProject, projectGroups, topPinnedSectionIds, teamMemberSessionIds, railView, visibleSessions]);
+
+  const handleLocateCurrentSession = useCallback(() => {
+    if (!selectedSessionId) return;
+    const target = visibleSessions.find((session) => session.id === selectedSessionId);
+    if (!target) return;
+    const targetView: SidebarRailView = teamMemberSessionIds.has(target.id)
+      ? "teams"
+      : topPinnedSectionIds.has(target.id)
+        ? "pinned"
+        : "projects";
+    if (targetView !== railView) setRailView(targetView);
+    if (targetView === "projects") openProject(sidebarProjectPath(target));
+    setManualLocate({ sessionId: target.id, revision: Date.now() });
+    if (targetView === "teams") {
+      // 团队视图的成员列表不参与树定位，挂载后直接滚到那一行。
+      requestAnimationFrame(() => {
+        const row = listScrollRef.current?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(target.id)}"]`);
+        row?.scrollIntoView({ block: "center", behavior: "auto" });
+      });
+    }
+  }, [selectedSessionId, visibleSessions, teamMemberSessionIds, topPinnedSectionIds, railView, openProject]);
 
   const handleRemoveProject = useCallback(async () => {
     if (!projectPendingRemoval || projectRemovalBusy) return;
@@ -851,11 +895,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
       await removeProject(projectPendingRemoval);
 
       removeSessions(sessions.map((session) => session.id));
-      setCollapsedProjects((current) => {
-        const next = new Set(current);
-        next.delete(projectPendingRemoval);
-        return next;
-      });
+      // 折叠记录由 remove_projects 在同一份偏好里清理，这里不再单独处理。
       if (selectedProject === projectPendingRemoval) {
         const nextProject = visibleProjects.find((project) => project !== projectPendingRemoval);
         if (nextProject) await commitCustomPath(nextProject);
@@ -872,7 +912,18 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   }, [allSessions, commitCustomPath, loadSessions, onSessionDeleted, projectPendingRemoval, projectRemovalBusy, removeProject, removeSessions, selectedProject, visibleProjects]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
+    <div className="sidebar-shell">
+      {!isMobile && (
+        <SidebarRail
+          view={railView}
+          counts={railCounts}
+          onChange={setRailView}
+          onOpenTrash={() => setTrashOpen(true)}
+          onOpenSettings={() => onOpenSettings?.()}
+          brand={<div className="sidebar-rail-brand" title={`Pi Web ${process.env.NEXT_PUBLIC_APP_VERSION ?? ""}`.trim()}>Pi</div>}
+        />
+      )}
+      <div className="sidebar-panel">
       {customPathOpen && (
         <DirectoryPicker
           initialPath={customPathValue || undefined}
@@ -923,29 +974,41 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           </div>
         </div>
       )}
-      {/* Header */}
-      <div className="sidebar-header">
-        <div style={{ display: "flex", alignItems: "center", minWidth: 0 }}>
-          <PiWebTitle />
+      {isMobile && (
+        <SidebarRail
+          variant="horizontal"
+          view={railView}
+          counts={railCounts}
+          onChange={setRailView}
+          onOpenTrash={() => setTrashOpen(true)}
+          onOpenSettings={() => onOpenSettings?.()}
+        />
+      )}
+      <div className="sidebar-panel-head">
+        <div className="sidebar-panel-title">
+          <h2>{railTitle}</h2>
+          <span className="sidebar-panel-count">{railCount}</span>
           {hasOtherWorkspaceActivity && (
-            <span
-              title={t("sidebar.newActivity")}
-              aria-label={t("sidebar.newActivity")}
-              style={{ width: 7, height: 7, marginLeft: 6, borderRadius: "50%", background: "var(--accent)", flexShrink: 0 }}
-            />
+            <span className="sidebar-panel-activity" title={t("sidebar.newActivity")} aria-label={t("sidebar.newActivity")} />
           )}
         </div>
-        <div className="sidebar-header-actions">
+        <div className="sidebar-panel-actions">
           <button
             type="button"
-            onClick={handleCustomPathClick}
+            onClick={handleLocateCurrentSession}
             className="sidebar-header-icon-btn"
-            title={t("sidebar.customPath")}
-            aria-label={t("sidebar.customPath")}
+            disabled={!selectedSessionId}
+            title={t("sidebar.locateCurrent")}
+            aria-label={t("sidebar.locateCurrent")}
+            style={{ opacity: selectedSessionId ? 1 : 0.45, cursor: selectedSessionId ? "pointer" : "default" }}
           >
-            <svg width="13" height="13" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round">
-              <line x1="6" y1="1" x2="6" y2="11" />
-              <line x1="1" y1="6" x2="11" y2="6" />
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="6" />
+              <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+              <line x1="12" y1="2" x2="12" y2="5" />
+              <line x1="12" y1="19" x2="12" y2="22" />
+              <line x1="2" y1="12" x2="5" y2="12" />
+              <line x1="19" y1="12" x2="22" y2="12" />
             </svg>
           </button>
           <button
@@ -978,19 +1041,20 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
               </svg>
             )}
           </button>
-          <button
-            type="button"
-            onClick={() => setTrashOpen(true)}
-            className="sidebar-header-icon-btn"
-            title={t("trash.title")}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <polyline points="3 6 5 6 21 6" />
-              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-              <path d="M10 11v6M14 11v6" />
-              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
-            </svg>
-          </button>
+          {railView === "projects" && (
+            <button
+              type="button"
+              onClick={handleCustomPathClick}
+              className="sidebar-header-icon-btn"
+              title={t("sidebar.customPath")}
+              aria-label={t("sidebar.customPath")}
+            >
+              <svg width="13" height="13" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round">
+                <line x1="6" y1="1" x2="6" y2="11" />
+                <line x1="1" y1="6" x2="11" y2="6" />
+              </svg>
+            </button>
+          )}
         </div>
       </div>
 
@@ -1027,7 +1091,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
       {/* 项目目录与会话组成同一棵导航树。 */}
       <div
         className="sidebar-session-list-wrap"
-        style={{ flex: explorerOpen && (selectedCwdProp || selectedCwd) ? "1 1 0" : "1 1 auto" }}
+        style={{ flex: "1 1 auto", minHeight: 0 }}
       >
       <div data-session-scroll ref={listScrollRef} className="scrollbar-subtle" style={{ flex: "1 1 0", overflowY: "auto", padding: "0 0 12px", minHeight: 0 }}>
         {loading && (
@@ -1040,7 +1104,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             {error}
           </div>
         )}
-        {!loading && !error && visibleProjects.length === 0 && (
+        {railView === "projects" && !loading && !error && visibleProjects.length === 0 && (
           <div style={{ padding: "16px 14px", color: "var(--text-muted)", fontSize: 12 }}>
             {t("sidebar.selectProject")}
           </div>
@@ -1056,7 +1120,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             pinnedSessionIds: pinnedIds,
             topPinnedSessionIds: visibleTopPinnedSessionIdSet,
             sessionPinColors,
-            locateSessionRequest,
+            locateSessionRequest: effectiveLocateRequest,
             isMobile,
             openSwipeSessionId,
             onOpenSwipeSessionChange: (sessionId, open) => setOpenSwipeSessionId(open ? sessionId : null),
@@ -1086,7 +1150,8 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
               onDragEnd: () => void;
             },
           ) => {
-            const collapsed = collapsedProjects.has(project);
+            const projectIdentity = portablePathIdentity(project);
+            const collapsed = collapsedProjects.has(projectIdentity);
             const projectSessions = sessionsForProject(visibleSessions, project);
             const unpinnedProjectSessions = projectSessions.filter((session) => (
               !topPinnedSectionIds.has(session.id) && !teamMemberSessionIds.has(session.id)
@@ -1117,14 +1182,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                   newSession: t("sidebar.newSessionTitle", { path: project }),
                 }}
                 actions={{
-                  onToggleCollapsed: () => {
-                    setCollapsedProjects((current) => {
-                      const next = new Set(current);
-                      if (next.has(project)) next.delete(project);
-                      else next.add(project);
-                      return next;
-                    });
-                  },
+                  onToggleCollapsed: () => setCollapsedGroups("project", [projectIdentity], !collapsed),
                   onMove: (source, target) => handleMoveSidebarProject(source, target),
                   onRemove: () => {
                     setProjectRemovalError(null);
@@ -1141,8 +1199,10 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           };
           return (
             <>
-              <TeamSidebarSection
+              {railView === "teams" && <TeamSidebarSection
                 teams={teams}
+                collapsedTeamIds={collapsedTeams}
+                onToggleTeamCollapsed={(teamId) => setCollapsedGroups("team", [teamId], !collapsedTeams.has(teamId))}
                 sessions={visibleSessions}
                 selectedSessionId={selectedSessionId}
                 runningSessionIds={runningSessionIds}
@@ -1183,12 +1243,13 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                       .catch(() => undefined);
                   }
                 }}
-              />
-              <PinnedSessionsSection
-                title={t("sidebar.pinned")}
+              />}
+              {railView === "pinned" && <PinnedSessionsSection
                 sessions={topPinnedSessions}
                 sessionOrder={visibleTopPinnedSessionIds}
                 projectOrder={topPinnedProjectOrder}
+                collapsedGroups={collapsedTopPinnedProjects}
+                onSetGroupCollapsed={(identity, collapsedGroupsValue) => setCollapsedGroups("top-pinned-project", [identity], collapsedGroupsValue)}
                 onMoveProject={moveTopPinnedProject}
                 onNewSession={(path) => handleNewSession(path, { topPinOnCreate: true })}
                 formatNewSessionLabel={(name) => t("sidebar.newPinnedSessionInProject", { name })}
@@ -1197,12 +1258,9 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                   onMoveSession: moveTopPinnedSession,
                   resolveProject: resolveSessionProject,
                 }}
-              />
-              {visibleProjects.length > 0 && (
-                <div style={{ padding: "6px 14px 4px 16px", fontSize: 11, fontWeight: 500, color: "var(--text-dim)", userSelect: "none" }}>
-                  {t("sidebar.projects")}
-                </div>
-              )}
+              />}
+              {railView === "projects" && (
+                <>
               <div
                 ref={projectReorder.containerRef}
                 onDragOver={projectReorder.handleContainerDragOver}
@@ -1226,6 +1284,21 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                   },
                 ))}
               </div>
+                </>
+              )}
+              {railView === "messages" && (
+                <SidebarMessages
+                  messages={sidebarMessages.messages}
+                  onOpen={(message) => {
+                    sidebarMessages.markRead([message.id]);
+                    const target = visibleSessions.find((session) => session.id === message.sessionId);
+                    if (target) handleSelectSessionFromList(target);
+                  }}
+                  onMarkAllRead={sidebarMessages.markAllRead}
+                  onClearAll={sidebarMessages.clearAll}
+                  onRemove={(message) => sidebarMessages.remove([message.id])}
+                />
+              )}
             </>
           );
         })()}
@@ -1233,13 +1306,10 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
       </div>
       </SessionSearch>
 
-      {/* File Explorer section */}
-      {(selectedCwdProp || selectedCwd) && (
+      {/* File Explorer section：消息视图是全局通知，不显示文件 dock */}
+      {railView !== "messages" && (selectedCwdProp || selectedCwd) && (
         <div
           className={`sidebar-explorer-section${explorerOpen ? " is-open" : ""}`}
-          style={{
-            flex: explorerOpen ? "1 1 0" : "0 0 auto",
-          }}
         >
           <div className="sidebar-explorer-header">
             <button
@@ -1379,6 +1449,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           )}
         </div>
       )}
+      </div>
     </div>
   );
 }

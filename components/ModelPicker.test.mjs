@@ -48,3 +48,25 @@ test("桌面端模型列表继续锚定在触发按钮上方", () => {
   assert.equal(layout.left, 12);
   assert.equal(layout.minWidth, 220);
 });
+
+test("桌面端触发按钮靠右时模型列表收窄到视口内", () => {
+  // 641×640 平板断点实测：菜单内容宽 267，从 left 416 展开会溢出到 683。
+  const geometry = {
+    ...baseGeometry,
+    triggerTop: 556,
+    triggerBottom: 588,
+    triggerLeft: 416,
+    triggerWidth: 48,
+    viewportWidth: 641,
+    viewportHeight: 640,
+    layoutHeight: 640,
+  };
+
+  const above = calculateModelPickerPanelLayout(geometry, false);
+  assert.equal(above.maxWidth, 217);
+  assert.ok(geometry.triggerLeft + Number(above.maxWidth) <= geometry.viewportWidth - 8);
+
+  const below = calculateModelPickerPanelLayout({ ...geometry, triggerTop: 100 }, false, "auto");
+  assert.equal(below.maxWidth, 217);
+  assert.ok(geometry.triggerLeft + Number(below.maxWidth) <= geometry.viewportWidth - 8);
+});

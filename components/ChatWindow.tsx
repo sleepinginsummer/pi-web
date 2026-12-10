@@ -1926,17 +1926,17 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   );
                   return <Fragment key={`group-${messageKeys[start] ?? start}`}>{nodes}</Fragment>;
                 }
-                if (finalAssistantIdx === -1) {
-                  for (let index = options.skipAnchor ? start + 1 : start; index < end; index++) nodes.push(renderMessage(index));
-                  return finish();
-                }
 
                 if (hasAnchor && !options.skipAnchor) nodes.push(renderMessage(start));
                 // 没有锚点的片段没有起始时间；刚发送的气泡使用浏览器时钟，要等运行后重读到带 entry id 的文件条目才计时。
                 const turnDurationMs = hasAnchor && entryIds[start] ? getTurnDurationMs(messages, start, end) : undefined;
                 // 按原消息缓存拆分副本，MessageView 的 memo 才能在每次聊天更新时命中（#1005）。
-                const finalViews = getFinalAnswerViews(finalAnswerViewCache, messages[finalAssistantIdx] as AssistantMessage);
-                const finalAnswerMessage = finalViews.answer;
+                // 没有最终回答（本轮以工具调用结束）时没有可拆分的消息：finalAssistantIdx 为 -1，
+                // 不能拿 messages[-1] 去拆分。
+                const finalViews = finalAssistantIdx === -1
+                  ? null
+                  : getFinalAnswerViews(finalAnswerViewCache, messages[finalAssistantIdx] as AssistantMessage);
+                const finalAnswerMessage = finalViews?.answer ?? null;
 
                 /*
                  * 过程详情默认折叠：这里只收集轻量描述，真正的 JSX 等展开时再构造
@@ -1968,6 +1968,12 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       visibleBlockLimit: number;
                       showTimestamp: boolean;
                       withNotices: boolean;
+                    }
+                  | {
+                      // 侧聊分隔线这类结构标记：折进过程详情就看不见了，按原位置单独渲染。
+                      kind: "solo";
+                      keySuffix: string;
+                      index: number;
                     };
 
                 const segments: TurnSegment[] = [];
@@ -1979,6 +1985,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 let bucketRangeStart = processStart;
                 let bucketRangeEnd = processStart;
                 let segmentSeq = 0;
+                // 过程覆盖整组：没有「最终回答」时全部折叠；有最终回答时，回答之后继续发生的
+                // 工具调用（模型先说明再调工具、或回答后被 Stop）也算过程，不再逐条铺开。
+                const processEnd = end - 1;
 
                 const flushBucket = () => {
                   if (bucketDescriptors.length === 0) return;
@@ -2000,9 +2009,15 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   bucketReveal = false;
                 };
 
-                for (let processIdx = processStart; processIdx <= finalAssistantIdx; processIdx++) {
+                for (let processIdx = processStart; processIdx <= processEnd; processIdx++) {
                   const processMessage = messages[processIdx];
                   if (processMessage.role === "custom") {
+                    // 侧聊分隔线是 display:false 的结构标记：先于隐藏判断处理，否则会被当成内部消息跳过。
+                    if (processMessage.customType === SIDE_BOUNDARY_MESSAGE_TYPE) {
+                      flushBucket();
+                      segments.push({ kind: "solo", keySuffix: `s${segmentSeq++}`, index: processIdx });
+                      continue;
+                    }
                     if (isHiddenCustomMessage(processMessage)) continue;
                     if (bucketDescriptors.length === 0) bucketRangeStart = processIdx;
                     bucketRangeEnd = processIdx;
@@ -2011,8 +2026,18 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     bucketDescriptors.push({ kind: "plain", index: processIdx });
                     continue;
                   }
-                  if (processMessage.role !== "assistant") continue;
-                  const message = processIdx === finalAssistantIdx ? finalViews.process : processMessage;
+                  if (processMessage.role !== "assistant") {
+                    // `!` 命令执行也是过程内容，折叠进这一段；工具结果不单独渲染——它的输出
+                    // 已经并入对应工具调用卡片，再渲染一遍会出现两份结果。
+                    if (processMessage.role === "bashExecution") {
+                      if (bucketDescriptors.length === 0) bucketRangeStart = processIdx;
+                      bucketRangeEnd = processIdx;
+                      bucketMessageCount += 1;
+                      bucketDescriptors.push({ kind: "plain", index: processIdx });
+                    }
+                    continue;
+                  }
+                  const message = finalViews && processIdx === finalAssistantIdx ? finalViews.process : processMessage;
                   const withNotices = processIdx !== finalAssistantIdx || !finalAnswerMessage;
                   const blocks = getDisplayableAssistantBlocks(message);
                   if (blocks.length === 0) {
@@ -2089,8 +2114,31 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 }
                 const hasExposedBodySegment = segments.some((seg) => seg.kind === "body");
 
+                let finalAnswerRendered = false;
+                const renderFinalAnswer = () => {
+                  if (!finalAnswerMessage || !finalViews || finalAnswerRendered) return;
+                  finalAnswerRendered = true;
+                  const turnWrittenFiles = writtenFilesByFinalAssistant.get(finalAssistantIdx);
+                  nodes.push(renderMessage(finalAssistantIdx, {
+                    messageOverride: finalAnswerMessage,
+                    writtenFiles: turnWrittenFiles ? keepWrittenFiles(finalViews, turnWrittenFiles) : undefined,
+                    // 最终回答的顶层标题带标记：右侧大纲跳转靠它和预览的编号逐个对上。
+                    finalAnswer: true,
+                    // 没有过程详情时，本轮耗时显示在答复下方。
+                    turnDurationMs: lastProcessSegmentIdx === -1 ? turnDurationMs : undefined,
+                    recoverTruncation: end === messages.length && !isStreaming && !hasAssistantAnswer(finalAnswerMessage),
+                  }));
+                };
+
                 for (let segIdx = 0; segIdx < segments.length; segIdx++) {
                   const seg = segments[segIdx];
+                  // 段按消息顺序排列：跨过最终回答所在位置时先插入答复，保持原始阅读顺序。
+                  const segStart = seg.kind === "process" ? seg.rangeStart : seg.index;
+                  if (finalAnswerMessage && segStart > finalAssistantIdx) renderFinalAnswer();
+                  if (seg.kind === "solo") {
+                    nodes.push(renderMessage(seg.index, { attachRef: false, keyPrefix: `solo-${seg.keySuffix}` }));
+                    continue;
+                  }
                   if (seg.kind === "body") {
                     nodes.push(renderMessage(seg.index, {
                       attachRef: false,
@@ -2130,41 +2178,12 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   }
 
                   const isLastProcessGroup = segIdx === lastProcessSegmentIdx;
-                  const showsRecentWhenFolded = isLastProcessGroup
+                  // 列表最后一组、且这一组没有正文时，折叠后只剩一个折叠行：仍然保留这一行
+                  // （否则整轮看起来像空的），但不再预览最近三条——过程一律折叠。
+                  const keepsLastProcessLine = isLastProcessGroup
                     && end === messages.length
                     && !hasExposedBodySegment
                     && !collapsesProcessDetails(finalAnswerMessage);
-                  const renderFoldPreview = (): ReactNode => {
-                    const sources: Array<{ index: number; itemCount: number; message: AgentMessage }> = [];
-                    for (let index = seg.rangeStart; index <= seg.rangeEnd; index++) {
-                      const message = messages[index];
-                      if (message.role === "custom") {
-                        if (isHiddenCustomMessage(message)) continue;
-                        sources.push({ index, itemCount: 1, message });
-                        continue;
-                      }
-                      const view = message.role === "assistant" && index === finalAssistantIdx ? finalViews.process : message;
-                      if (view.role === "bashExecution") {
-                        sources.push({ index, itemCount: 1, message: view });
-                        continue;
-                      }
-                      if (view.role !== "assistant") continue;
-                      const blocks = getDisplayableAssistantBlocks(view);
-                      if (blocks.length > 0) sources.push({ index, itemCount: blocks.length, message: view });
-                    }
-                    const previewWindow = buildRecentItemWindow(sources.map((source) => source.itemCount), LIVE_PROCESS_ITEM_LIMIT);
-                    return sources.map((source, sourceIndex) => {
-                      const visibleBlockOffset = previewWindow.visibleOffsets[sourceIndex];
-                      if (visibleBlockOffset >= source.itemCount) return null;
-                      return renderMessage(source.index, {
-                        attachRef: false,
-                        keyPrefix: `process-recent-${seg.keySuffix}`,
-                        messageOverride: source.message,
-                        visibleBlockOffset: source.message.role === "assistant" ? visibleBlockOffset : undefined,
-                        showTimestamp: source.index !== finalAssistantIdx || !finalAnswerMessage,
-                      });
-                    });
-                  };
                   const processCacheMisses = summarizeCacheMisses(messages.slice(seg.rangeStart, finalAnswerMessage && seg.rangeEnd === finalAssistantIdx ? finalAssistantIdx : seg.rangeEnd + 1));
                   // 没有工具调用、只有一条消息、也没有要露出的内容的过程不画折叠行
                   // （「1 条消息 · 耗时 1s」）。自定义消息、提示行、搜索定位所在的片段照常画，
@@ -2172,7 +2191,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   const hidesEmptyProcess = seg.toolCallCount === 0
                     && seg.messageCount <= 1
                     && !seg.reveal
-                    && !showsRecentWhenFolded
+                    && !keepsLastProcessLine
                     && !processCacheMisses
                     && seg.descriptors.every((entry) => entry.kind === "message"
                       && !["error", "aborted", "length"].includes(entry.message.stopReason ?? "")
@@ -2190,7 +2209,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                           durationMs={isLastProcessGroup ? turnDurationMs : undefined}
                           cacheMisses={processCacheMisses}
                           reveal={seg.reveal}
-                          renderRecent={showsRecentWhenFolded ? renderFoldPreview : undefined}
+
                           t={t}
                           renderChildren={() => <>{renderProcessViews()}</>}
                         />
@@ -2199,17 +2218,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   }
                 }
 
-                const turnWrittenFiles = writtenFilesByFinalAssistant.get(finalAssistantIdx);
-                const writtenFiles = turnWrittenFiles ? keepWrittenFiles(finalViews, turnWrittenFiles) : undefined;
-                if (finalAnswerMessage) nodes.push(renderMessage(finalAssistantIdx, {
-                  messageOverride: finalAnswerMessage, writtenFiles,
-                  // 最终回答的顶层标题带标记：右侧大纲跳转靠它和预览的编号逐个对上。
-                  finalAnswer: true,
-                  // 没有过程详情时，本轮耗时显示在答复下方。
-                  turnDurationMs: lastProcessSegmentIdx === -1 ? turnDurationMs : undefined,
-                  recoverTruncation: end === messages.length && !isStreaming && !hasAssistantAnswer(finalAnswerMessage),
-                }));
-                for (let index = finalAssistantIdx + 1; index < end; index++) nodes.push(renderMessage(index));
+                renderFinalAnswer();
                 return finish();
               };
 
