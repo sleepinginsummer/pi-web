@@ -52,6 +52,13 @@ test("模型名悬停才出现，时间常驻在页脚右下角", () => {
   assert.match(html, /class="usage-numbers" style="display:flex;flex-wrap:wrap/, "用量数字可换行，才能收缩");
   assert.match(html, /class="message-time" style="[^"]*flex-shrink:0/, "时间不收缩");
 });
+test("流式输出的模型名与速度一起常驻，结束后恢复普通页脚", () => {
+  const message = { role: "assistant", provider: "openai", model: "gpt-test", content: [{ type: "text", text: "正在输出" }] };
+  assert.match(renderMessage(message, { isStreaming: true }), /class="model-name is-streaming"/);
+  assert.match(renderMessage(message), /class="model-name"/);
+  const css = readFileSync(new URL("../app/globals.css", import.meta.url), "utf8");
+  assert.ok(css.includes(".assistant-message .model-name.is-streaming {\n  display: inline !important;\n  opacity: 1;"));
+});
 
 test("同轮后续消息可以不画模型行与页脚，间距收紧到 8px", () => {
   const message = { role: "assistant", provider: "openai", model: "gpt-test", content: [{ type: "text", text: "接着做" }], usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } };

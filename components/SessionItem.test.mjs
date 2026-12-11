@@ -86,7 +86,8 @@ test("停在扩展对话框上的运行用琥珀色呼吸圆点替换运行动�
 });
 
 test("后台命令与定时任务与运行中分开显示，优先级固定", () => {
-  const indicator = source.slice(source.indexOf("function SessionStatusIndicator("), source.indexOf("function UnreadSessionIndicator()"));
+  // 运行状态移到行首（模型图标前面）后仍排在其他状态之前，这里从它开始切。
+  const indicator = source.slice(source.indexOf("function SessionRunIndicator("), source.indexOf("function UnreadSessionIndicator()"));
   const order = ["isRunning && isAwaitingInput", "if (isRunning)", "backgroundCommands > 0", "if (isUnread)", "nextScheduledTaskAt !== null"].map((needle) => indicator.indexOf(needle));
   assert.ok(order.every((index) => index >= 0), String(order));
   assert.deepEqual([...order].sort((a, b) => a - b), order);

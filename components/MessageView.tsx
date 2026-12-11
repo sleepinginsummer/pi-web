@@ -835,7 +835,7 @@ function AssistantMessageView({
   const longPress = useMessageLongPress(!isStreaming && actions.length > 0, () => setActionSheetOpen(true));
   if (blocks.length === 0 && !isStreaming && !providerError && !truncated && !aborted) return null;
 
-  // 模型名与实时速度都在页脚里：模型名悬停才可见，速度只在流式期间出现。
+  // 输出期间模型名与实时速度一起常驻；结束后恢复悬停显示。
   const modelLabel = message.provider ? getModelDisplayName(message.provider, message.model, modelNames) : undefined;
   const usageText = [...statusStats, ...usageStats].map((part) => `${part.before ?? ""}${part.text}${part.after ?? ""}`).join(" ").trim();
   return (
@@ -960,8 +960,8 @@ function AssistantMessageView({
           display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2px 8px", marginTop: 4, minWidth: 0,
         }}>
           {showModelLine && modelLabel && visibleBlockLimit === undefined && (
-            // 模型名跟用量一起悬停出现：页面上不再为它留一行，也不会在两张卡之间夹一行重复的模型名。
-            <span className="model-name" title={modelLabel} style={{ minWidth: 0, flexShrink: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--text-dim)" }}>
+            // 模型名与速度在输出期间常驻；完成后恢复悬停显示。
+            <span className={isStreaming ? "model-name is-streaming" : "model-name"} title={modelLabel} style={{ minWidth: 0, flexShrink: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--text-dim)" }}>
               {modelLabel}
             </span>
           )}

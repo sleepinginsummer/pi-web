@@ -6324,6 +6324,11 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   }
 }
 
+/* 流式页脚需要说明当前由哪个模型输出，触屏与桌面都与速度一起常驻。 */
+.assistant-message .model-name.is-streaming {
+  display: inline !important;
+  opacity: 1;
+}
 /* ===== 侧栏配色（对齐 PC 参考稿 pi_web_pc.html）=====
  * 只作用在侧栏容器上：导轨一层浅灰（#f5f6f8 / #16161a），列表面板纯白（#fff / #111113），
  * 边框用参考稿的 #e5e7eb / #27272a，菜单选中是白（深色 #27272a）卡片 + 蓝字 + 左侧蓝条。

@@ -72,6 +72,25 @@ test("桌面操作层垂直居中且悬浮前后几何稳定", () => {
   assert.equal(slot.style.pointerEvents, "none");
   assert.ok(row.querySelector("[data-session-pin-marker]"));
 });
+test("运行状态位于卡片外侧且移动端标题最多两行", () => {
+  for (const enabled of [false, true]) {
+    const { unmount } = render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+      session: { ...session, name: "超长会话标题".repeat(12) },
+      status: { isSelected: true, isRunning: true, isUnread: true, backgroundCommands: 1 },
+      mobile: { enabled, swipeOpen: false, onSwipeOpenChange() {} },
+      actions: { onClick() {} },
+    })));
+    const row = document.querySelector("[data-session-row]");
+    const status = document.querySelector("[data-session-run-status]");
+    assert.ok(status.querySelector(".session-running-indicator"));
+    assert.equal(row.contains(status), false, "状态不能挤占卡片内部布局");
+    assert.equal(row.querySelector("[data-session-meta] .session-running-indicator"), null);
+    const title = row.querySelector("[data-session-title]");
+    assert.equal(title.style.whiteSpace, enabled ? "normal" : "nowrap");
+    assert.equal(title.style.webkitLineClamp, enabled ? "2" : "");
+    unmount();
+  }
+});
 
 test("移动端选中会话在 Pin 后仍显示角标", () => {
   render(React.createElement(
@@ -128,7 +147,7 @@ test("独立置顶按钮与项目目录元数据行正确渲染", () => {
   assert.equal(projectTag.textContent, "pi-web");
   assert.equal(projectTag.getAttribute("title"), "/Volumes/syy2t/project/pi-web");
   // 运行状态指示器排在项目目录前面
-  const runningIndicator = row.querySelector(".session-running-indicator");
+  const runningIndicator = document.querySelector(".session-running-indicator");
   assert.ok(runningIndicator);
   assert.ok(runningIndicator.compareDocumentPosition(projectTag) & Node.DOCUMENT_POSITION_FOLLOWING);
 });

@@ -313,19 +313,27 @@ function formatScheduledTime(at: number): string {
  * 同一位置只显示一个状态，优先级：等待输入 > agent 运行中 > 后台命令 > 未读 > 待触发定时任务 > 修改时间。
  * agent 运行或等待输入时若还有后台命令，在图标角上加灰点。定时任务排在未读之后：它只是在等。
  */
-function SessionStatusIndicator({ modified, isRunning, isAwaitingInput, backgroundCommands, nextScheduledTaskAt, isUnread, compact = false }: {
+/** 运行状态单独渲染在行首（模型图标前面）：运行中、等在扩展对话框上的会话一眼能看到。
+ * 它和下面的状态指示互斥，所以右侧那份不再重复判断运行。 */
+function SessionRunIndicator({ isRunning, isAwaitingInput, backgroundCommands }: {
+  isRunning?: boolean;
+  isAwaitingInput?: boolean;
+  backgroundCommands: number;
+}) {
+  if (isRunning && isAwaitingInput) return <BackgroundCommandBadge count={backgroundCommands}><AwaitingInputSessionIndicator /></BackgroundCommandBadge>;
+  if (isRunning) return <BackgroundCommandBadge count={backgroundCommands}><RunningSessionIndicator /></BackgroundCommandBadge>;
+  return null;
+}
+
+function SessionStatusIndicator({ modified, backgroundCommands, nextScheduledTaskAt, isUnread, compact = false }: {
   modified: string;
   /** 单行会话行：时间在右侧另显示，这里只出状态图标，没有状态时不占位。 */
   compact?: boolean;
-  isRunning?: boolean;
-  isAwaitingInput?: boolean;
   backgroundCommands: number;
   nextScheduledTaskAt: number | null;
   isUnread?: boolean;
 }) {
   const { locale } = useI18n();
-  if (isRunning && isAwaitingInput) return <BackgroundCommandBadge count={backgroundCommands}><AwaitingInputSessionIndicator /></BackgroundCommandBadge>;
-  if (isRunning) return <BackgroundCommandBadge count={backgroundCommands}><RunningSessionIndicator /></BackgroundCommandBadge>;
   if (backgroundCommands > 0) return <BackgroundCommandSessionIndicator count={backgroundCommands} />;
   if (isUnread) return <UnreadSessionIndicator />;
   if (nextScheduledTaskAt !== null) {
@@ -466,7 +474,7 @@ function SessionRowContent({ session, view, actions }: {
 }) {
   const { status, isMobile, hovered, menuAnchor, tree, project } = view;
   const menuOpen = menuAnchor !== null;
-  const { isSelected, isRunning, isAwaitingInput, backgroundCommands = 0, nextScheduledTaskAt = null, isUnread, isPinned, isTopPinned, startingFirstMessage } = status;
+  const { isSelected, isRunning, backgroundCommands = 0, nextScheduledTaskAt = null, isUnread, isPinned, isTopPinned, startingFirstMessage } = status;
   const { depth, hasChildren, collapsed } = tree;
   const { onToggleCollapse, onMenuAnchorChange, onToggleTopPinned, onTogglePinned, onRename, onDelete } = actions;
   const { locale, t } = useI18n();
@@ -481,7 +489,7 @@ function SessionRowContent({ session, view, actions }: {
         return modelBrandIcon?.vendor ? `${modelBrandIcon.vendor} · ${label}` : label;
       })()
     : undefined;
-  // 单行：标题 + 右侧状态和短时间。完整时间、条数、分支收进悬停提示。
+  // 桌面单行、移动端标题最多两行；右侧保留短时间，完整信息在悬停提示中。
   const branchLine = session.currentBranch ? `\n${session.isWorktree ? "Worktree" : "当前分支"}: ${session.currentBranch}` : "";
   const rowTooltip = `${title}\n${formatRelativeTime(session.modified, locale)} · ${t("sidebar.messagesCount", { count: session.messageCount })}${project ? ` · ${project.path}` : ""}${branchLine}`;
   const showActions = !isMobile && (hovered || menuOpen);
@@ -493,11 +501,11 @@ function SessionRowContent({ session, view, actions }: {
       <div title={rowTooltip} style={{ position: "relative", flex: 1, minWidth: 0, height: "100%", display: "flex", alignItems: "center", gap: 6, boxSizing: "border-box" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0, color: isSelected ? "var(--session-selected-text)" : "var(--text)", fontSize: isMobile ? 14 : 13, fontWeight: isSelected ? 600 : isUnread ? 500 : 400, lineHeight: 1.3 }}>
           {modelBrandIcon && <ModelBrandIcon resolved={modelBrandIcon} size={14} title={modelTooltip} />}
-          <span data-session-title style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{title}</span>
+          <span data-session-title style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: isMobile ? "normal" : "nowrap", minWidth: 0, ...(isMobile ? { display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflowWrap: "anywhere" } as const : {}) }}>{title}</span>
         </div>
         {/* 右侧一列：悬停出现操作时整列让位（visibility），行宽不跳。 */}
         <div data-session-meta style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0, maxWidth: "45%", minWidth: 0, color: "var(--text-dim)", fontSize: 11, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums", visibility: showActions ? "hidden" : "visible" }}>
-          <SessionStatusIndicator modified={session.modified} isRunning={isRunning} isAwaitingInput={isAwaitingInput} backgroundCommands={backgroundCommands} nextScheduledTaskAt={nextScheduledTaskAt} isUnread={isUnread} compact />
+          {!isRunning && <SessionStatusIndicator modified={session.modified} backgroundCommands={backgroundCommands} nextScheduledTaskAt={nextScheduledTaskAt} isUnread={isUnread} compact />}
           {session.isWorktree && session.currentBranch && (
             <span style={{ display: "flex", alignItems: "center", gap: 3, color: "var(--accent)", minWidth: 0, overflow: "hidden" }}>
               <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></svg>
@@ -649,6 +657,11 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
   };
 
   return (
+    <div style={{ height: rowHeight, position: "relative" }}>
+      {/* 利用卡片左侧原有缩进，不挤动卡片、模型图标与标题；内层仍裁切左滑操作。 */}
+      <span data-session-run-status style={{ position: "absolute", left: -16, top: 0, height: rowHeight, width: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <SessionRunIndicator isRunning={isRunning} isAwaitingInput={isAwaitingInput} backgroundCommands={backgroundCommands ?? 0} />
+      </span>
     <div draggable={!isMobile && !mutations.renaming} style={{ height: rowHeight, position: "relative", overflow: "hidden" }}>
       {isMobile && !mutations.confirmDelete && !mutations.renaming && <SessionSwipeActions open={swipeOpen} revealed={swipeOpen || swipe.dragging || swipe.offset !== 0} height={rowHeight} isPinned={isPinned} isTopPinned={isTopPinned} onToggleTopPinned={stopAndToggleTopPin} onTogglePinned={stopAndTogglePin} onRename={stopAndRename} onDelete={stopAndDelete} />}
       <div
@@ -691,6 +704,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
           />
         )}
       </div>
+    </div>
     </div>
   );
 }
