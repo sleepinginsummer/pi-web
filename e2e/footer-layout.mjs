@@ -7,7 +7,8 @@ const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconf
 const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { MessageView } = await jiti.import("../components/MessageView.tsx");
-const { I18nProvider } = await jiti.import("../hooks/useI18n.tsx");
+// 与 MessageView 使用同一别名入口，避免 Windows 上两种路径写法生成两份上下文。
+const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 
 /** 历史回答带缓存、费用、耗时与日期：页脚在这几项同时出现时最宽。 */
 const answer = {

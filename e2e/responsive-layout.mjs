@@ -415,7 +415,10 @@ async function checkStream(page, model, tag) {
   if (keyboard) await setKeyboard(page, true);
   const running = await checkComposer(page, `${tag} 开始输出`);
   await page.keyboard.type("draft during stream");
-  await checkComposer(page, `${tag} 输出时打字`, running);
+  // 窄屏草稿可能换行，输入框应正常增高；固定底边后，再检查流式更新不能改变这份布局。
+  const typing = await checkComposer(page, `${tag} 输出时打字`);
+  assert.ok(Math.abs(typing.card.bottom - running.card.bottom) <= 1, `${tag} 打字不得移动卡片底边`);
+  assert.ok(typing.card.height >= running.card.height - 1, `${tag} 草稿换行不得压缩输入卡片`);
   for (let i = 0; i < 4; i++) {
     stream.append(`\n\nLayout chunk ${i}. ` + "输出正文与输入同时更新。".repeat(25));
     await page.getByText(`Layout chunk ${i}.`, { exact: false }).last().waitFor();
@@ -423,7 +426,7 @@ async function checkStream(page, model, tag) {
     await input.evaluate(el => el.setSelectionRange(0, 1));
     await page.keyboard.type(String(i));
     assert.equal(await input.inputValue(), `${i}raft during stream`);
-    await checkComposer(page, `${tag} 输出 ${i}`, running);
+    await checkComposer(page, `${tag} 输出 ${i}`, typing);
   }
   await input.fill("/co");
   await checkPopup(page, page.locator(".slash-palette"), `${tag} 输出中筛选斜杠`);
@@ -453,7 +456,14 @@ async function checkStream(page, model, tag) {
   const before = await checkComposer(page, `${tag} 等待正常结束`);
   (await model.waitFor(second)).finish();
   await page.waitForFunction(() => !document.querySelector(".chat-input-textarea")?.placeholder.includes("Steer"));
-  await checkComposer(page, `${tag} 正常结束`, before);
+  // 结束时多枚运行按钮换回发送按钮，草稿变宽后允许少换一行；底边、草稿和焦点仍须稳定。
+  const completed = await checkComposer(page, `${tag} 正常结束`);
+  assert.ok(Math.abs(completed.card.bottom - before.card.bottom) <= 1, `${tag} 正常结束不得移动卡片底边`);
+  assert.ok(completed.input.width >= before.input.width - 1, `${tag} 收起运行按钮不得缩窄草稿`);
+  assert.ok(completed.card.height <= before.card.height + 1, `${tag} 草稿变宽不得反而增高卡片`);
+  if (Math.abs(completed.input.width - before.input.width) <= 1) {
+    assert.ok(Math.abs(completed.card.height - before.card.height) <= 1, `${tag} 草稿宽度未变时卡片高度应保持不变`);
+  }
   assert.equal(await input.inputValue(), "draft survives completion");
   assert.equal(await input.evaluate(el => el.selectionStart), 5);
   assert.equal(await input.evaluate(el => document.activeElement === el), true);
