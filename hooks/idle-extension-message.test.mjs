@@ -535,3 +535,48 @@ test("分页与同版本首屏校验连续返回且中间未渲染时，不能�
     env.teardown();
   }
 });
+
+for (const trigger of ["agent_start", "send"]) {
+  test(`历史补读遇到 ${trigger} 取消时立即退出加载，迟到响应不影响新分页`, async () => {
+    resetSessionContextCacheForTests();
+    deleteSessionViewSnapshot("A");
+    const env = await setup();
+    try {
+      env.server.hold.add("page");
+      const cancelledPage = env.hook.result.loadEarlierMessages();
+      await env.flush();
+      assert.equal(env.hook.result.loadingEarlierMessages, true);
+
+      if (trigger === "agent_start") {
+        // 切回运行中的会话时，SSE 的运行事件可能晚于顶部历史补读到达。
+        await env.emit({ type: "agent_start" });
+      } else {
+        // 即使发送随后被拒绝，入口已经取消了历史请求，也必须结束加载状态。
+        assert.equal(await env.hook.result.handleSend(""), false);
+        await env.flush();
+      }
+      assert.equal(env.hook.result.loadingEarlierMessages, false, "取消不能把顶部留在加载中");
+      assert.equal(env.hook.result.earlierPageFailed, false, "主动取消不算网络失败");
+      assert.equal(env.hook.result.hasEarlierMessages, true, "保留原游标供再次补读");
+
+      const nextPage = env.hook.result.loadEarlierMessages();
+      await env.flush();
+      assert.equal(env.hook.result.loadingEarlierMessages, true);
+      // 网络层模拟旧请求未及时响应取消：它的响应和 finally 都不能干扰新请求。
+      await env.release("page");
+      assert.equal(await cancelledPage, false);
+      assert.equal(env.hook.result.loadingEarlierMessages, true);
+      assert.deepEqual(env.hook.result.entryIds, ["e3", "e4"]);
+
+      await env.release("page");
+      assert.equal(await nextPage, true);
+      assert.equal(env.hook.result.loadingEarlierMessages, false);
+      assert.deepEqual(env.hook.result.entryIds, ["e1", "e2", "e3", "e4"]);
+    } finally {
+      env.server.hold.clear();
+      for (const held of env.server.held) held.gate.resolve();
+      env.teardown();
+      resetSessionContextCacheForTests();
+    }
+  });
+}

@@ -1463,6 +1463,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     onDeadline: bindingPollDeadline,
   });
 
+  /** 主动取消历史补读时同时撤掉加载标记；旧请求代次失效后不会再替界面收尾。 */
+  const cancelHistoryBackfill = useCallback(() => {
+    const request = backfillRequestRef.current;
+    request.controller?.abort();
+    backfillRequestRef.current = { ...request, generation: request.generation + 1, controller: null };
+    setHistoryPage((current) => current.sid === request.sid && current.loading
+      ? { ...current, loading: false }
+      : current);
+  }, []);
+
   /** context 的所有派生状态统一原子提交，挂载加载和分支导航不得各维护一份字段列表。 */
   const commitContextSnapshot = useCallback((
     sid: string,
@@ -1788,8 +1798,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         performance.measure("pi-session-click-to-request", `${performancePrefix}:click`, `${performancePrefix}:request`);
       }
     }
-    backfillRequestRef.current.controller?.abort();
-    backfillRequestRef.current = { sid, generation: backfillRequestRef.current.generation + 1, controller: null };
+    cancelHistoryBackfill();
     const earlyRuntimeController = includeState ? new AbortController() : null;
     // 队列代次：每次加载与每次取回都会推进它，旧的预读因此不会把已清空的队列写回来。
     queueStateGenerationRef.current += 1;
@@ -2112,7 +2121,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       return { loaded: false, agentState: null, runtimeRead: null };
     }
-  }, [addNotice, applyRuntimeSnapshot, beginRuntimeRead, commitContextSnapshot, loadSessionDetails, updateQueuedMessages]);
+  }, [addNotice, applyRuntimeSnapshot, beginRuntimeRead, cancelHistoryBackfill, commitContextSnapshot, loadSessionDetails, updateQueuedMessages]);
 
   /** Shadow lifecycle entry 使用单次 context-only 刷新，避免触发 details/backfill 或改变滚动位置。 */
   const scheduleContextRefresh = useCallback((sid: string) => {
@@ -3059,8 +3068,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   /** 本地发送、外部 agent_start 与挂载恢复统一从这里采用主运行。 */
   const enterMainRun = useCallback((phase: AgentPhase): number => {
     liveMessageSeqRef.current += 1;
-    backfillRequestRef.current.controller?.abort();
-    backfillRequestRef.current.generation += 1;
+    cancelHistoryBackfill();
     if (!agentRunningRef.current) {
       // 只有真的开始一轮新的本地运行才丢掉补读的去重记录。运行中迟到的 `agent_start`
       // （自动重试、断线后缓冲的事件）属于同一轮：清了记录，补读已经带进界面的那些消息
@@ -3079,7 +3087,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setAgentPhase(phase);
     dispatch({ type: "start" });
     return promptRunIdRef.current;
-  }, [beginRun, dispatch, resetStreamDeltas]);
+  }, [beginRun, cancelHistoryBackfill, dispatch, resetStreamDeltas]);
 
   const finishPromptWithoutStream = useCallback(async (sid: string | null = sessionIdRef.current, runId = promptRunIdRef.current) => {
     // completion 控制器负责当前轮校验与重复 settled 拒绝。
@@ -3909,8 +3917,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[], fromStash = false) => {
     if (!isNavigationActive(navigationKey)) return false;
-    backfillRequestRef.current.controller?.abort();
-    backfillRequestRef.current.generation += 1;
+    cancelHistoryBackfill();
     const requestSessionId = sessionIdRef.current ?? session?.id ?? null;
     if (requestSessionId) {
       invalidateSessionContext(requestSessionId);
@@ -4184,7 +4191,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (fromStash && firstPromptRequestStarted && (e as { accepted?: boolean } | null)?.accepted !== false) throw e;
       return false;
     }
-  }, [addNotice, applyRuntimeSnapshot, awaitDraftModelSwitch, beginRuntimeRead, closeEvents, currentNewSessionSettings, currentNewSessionToolNames, dispatch, displayModel, displayModelFastAvailable, editEntryId, ensureEventsConnected, ensureNewSession, enterMainRun, fastEnabled, loadTools, onPendingNewSessionEvent, onSessionCreatedInBackground, isNavigationActive, isNew, navigationKey, newSessionCwd, newSessionModel, pendingControlKind, promoteNewSession, reconcileAgentState, requestScrollPosition, resetStreamDeltas, session, setEdit, translate]);
+  }, [addNotice, applyRuntimeSnapshot, awaitDraftModelSwitch, beginRuntimeRead, cancelHistoryBackfill, closeEvents, currentNewSessionSettings, currentNewSessionToolNames, dispatch, displayModel, displayModelFastAvailable, editEntryId, ensureEventsConnected, ensureNewSession, enterMainRun, fastEnabled, loadTools, onPendingNewSessionEvent, onSessionCreatedInBackground, isNavigationActive, isNew, navigationKey, newSessionCwd, newSessionModel, pendingControlKind, promoteNewSession, reconcileAgentState, requestScrollPosition, resetStreamDeltas, session, setEdit, translate]);
 
   const executeBash = useCallback(async (command: string, excludeFromContext: boolean) => {
     if (bashRunningRef.current) return false;
