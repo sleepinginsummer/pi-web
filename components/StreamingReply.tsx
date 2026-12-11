@@ -10,7 +10,7 @@ import type { FileLinkTarget } from "@/lib/file-links";
 
 /** 只让当前回复订阅正文；滚动跟随仍由 fork 的 useChatScrollFollow 管理。 */
 export const StreamingReply = memo(function StreamingReply({
-  store, messageRef, toolResults, toolClocks, modelNames, cwd, sessionId, onOpenFile, onOpenSubagent, hiddenProcessBlockCount = 0,
+  store, messageRef, toolResults, toolClocks, modelNames, cwd, sessionId, onOpenFile, onOpenSubagent,
 }: {
   store: StreamingStore;
   messageRef: RefObject<HTMLDivElement | null>;
@@ -21,7 +21,6 @@ export const StreamingReply = memo(function StreamingReply({
   sessionId?: string;
   onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void;
   onOpenSubagent?: (sessionId: string, label: string) => void;
-  hiddenProcessBlockCount?: number;
 }) {
   const message = useStreamingSelector(store, selectStreamingMessage);
   if (!message) return null;
@@ -37,7 +36,6 @@ export const StreamingReply = memo(function StreamingReply({
         sessionId={sessionId}
         onOpenFile={onOpenFile}
         onOpenSubagent={onOpenSubagent}
-        hiddenProcessBlockCount={hiddenProcessBlockCount}
       />
     </div>
   );

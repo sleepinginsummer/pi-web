@@ -1052,7 +1052,6 @@ export const zhCNLocale: LocalePlugin = {
     "chat.fullOutputUnavailable": "完整输出已不可用。",
     "chat.collapseProcess": "收起处理详情",
     "chat.expandProcess": "展开处理详情",
-    "chat.earlierProcessItems": "较早的 {count} 条处理记录",
     "chat.loadEarlier": "向上滚动以加载更早的消息（隐藏 {count} 条）",
     "chat.loadEarlierFailed": "加载失败，点击重试",
     "chat.sessionFileMissing": "会话文件已不存在，无法加载更早的消息",

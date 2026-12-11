@@ -1049,7 +1049,6 @@ export const enLocale: LocalePlugin = {
     "chat.fullOutputUnavailable": "The full output is no longer available.",
     "chat.collapseProcess": "Collapse process details",
     "chat.expandProcess": "Expand process details",
-    "chat.earlierProcessItems": "{count} earlier process items",
     "chat.loadEarlier": "Scroll up to load earlier messages ({count} hidden)",
     "chat.loadEarlierFailed": "Loading failed — tap to retry",
     "chat.sessionFileMissing": "This session file no longer exists — earlier messages cannot be loaded.",

@@ -19,12 +19,12 @@ test("历史页从轮次中途开始时仍将前缀处理消息分为一组", ()
   });
   assert.deepEqual(groups.map(({ start, end, finalAssistantIdx }) => [start, end, finalAssistantIdx]), [[0, 3, 2], [3, 5, 4]]);
   assert.match(source, /const processStart = hasAnchor \? start \+ 1 : start/);
-  assert.match(source, /if \(hasAnchor\) nodes\.push\(renderMessage\(start\)\)/);
+  assert.match(source, /if \(hasAnchor && !options\.skipAnchor\) nodes\.push\(renderMessage\(start\)\)/);
 });
 
 test("过程详情一律默认折叠，折叠态不再预览最近几条", () => {
   assert.match(processSource, /const \[expanded, setExpanded\] = useState\(defaultExpanded\)/);
-  // 折叠态只有折叠行：最近几条的实时预览只属于运行中的组（LiveProcessDetailsGroup）。
+  // 折叠态只有折叠行；运行中的最后一段另外预览最新几条（livePreview），不在折叠态铺开最近三条。
   assert.doesNotMatch(source, /renderFoldPreview/);
   assert.doesNotMatch(source, /showsRecentWhenFolded/);
   // 过程段覆盖整组：没有最终回答时全部折叠，有答复时答复之后的工具链也算过程。
@@ -35,16 +35,22 @@ test("过程详情一律默认折叠，折叠态不再预览最近几条", () =>
   assert.doesNotMatch(source, /defaultExpanded=\{!/);
 });
 
-test("运行中只预览最近三项过程内容并可按需展开", () => {
+test("运行中与已结束一样逐段折叠，只在最后一段的折叠行下预览最新三条", () => {
   assert.match(source, /const LIVE_PROCESS_ITEM_LIMIT = 3/);
-  assert.match(source, /buildRecentItemWindow\([\s\S]*?LIVE_PROCESS_ITEM_LIMIT/);
-  assert.match(source, /expanded \? renderAll\(\) : renderRecent\(\)/);
-  assert.match(source, /hiddenProcessBlockCount=\{options\.hiddenProcessBlockCount\}/);
+  // 运行中的组不再整段折成一条「较早的 N 条处理记录」，照常按段画折叠行。
+  assert.doesNotMatch(source, /LiveProcessDetailsGroup/);
+  assert.doesNotMatch(source, /earlierProcessItems/);
+  assert.match(source, /const livePreview = \(\(\) => \{/);
+  assert.match(source, /const preview = buildRecentItemWindow\(counts, LIVE_PROCESS_ITEM_LIMIT\)/);
+  assert.match(source, /renderRecent=\{previewOffsets \? renderProcessPreview : undefined\}/);
+  assert.match(source, /hiddenProcessBlockCount: previewOffsets\?\.\[entryIndex\] \?\? 0/);
+  // 流式回复跟在整轮之后自己画，不再与预览抢名额。
+  assert.match(source, /const streamingReply = isLiveTail \? renderStreamingMessage\(\) : null/);
 });
 
 test("模型行与页脚只留在最终回答上，过程消息只收紧间距", () => {
   // 一轮里每条 assistant 消息都画模型名和时间，会在两张工具卡之间多出两行和 16px 下边距。
-  assert.match(source, /const lastBodySegmentIdx = finalAnswerMessage \? -1 : segments\.findLastIndex\(\(seg\) => seg\.kind === "body"\)/);
+  assert.match(source, /const lastBodySegmentIdx = finalAnswerMessage \|\| isLiveTail/);
   assert.match(source, /showModelLine: segIdx === lastBodySegmentIdx/);
   assert.match(source, /showFooter: segIdx === lastBodySegmentIdx/);
   assert.match(source, /tightGap: segIdx !== lastBodySegmentIdx/);
@@ -53,7 +59,7 @@ test("模型行与页脚只留在最终回答上，过程消息只收紧间距",
   // 过程详情与运行中预览都不画模型行和页脚。
   const processCalls = source.match(/keyPrefix: `process-\$\{seg\.keySuffix\}`[^;]*showModelLine: false[^;]*showFooter: false[^;]*tightGap: true/g) ?? [];
   assert.equal(processCalls.length, 1, "普通过程消息不发模型行和页脚");
-  assert.match(source, /keyPrefix: "live-process",[\s\S]{0,200}?showModelLine: false,[\s\S]{0,80}?showFooter: false,[\s\S]{0,80}?tightGap: true/);
+  assert.match(source, /keyPrefix: `process-preview-\$\{seg\.keySuffix\}-[\s\S]{0,700}?showModelLine: false,[\s\S]{0,80}?showFooter: false,[\s\S]{0,80}?tightGap: true/);
 });
 
 

@@ -1,7 +1,6 @@
 "use client";
 import { registerAbortHandler } from "@/hooks/useKeyboardShortcuts";
 import { isHiddenRelation, SIDE_BOUNDARY_MESSAGE_TYPE } from "@/lib/session-family";
-import Image from "next/image";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AgentMessage, AssistantContentBlock, AssistantMessage, BashExecutionMessage, ExtensionUiRequest, SessionInfo, SessionTreeNode, ToolResultMessage, WorktreeInfo, WorktreeState } from "@/lib/types";
@@ -22,15 +21,15 @@ import { resolveUploadTarget } from "@/lib/upload-target-client";
 import { MessageView } from "./MessageView";
 import { TaskReturnRun, TaskReturnTurn } from "./TaskReturnTurn";
 import { StreamingReply } from "./StreamingReply";
-import { selectHasStreamingContent, selectIsStreaming, selectStreamingProcessBlockCount, useStreamingSelector } from "@/hooks/useStreamingSelector";
+import { selectHasStreamingContent, selectIsStreaming, useStreamingSelector } from "@/hooks/useStreamingSelector";
 import { MarkdownBody } from "./MarkdownBody";
 import { AskInputFlyout } from "./AskInputFlyout";
 import { AskDialog } from "./AskDialog";
 import { AskQuestionnaire } from "./AskQuestionnaire";
 import { ExtensionCard } from "./ExtensionCard";
 import { ChatInput, type ChatInputHandle } from "./ChatInput";
-import { DirectoryPicker } from "./DirectoryPicker";
-import { ChatMinimap, useMessageRefs } from "./ChatMinimap";
+import { useMessageRefs } from "@/hooks/useMessageRefs";
+import { LazyChatMinimap, LazyDirectoryPicker } from "./lazy";
 import { ChatScrollFollowButton } from "./ChatScrollFollowButton";
 import { ExtensionStatusBar } from "./ExtensionStatusBar";
 import { TerminalExtraKeys, useTerminalExtraKeysVisible, useTerminalModifiers } from "./TerminalExtraKeys";
@@ -79,6 +78,7 @@ import { buildMessageRenderGroups, buildRecentItemWindow, type MessageRenderGrou
 import { withTodoWidget } from "@/lib/todo-widget";
 import type { ToolEntry } from "@/lib/tool-presets";
 import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-files";
+import { stabilizeCompletedToolResults } from "@/lib/stable-tool-results";
 import { getFinalAnswerViews, keepWrittenFiles, type FinalAnswerViews } from "@/lib/turn-views";
 import { getFileName } from "@/lib/file-paths";
 import { NoticeShelf } from "./NoticeShelf";
@@ -247,66 +247,21 @@ function getUserInputText(message: AgentMessage): string | null {
   return text.length > 0 ? text : null;
 }
 
+/**
+ * 已结束的活动工具结果子集，引用按内容稳定（lib/stable-tool-results.ts）。
+ * 缓存写在 ref 里：它是纯粹由 `active` 推出的值，不参与渲染输出，
+ * 每次拿到同样的内容就返回同一个 Map。
+ */
+function useCompletedToolResults(activeToolResults: ReadonlyMap<string, ToolResultMessage>): Map<string, ToolResultMessage> {
+  const previousRef = useRef<Map<string, ToolResultMessage> | undefined>(undefined);
+  const next = stabilizeCompletedToolResults(activeToolResults, previousRef.current);
+  previousRef.current = next;
+  return next;
+}
+
+/** 运行中的那一轮在折叠行下面露出几条最新的思考/工具（与末尾流式回复共用）。 */
 const LIVE_PROCESS_ITEM_LIMIT = 3;
 
-function LiveProcessDetailsGroup({ hiddenCount, renderAll, renderRecent, t }: { hiddenCount: number; renderAll: () => ReactNode; renderRecent: () => ReactNode; t: (key: string, params?: Record<string, string | number>) => string }) {
-  const [expanded, setExpanded] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const collapseFromRail = () => {
-    const top = containerRef.current?.getBoundingClientRect().top;
-    setExpanded(false);
-    if (top !== undefined && top < 64) {
-      requestAnimationFrame(() => containerRef.current?.scrollIntoView({ block: "nearest" }));
-    }
-  };
-
-  return (
-    <div ref={containerRef}>
-      {hiddenCount > 0 && (
-        <button
-          type="button"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-          title={expanded ? t("chat.collapseProcess") : t("chat.expandProcess")}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            width: "auto",
-            minHeight: 24,
-            marginBottom: 8,
-            padding: "2px 0",
-            border: "none",
-            background: "transparent",
-            color: "var(--text-muted)",
-            cursor: "pointer",
-            fontSize: 12,
-            textAlign: "left",
-          }}
-        >
-          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, transform: expanded ? "rotate(90deg)" : "none", transition: "transform 0.15s" }}>
-            <polyline points="4 2.5 7.5 6 4 9.5" />
-          </svg>
-          <span>{t("chat.earlierProcessItems", { count: hiddenCount })}</span>
-        </button>
-      )}
-      {expanded && hiddenCount > 0 ? (
-        <div className="collapse-rail-layout">
-          <button
-            type="button"
-            className="collapse-rail-btn"
-            onClick={collapseFromRail}
-            title={t("chat.collapseProcess")}
-            aria-label={t("chat.collapseProcess")}
-          />
-          <div className="collapse-rail-content">
-            {renderAll()}
-          </div>
-        </div>
-      ) : expanded ? renderAll() : renderRecent()}
-    </div>
-  );
-}
 
 export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSession, onDebugSnapshotReaderChange, navigationKey, isNavigationActive, session, mobileOutline, mobileWorkspaceTarget, searchTarget, onSearchTargetHandled, initialScrollPosition, onScrollPositionChange, newSessionCwd, newSessionWorktrees, pendingNewSessionControl, onPendingNewSessionEvent, notificationController, onAgentEnd, onSessionEnded, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onSessionRefreshChange, onShadowMindControlChange, onSessionStatsChange, onSessionStatsPanelOpen, onOpenSettings, onContextUsageChange, onOpenFile, onFilesUploaded, onOpenSubagent, onOpenServerPreview, onToolEnd, onNewSessionCwdChange, quoteSelectionEnabled = false, initialPrompt, onInitialPromptConsumed, worktreeState, onCreateWorktree, onOpenNewSessionInWorktree, onOpenFileDiff, hudSubagents, onGitBranchChanged, suppressCompletionNotifications = false }: Props) {
   const [gitRefreshTick, setGitRefreshTick] = useState(0);
@@ -364,7 +319,6 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   });
   const isStreaming = useStreamingSelector(streamingStore, selectIsStreaming);
   const hasStreamingContent = useStreamingSelector(streamingStore, selectHasStreamingContent);
-  const streamingProcessBlockCount = useStreamingSelector(streamingStore, selectStreamingProcessBlockCount);
   const getStreamingMessage = useCallback(() => streamingStore.getState().streamingMessage, [streamingStore]);
   const displayExtensionWidgets = useMemo(
     () => withTodoWidget(extensionWidgets, todos),
@@ -1030,7 +984,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
    * 这里不要在 `onNavigate` 里关——那会在分页/补测还没落地时把它卸载掉。
    */
   const renderMinimap = (extra: { variant?: "sheet"; onClose?: () => void }) => (
-    <ChatMinimap
+    <LazyChatMinimap
       sessionId={session?.id}
       leafId={activeLeafId}
       messages={messages}
@@ -1053,8 +1007,11 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       {...extra}
     />
   );
-  const messageRenderIndex = useMemo(() => {
-    const toolResults = new Map<string, ToolResultMessage>(activeToolResults);
+  // 历史层：只随 messages 与回合锚点变化。工具流式输出期间 activeToolResults 每
+  // 150ms 换一次引用，把它算进这里等于每帧重扫整个会话（含 extractTurnWrittenFiles 的
+  // 路径解析），长会话里会持续占住主线程。
+  const historicalRenderIndex = useMemo(() => {
+    const toolResults = new Map<string, ToolResultMessage>();
     const visibleRefIndexByMessage = new Map<number, number>();
     const writtenFilesByFinalAssistant = new Map<number, WrittenFile[]>();
     let visibleCount = 0;
@@ -1109,7 +1066,28 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     if (turnStarted) commitWrittenFilesForTurn();
 
     return { toolResults, visibleRefIndexByMessage, visibleCount, writtenFilesByFinalAssistant };
-  }, [activeToolResults, messageCwd, messages, turnAnchors]);
+  }, [messageCwd, messages, turnAnchors]);
+
+  // 活动层：正在跑、尚未落盘的工具结果（通常只有一两条）。浅合并一次即可，
+  // 不重新遍历消息，也不重算 writtenFiles。
+  const effectiveToolResults = useMemo(() => {
+    const historical = historicalRenderIndex.toolResults;
+    if (activeToolResults.size === 0) return historical;
+    const merged = new Map(historical);
+    for (const [callId, result] of activeToolResults) merged.set(callId, result);
+    return merged;
+  }, [activeToolResults, historicalRenderIndex]);
+
+  const messageRenderIndex = useMemo(
+    () => (effectiveToolResults === historicalRenderIndex.toolResults
+      ? historicalRenderIndex
+      : { ...historicalRenderIndex, toolResults: effectiveToolResults }),
+    [effectiveToolResults, historicalRenderIndex],
+  );
+
+  // 产物统计只认已经结束的结果：流式中间态（isPartial）没有可用的写入路径，
+  // 却会让依赖每帧变一次。引用按内容稳定，流式期间产物列表与变更计数 0 重算。
+  const completedActiveToolResults = useCompletedToolResults(activeToolResults);
   // 回合最终回答拆分出的副本按原消息缓存，消息对象本身不会被修改（见 getFinalAnswerViews）。
   const finalAnswerViewCache = useMemo(() => new WeakMap<AssistantMessage, FinalAnswerViews>(), []);
   const inputHistory = useMemo(() => {
@@ -1186,13 +1164,20 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   );
   const [serverArtifacts, setServerArtifacts] = useState<SessionArtifact[] | null>(null);
   const [artifactRefreshTick, setArtifactRefreshTick] = useState(0);
+  const artifactToolResults = useMemo(() => {
+    if (completedActiveToolResults.size === 0) return historicalRenderIndex.toolResults;
+    if (historicalRenderIndex.toolResults.size === 0) return completedActiveToolResults;
+    const merged = new Map(historicalRenderIndex.toolResults);
+    for (const [callId, result] of completedActiveToolResults) merged.set(callId, result);
+    return merged;
+  }, [completedActiveToolResults, historicalRenderIndex]);
   const liveSessionArtifacts = useMemo(
-    () => (panel ? [] : collectSessionArtifacts(messages, messageRenderIndex.toolResults, messageCwd)),
-    [messageCwd, messageRenderIndex.toolResults, messages, panel],
+    () => (panel ? [] : collectSessionArtifacts(messages, artifactToolResults, messageCwd)),
+    [artifactToolResults, messageCwd, messages, panel],
   );
   const sessionMutationCount = useMemo(
-    () => (panel ? 0 : countSessionFileMutations(messages, messageRenderIndex.toolResults)),
-    [messageRenderIndex.toolResults, messages, panel],
+    () => (panel ? 0 : countSessionFileMutations(messages, artifactToolResults)),
+    [artifactToolResults, messages, panel],
   );
   // 仅在会话内真正出现新产物或产物更新时变更签名，避免普通只读工具结束触发产物存在性遍历
   const liveArtifactSignature = useMemo(
@@ -1724,7 +1709,17 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
           <div className="chat-transcript-inset" style={{ padding: `0 ${CHAT_COLUMN_PADDING}px 38px ${isMobile ? CHAT_COLUMN_PADDING : CHAT_MINIMAP_LEFT_PADDING}px` }}>
             <div ref={messageContentRef} style={{ maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
             {(() => {
-              const { toolResults, visibleRefIndexByMessage, writtenFilesByFinalAssistant } = messageRenderIndex;
+              const { visibleRefIndexByMessage, writtenFilesByFinalAssistant } = messageRenderIndex;
+              // 工具流式输出期间（每 150ms）活动结果会换来一个新 Map。整条历史都拿它，
+              // 每个 MessageView 的 props 每帧都变，memo 全部失效；只有当前回合的消息
+              // 可能含有正在跑的工具调用，历史消息拿「历史 + 已完成」的稳定引用即可。
+              const liveToolResults = messageRenderIndex.toolResults;
+              const restingToolResults = artifactToolResults;
+              let liveTurnStartIndex = 0;
+              for (let i = messages.length - 1; i >= 0; i--) {
+                if (messages[i].role === "user") { liveTurnStartIndex = i; break; }
+              }
+              const toolResultsFor = (idx: number) => (idx >= liveTurnStartIndex ? liveToolResults : restingToolResults);
               // Anchor for live-tail detection and scroll positioning: the last
               // user message, or a compaction summary when compaction replaced it.
               let lastAnchorIdx = -1;
@@ -1770,7 +1765,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   <MessageView
                     key={`${keyPrefix}-view-${messageKey}`}
                     message={msg}
-                    toolResults={toolResults}
+                    toolResults={toolResultsFor(idx)}
                     toolClocks={toolClocks}
                     modelNames={modelState.names}
                     cwd={messageCwd}
@@ -1843,7 +1838,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
               });
               // 只折独立的任务回合。流式、待回答问卷、未完成的工具和失败的模型回复保持可见。
               const taskReturnByGroup = groups.map((group) => {
-                if (!taskSources.ownAnchors[group.start] || !canFoldTaskReturnGroup(messages, group, toolResults)) return null;
+                if (!taskSources.ownAnchors[group.start] || !canFoldTaskReturnGroup(messages, group, toolResultsFor(group.start))) return null;
                 return taskSources.infos[group.start];
               });
               const groupRevealToken = (group: MessageRenderGroup) => revealTaskRange(group.start, group.end);
@@ -1851,20 +1846,19 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 taskReturn: taskReturnByGroup[groupIndex],
                 revealToken: groupRevealToken(groups[groupIndex]),
               });
-              const renderStreamingMessage = (hiddenProcessBlockCount = 0): ReactNode => {
+              const renderStreamingMessage = (): ReactNode => {
                 if (!isStreaming || !hasStreamingContent) return null;
                 return (
                   <StreamingReply
                     store={streamingStore}
                     messageRef={lastRenderedMessageRef}
-                    toolResults={toolResults}
+                    toolResults={liveToolResults}
                     toolClocks={toolClocks}
                     modelNames={modelState.names}
                     cwd={messageCwd}
                     sessionId={session?.id ?? sessionIdRef.current ?? undefined}
                     onOpenFile={onOpenFile}
                     onOpenSubagent={onOpenSubagent}
-                    hiddenProcessBlockCount={hiddenProcessBlockCount}
                   />
                 );
               };
@@ -1893,62 +1887,6 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 }
                 const nodes: ReactNode[] = [];
                 const finish = (): ReactNode => <Fragment key={"group-" + (messageKeys[start] ?? start)}>{nodes}</Fragment>;
-                if (isLiveTail) {
-                  if (hasAnchor) nodes.push(renderMessage(start));
-                  // 正文、图片和侧聊分隔线留在原位，预览名额只分给可折叠的过程内容。
-                  const sources: Array<{ index: number; processBlockCount: number; keepVisible: boolean }> = [];
-                  for (let index = processStart; index < end; index++) {
-                    const message = messages[index];
-                    if (message.role === "assistant") {
-                      const blocks = getDisplayableAssistantBlocks(message);
-                      if (blocks.length === 0) continue;
-                      const processBlockCount = blocks.filter((block) => !isAssistantBodyBlock(block)).length;
-                      sources.push({ index, processBlockCount, keepVisible: blocks.length > processBlockCount });
-                    } else if (message.role === "custom" && message.customType === SIDE_BOUNDARY_MESSAGE_TYPE) {
-                      sources.push({ index, processBlockCount: 0, keepVisible: true });
-                    } else if (message.role === "bashExecution" || (message.role === "custom" && !isHiddenCustomMessage(message))) {
-                      sources.push({ index, processBlockCount: 1, keepVisible: false });
-                    }
-                  }
-                  const recentWindow = buildRecentItemWindow(
-                    [...sources.map((source) => source.processBlockCount), streamingProcessBlockCount],
-                    LIVE_PROCESS_ITEM_LIMIT,
-                  );
-                  const renderAll = () => (
-                    <>
-                      {/* 运行中的过程详情：模型行与页脚只留在末尾的流式回复上。 */}
-                      {Array.from({ length: end - processStart }, (_, offset) => renderMessage(processStart + offset, { showModelLine: false, showFooter: false, tightGap: true }))}
-                      {renderStreamingMessage()}
-                    </>
-                  );
-                  const renderRecent = () => (
-                    <>
-                      {sources.map((source, sourceIndex) => {
-                        const hiddenProcessBlockCount = recentWindow.visibleOffsets[sourceIndex];
-                        if (!source.keepVisible && hiddenProcessBlockCount >= source.processBlockCount) return null;
-                        return renderMessage(source.index, {
-                          attachRef: false,
-                          keyPrefix: "live-process",
-                          hiddenProcessBlockCount,
-                          showModelLine: false,
-                          showFooter: false,
-                          tightGap: true,
-                        });
-                      })}
-                      {renderStreamingMessage(recentWindow.visibleOffsets[sources.length] ?? 0)}
-                    </>
-                  );
-                  nodes.push(
-                    <LiveProcessDetailsGroup
-                      key={`live-process-group-${messageKeys[start] ?? start}`}
-                      hiddenCount={recentWindow.hiddenCount}
-                      renderAll={renderAll}
-                      renderRecent={renderRecent}
-                      t={t}
-                    />,
-                  );
-                  return <Fragment key={`group-${messageKeys[start] ?? start}`}>{nodes}</Fragment>;
-                }
 
                 if (hasAnchor && !options.skipAnchor) nodes.push(renderMessage(start));
                 // 没有锚点的片段没有起始时间；刚发送的气泡使用浏览器时钟，要等运行后重读到带 entry id 的文件条目才计时。
@@ -2107,7 +2045,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       bucketRangeEnd = processIdx;
                       bucketRefIdx ??= visibleRefIndexByMessage.get(processIdx);
                       bucketToolCount += countToolCallBlocks(sliceBlocks);
-                      bucketToolSteps.push(...collectProcessTimelineSteps(sliceBlocks, toolResults, message, entryIds[processIdx]));
+                      bucketToolSteps.push(...collectProcessTimelineSteps(sliceBlocks, toolResultsFor(processIdx), message, entryIds[processIdx]));
                       bucketMessageCount += 1;
                       bucketReveal ||= Boolean(
                         pendingSearchScroll
@@ -2140,8 +2078,28 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   }
                 }
                 const hasExposedBodySegment = segments.some((seg) => seg.kind === "body");
-                // 没有最终回答（这一轮以工具调用或中止结束）时，最后一个正文段接替「模型行 + 页脚」。
-                const lastBodySegmentIdx = finalAnswerMessage ? -1 : segments.findLastIndex((seg) => seg.kind === "body");
+                // 运行中的这一轮还没结束：模型行与页脚留给末尾的流式回复，正文段不画。
+                const lastBodySegmentIdx = finalAnswerMessage || isLiveTail
+                  ? -1
+                  : segments.findLastIndex((seg) => seg.kind === "body");
+                /*
+                 * 运行中的最后一段过程：折叠行照常画（和已结束的一轮一致），只在它折叠时
+                 * 的行下面预览最新的思考与工具，正在做的事仍然看得见（只数已经落盘的步骤，
+                 * 末尾那段流式回复自己会画）。
+                 */
+                const livePreview = (() => {
+                  const segment = segments[lastProcessSegmentIdx];
+                  if (!isLiveTail || !segment || segment.kind !== "process") return null;
+                  const counts = segment.descriptors.map((entry) => {
+                    if (entry.kind !== "message") return 0;
+                    const blocks = getDisplayableAssistantBlocks(entry.message);
+                    const from = entry.visibleBlockOffset ?? 0;
+                    const to = entry.visibleBlockLimit === undefined ? blocks.length : from + entry.visibleBlockLimit;
+                    return blocks.slice(from, to).filter((block) => !isAssistantBodyBlock(block)).length;
+                  });
+                  const preview = buildRecentItemWindow(counts, LIVE_PROCESS_ITEM_LIMIT);
+                  return { segmentIndex: lastProcessSegmentIdx, offsets: preview.visibleOffsets };
+                })();
 
                 let finalAnswerRendered = false;
                 const renderFinalAnswer = () => {
@@ -2216,6 +2174,24 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       tightGap: true,
                     });
                   });
+                  // 运行中的最后一段：折叠行下面预览最新几条过程内容（行本身仍在，可展开看全部）。
+                  const previewOffsets = livePreview && segIdx === livePreview.segmentIndex ? livePreview.offsets : null;
+                  const renderProcessPreview = (): ReactNode => seg.descriptors.map((entry, entryIndex) => {
+                    if (entry.kind !== "message") return null;
+                    return renderMessage(entry.index, {
+                      attachRef: false,
+                      keyPrefix: `process-preview-${seg.keySuffix}-${entry.visibleBlockOffset ?? 0}`,
+                      messageOverride: entry.message,
+                      visibleBlockOffset: entry.visibleBlockOffset,
+                      visibleBlockLimit: entry.visibleBlockLimit,
+                      showTimestamp: entry.showTimestamp,
+                      withNotices: entry.withNotices,
+                      hiddenProcessBlockCount: previewOffsets?.[entryIndex] ?? 0,
+                      showModelLine: false,
+                      showFooter: false,
+                      tightGap: true,
+                    });
+                  });
 
                   if (seg.messageCount === 0) {
                     nodes.push(
@@ -2226,7 +2202,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
 
                   const isLastProcessGroup = segIdx === lastProcessSegmentIdx;
                   // 列表最后一组、且这一组没有正文时，折叠后只剩一个折叠行：仍然保留这一行
-                  // （否则整轮看起来像空的），但不再预览最近三条——过程一律折叠。
+                  // （否则整轮看起来像空的）；运行中的那一段另有 livePreview。
                   const keepsLastProcessLine = isLastProcessGroup
                     && end === messages.length
                     && !hasExposedBodySegment
@@ -2257,7 +2233,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                           durationMs={isLastProcessGroup ? turnDurationMs : undefined}
                           cacheMisses={processCacheMisses}
                           reveal={seg.reveal}
-
+                          // 运行中的最后一段在折叠态也露出最新几条过程（见 livePreview）。
+                          renderRecent={previewOffsets ? renderProcessPreview : undefined}
                           t={t}
                           renderChildren={() => <>{renderProcessViews()}</>}
                         />
@@ -2267,6 +2244,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 }
 
                 renderFinalAnswer();
+                // 运行中：流式回复跟在整轮之后，模型行与页脚留在它身上。
+                const streamingReply = isLiveTail ? renderStreamingMessage() : null;
+                if (streamingReply) nodes.push(<Fragment key={`streaming-${messageKeys[start] ?? start}`}>{streamingReply}</Fragment>);
                 return finish();
               };
 
@@ -2392,7 +2372,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
         )}
         {isMobile
           ? mobileOutline?.open && renderMinimap({ variant: "sheet", onClose: mobileOutline.onClose })
-          : pendingScrollRestore ? null : renderMinimap({})}
+          // 空会话里大纲本来就不显示，不必为它拉一次 chunk。
+          : pendingScrollRestore || messages.length === 0 ? null : renderMinimap({})}
       </div>
 
       {quoteSelectionEnabled && quotedSelection && createPortal(
@@ -2517,7 +2498,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       </>
       )}
       {forkPickerOpen && (
-        <DirectoryPicker
+        <LazyDirectoryPicker
           busy={forkPickerBusy}
           error={forkPickerError}
           onCancel={() => {

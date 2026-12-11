@@ -26,12 +26,17 @@ test("最后一组折叠时不再预览最近三条", () => {
   assert.match(source, /!keepsLastProcessLine/);
 });
 
-test("运行中的回合仍保留实时预览（LiveProcessDetailsGroup）", () => {
-  assert.match(source, /<LiveProcessDetailsGroup/);
+test("运行中的回合不换画法，只在最后一段折叠行下预览最新三条", () => {
+  // 运行中曾经整段收成一条「较早的 N 条处理记录」，补页读到用户消息时会从逐段折叠
+  // 突然变成纯正文；现在两种状态都逐段折叠，运行中只在最后一段下面露出最新三条过程。
+  assert.doesNotMatch(source, /LiveProcessDetailsGroup/);
   assert.match(source, /LIVE_PROCESS_ITEM_LIMIT = 3/);
+  assert.match(source, /const livePreview = \(\(\) => \{/);
+  assert.match(source, /renderRecent=\{previewOffsets \? renderProcessPreview : undefined\}/);
 });
 
 test("文档描述的折叠行为与实现一致", () => {
   assert.match(doc, /no longer previews its newest three process items/);
+  assert.match(doc, /A running turn keeps the same per-segment lines/);
   assert.match(doc, /the loop runs to the end of the group/);
 });

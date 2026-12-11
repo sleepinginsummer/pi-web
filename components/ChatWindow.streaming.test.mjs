@@ -151,7 +151,7 @@ test("正文增量只提交回复：真实 ChatWindow/useAgentSession 与 ChatIn
   view.unmount();
 });
 
-test("运行中保留正文与图片，只折叠较早的过程块", { timeout: 10_000 }, async () => {
+test("运行中照常逐段折叠：过程行还在，最后一段在行下露出最新过程", { timeout: 10_000 }, async () => {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const view = renderChatWindow();
   const probe = globalThis.__streamRenderProbe;
@@ -170,32 +170,38 @@ test("运行中保留正文与图片，只折叠较早的过程块", { timeout: 
         { type: "thinking", thinking: "Earlier completed thought" },
         { type: "text", text: "First visible update" },
         { type: "image", source: { type: "url", url: imageUrl } },
-        { type: "toolCall", id: "old-tool", name: "bash", arguments: { command: "echo older-tool" } },
+        { type: "toolCall", id: "recent-tool", name: "bash", arguments: { command: "echo recent-tool" } },
       ],
       stopReason: "toolUse",
     } });
     probe.handleEvent({ type: "message_start", message: {
       ...assistant(""),
       content: [
-        { type: "thinking", thinking: "Earlier streamed thought" },
+        { type: "thinking", thinking: "Streamed thought" },
         { type: "text", text: "Second visible update" },
-        ...["One", "Two", "Three"].map((name) => ({ type: "thinking", thinking: `Recent thought ${name}` })),
       ],
     } });
   });
 
-  assert.match(view.container.textContent, /First visible update.*Second visible update.*Recent thought One.*Recent thought Two.*Recent thought Three/s);
+  // 正文、图片与流式回复都在原位。
+  assert.match(view.container.textContent, /First visible update/);
   assert.ok(view.container.querySelector(`img[src="${imageUrl}"]`));
-  assert.doesNotMatch(view.container.textContent, /Earlier completed thought|Earlier streamed thought|older-tool/);
-  const toggle = view.getByRole("button", { name: "较早的 3 条处理记录" });
-  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.match(view.container.textContent, /Second visible update/);
 
-  await act(async () => { toggle.click(); });
-  assert.match(view.container.textContent, /Earlier completed thought.*First visible update.*older-tool.*Earlier streamed thought.*Second visible update/s);
-  assert.equal(toggle.getAttribute("aria-expanded"), "true");
-  await act(async () => { toggle.click(); });
-  assert.match(view.container.textContent, /First visible update.*Second visible update/s);
-  assert.doesNotMatch(view.container.textContent, /Earlier completed thought|Earlier streamed thought|older-tool/);
+  // 运行中的轮次与已结束的一样按段折成行：思考一段、工具一段，各自带工具分布。
+  const rows = [...view.container.querySelectorAll(".process-details-summary")];
+  assert.equal(rows.length, 2, "运行中也保留逐段折叠行，不再整段收成一条「较早的 N 条」");
+  assert.match(rows[0].textContent, /1 条消息/);
+  assert.match(rows[1].textContent, /1 次工具调用/);
+  assert.match(rows[1].textContent, /bash×1/);
+
+  // 最后一段的折叠行下预览最新过程：那条工具调用是展开的，更早的思考还折在行里。
+  assert.match(rows[1].parentElement.textContent, /recent-tool/, "预览挂在最后一段折叠行下面，不另起一段");
+  assert.doesNotMatch(rows[0].parentElement.textContent, /recent-tool/);
+  assert.doesNotMatch(view.container.textContent, /Earlier completed thought/);
+
+  await act(async () => { rows[0].click(); });
+  assert.match(view.container.textContent, /Earlier completed thought/);
 });
 
 test("执行 ! 时侧聊分隔线留在原位且不占过程预览名额", { timeout: 10_000 }, async () => {
