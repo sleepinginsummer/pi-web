@@ -5145,9 +5145,9 @@ span.token.table {
   position: absolute;
   left: -16px;
   right: -16px;
-  /* 收到输入框上沿为止：原来 -2px 会压进卡片，而渐变最后 28% 已是纯 --bg，
-   * 1px 上边框和卡片内的按钮上沿因此被刷掉。这里与卡片顶边对齐，正文照样淡出到底。 */
-  bottom: 0;
+  /* 遮罩与卡片上沿留出 2px，避免缩放后的像素取整把高层级背景绘制到边框上。
+   * 新会话与运行中共用这层遮罩，不能只依赖零高度工具栏与卡片恰好对齐。 */
+  bottom: 2px;
   height: 44px;
   background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), var(--bg) 72%);
   pointer-events: none;
