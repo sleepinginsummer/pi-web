@@ -475,11 +475,8 @@ html.dark {
 .ansi-bright-cyan-bg { background-color: var(--ansi-bright-cyan); }
 .ansi-bright-white-bg { background-color: var(--ansi-bright-white); }
 
-/* 运行中指示器：位置固定，只让 transform 匀速转一整圈（0.8s，1.25 圈/秒）。
-   will-change: transform 提前把它提升为独立合成层：圆环的边框只光栅化一次，
-   此后每帧都由合成线程做一次 GPU 旋转，不重绘、不重排、不占主线程。
-   所以在同样的帧数下，线性旋转比原来 8 段步进（每 120ms 硬跳 45°，看着像停顿）
-   顺得多，开销并没有变大；步进反而每跳一次都要把新角度的圆环重新铺一遍。 */
+/* SVG 只绘制静态圆环，外层 HTML 的 transform 动画可交给合成线程。
+   明确首尾帧，避免从隐藏或切换时的底层 transform 推导起点；减少动态效果时保持静态。 */
 .session-running-indicator {
   display: inline-grid;
   place-items: center;
@@ -488,15 +485,17 @@ html.dark {
   flex-shrink: 0;
   color: var(--ansi-blue);
 }
-.session-running-spinner {
-  box-sizing: border-box;
+.session-running-spinner,
+.session-running-spinner > svg {
+  display: block;
   width: 12px;
   height: 12px;
-  border: 1.5px solid color-mix(in srgb, currentColor 28%, transparent);
-  border-top-color: currentColor;
-  border-radius: 50%;
+}
+.session-running-spinner {
+  transform-origin: 50% 50%;
 }
 @keyframes session-running-spin {
+  from { transform: rotate(0turn); }
   to { transform: rotate(1turn); }
 }
 @media (prefers-reduced-motion: no-preference) {

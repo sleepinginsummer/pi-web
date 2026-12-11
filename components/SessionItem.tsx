@@ -246,7 +246,13 @@ export function RunningSessionIndicator() {
   const { t } = useI18n();
   return (
     <span role="img" title={t("sidebar.agentRunning")} aria-label={t("sidebar.agentRunning")} className="session-running-indicator">
-      <span className="session-running-spinner" aria-hidden="true" />
+      {/* SVG 只绘制形状，旋转交给外层 HTML 的 CSS 动画，避免 SMIL 逐帧布局。 */}
+      <span className="session-running-spinner" aria-hidden="true">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+          <circle cx="6" cy="6" r="5.25" stroke="currentColor" strokeWidth="1.5" opacity="0.28" />
+          <path d="M 2.288 2.288 A 5.25 5.25 0 0 1 9.712 2.288" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+      </span>
     </span>
   );
 }
