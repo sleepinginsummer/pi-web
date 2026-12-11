@@ -484,7 +484,8 @@ try {
     await page.locator("pre").filter({ hasText: "console.log('E2E code');" }).waitFor();
     await page.getByText("E2E final answer", { exact: true }).waitFor();
     const processDetails = page.getByRole("button", { name: /^Process details/ });
-    const thinking = page.getByRole("button", { name: /^Thinking/ });
+    // 耗时时间条也有 Thinking 按钮；这里只统计正文卡片，不能把定位入口当成正文。
+    const thinking = page.locator("[data-thinking-block]").getByRole("button", { name: /^Thinking/ });
     // 正文段落把这一轮的过程详情切成三组：工具调用前、工具输出与「过程说明」之间、答复前的最后一段思考。
     const processGroupCount = await processDetails.count();
     assert.equal(processGroupCount, 3);
@@ -513,12 +514,12 @@ try {
     assert.ok(tableLayout.wideCellsStayOnOneLine, "Wide tables must not squeeze ordinary values into narrow columns");
     await page.screenshot({ path: join(artifacts, `markdown-tables-${viewport.width}.png`) });
     console.log(`PASS: ${viewport.width}px wrapping long table cells and scrolling wide tables`);
-    assert.equal(await finalMessage.getByRole("button", { name: /^Thinking/ }).count(), 0);
+    assert.equal(await finalMessage.locator("[data-thinking-block]").getByRole("button", { name: /^Thinking/ }).count(), 0);
     assert.equal(await finalMessage.getByText("test/E2E Model", { exact: true }).count(), 1);
     assert.equal(thinkingRequests.length, 0);
     for (let index = 0; index < processGroupCount; index++) await processDetails.nth(index).click();
     assert.equal(await thinking.count(), 3);
-    assert.equal(await thinking.last().innerText(), "E2E final reasoning");
+    assert.equal(await thinking.last().getAttribute("aria-label"), "Thinking: E2E final reasoning");
     assert.equal(thinkingRequests.length, 0);
     for (const [index, text] of ["Intermediate thinking details.", "Follow-up thinking details.", "Final thinking details."].entries()) {
       await thinking.nth(index).click();
