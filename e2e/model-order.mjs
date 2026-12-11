@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { openSidebarSettings } from "./sidebar-actions.mjs";
 
 export async function checkModelOrder(page) {
   const initial = { providers: {
@@ -56,7 +57,7 @@ export async function checkModelOrder(page) {
   try {
     const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
     if (await showSidebar.isVisible()) await showSidebar.click();
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await openSidebarSettings(page);
     const section = settings.getByRole("combobox", { name: "Settings", exact: true });
     if (await section.isVisible()) await section.selectOption("models");
     else await settings.getByRole("button", { name: "Models", exact: true }).click();

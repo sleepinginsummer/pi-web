@@ -1,5 +1,6 @@
 // 在独立测试检出运行：E2E_BROWSER_CHANNEL=chrome node e2e/performance-loading.mjs。
 import assert from "node:assert/strict";
+import { openSidebarSettings } from "./sidebar-actions.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { request as httpRequest } from "node:http";
@@ -259,7 +260,7 @@ try {
   const targeted = await (await fetch(base + "/api/sessions?id=" + ids[0])).json();
   assert.deepEqual(targeted.sessions, full.sessions.filter((session) => session.id === ids[0]));
   await checkColdProjectTrust(page, page.locator(".top-bar-trust-pill"));
-  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await openSidebarSettings(page, "设置");
   await page.getByRole("slider", { name: "聊天内容宽度", exact: true }).waitFor();
   assert.equal(await page.locator(".settings-dialog-backdrop").evaluate((element) => getComputedStyle(element).position), "fixed");
   await page.keyboard.press("Escape");
@@ -298,7 +299,7 @@ try {
     await mobile.locator(".markdown-body kbd").waitFor();
     await checkColdProjectTrust(mobile, mobile.locator('[data-mobile-trust-banner="true"]'));
     await mobile.getByRole("button", { name: "显示侧边栏", exact: true }).click();
-    await mobile.getByRole("button", { name: "设置", exact: true }).click();
+    await openSidebarSettings(mobile, "设置");
     await mobile.getByRole("button", { name: "常规", exact: true }).click();
     await mobile.getByRole("slider", { name: "聊天内容宽度", exact: true }).waitFor();
     await mobile.locator(".settings-dialog-close").click();

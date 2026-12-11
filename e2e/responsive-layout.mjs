@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { openSidebarSettings } from "./sidebar-actions.mjs";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -518,7 +519,7 @@ async function checkDialogs(page, tag, artifacts) {
   await dismissCompletion(page);
   const sidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
   if (await sidebar.isVisible()) await sidebar.click();
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await openSidebarSettings(page);
   const settings = page.getByRole("dialog", { name: "Settings", exact: true });
   await checkPopup(page, settings, `${tag} 设置`, true);
   await settings.getByRole("button", { name: "Close", exact: true }).click();

@@ -1,5 +1,6 @@
 // Run against an existing dev server: node e2e/themes.mjs
 import assert from "node:assert/strict";
+import { openSidebarSettings } from "./sidebar-actions.mjs";
 import { mkdir } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
@@ -40,7 +41,7 @@ try {
       const sidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
       if (width <= 640) await sidebar.waitFor();
       if (await sidebar.isVisible()) await sidebar.click();
-      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await openSidebarSettings(page);
     };
     const expectTheme = async (theme) => {
       await page.waitForFunction((value) => document.documentElement.dataset.theme === value, theme);

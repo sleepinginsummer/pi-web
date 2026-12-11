@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { openSidebarSettings } from "./sidebar-actions.mjs";
 
 // The UI must preserve omitted protocols so discovery can resolve them through
 // pi's catalogue. These routes isolate the panel from credentials and upstreams.
@@ -25,7 +26,7 @@ export async function checkModelDiscovery(page) {
     } });
   });
   try {
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await openSidebarSettings(page);
     const settings = page.getByRole("dialog", { name: "Settings", exact: true });
     await settings.getByRole("button", { name: "Models", exact: true }).click();
     const modelRows = settings.locator(".models-sidebar-indented-item");

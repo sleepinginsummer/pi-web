@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { openSidebarSettings } from "./sidebar-actions.mjs";
 
 /** Starts and ends in General settings, with both font overrides reset. */
 export async function checkFontPreferences(page) {
@@ -19,7 +20,7 @@ export async function checkFontPreferences(page) {
   const openSettings = async () => {
     const sidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
     if (await sidebar.isVisible()) await sidebar.click();
-    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await openSidebarSettings(page);
   };
   assert.equal(await ui.inputValue(), "");
   assert.equal(await mono.inputValue(), "");

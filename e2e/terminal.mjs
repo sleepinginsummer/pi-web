@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { openSidebarSettings } from "./sidebar-actions.mjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createWriteStream, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
@@ -120,7 +121,7 @@ try {
       page.on("request", trackFontConnections);
       await hidePanel();
       await showSidebar();
-      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await openSidebarSettings(page);
       // 手机设置先显示分类列表，进入常规后才挂载字体控件。
       if (viewport.width <= 640) await page.getByRole("button", { name: "General", exact: true }).click();
       await page.getByRole("textbox", { name: "Monospace font", exact: true }).fill("monospace");
@@ -211,7 +212,7 @@ try {
       page.on("request", trackFontConnections);
       await hidePanel();
       await showSidebar();
-      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      await openSidebarSettings(page);
       if (viewport.width <= 640) await page.getByRole("button", { name: "General", exact: true }).click();
       // 字体先更新，PTY 尺寸随后经异步请求应用；等服务端确认后再询问 shell 的列数。
       const [fontResize] = await Promise.all([
