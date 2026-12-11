@@ -1303,18 +1303,22 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
         borderRadius: 7,
         overflow: "hidden",
         fontSize: 12,
-        // 折叠态仍是一行，但保留状态边框（成功绿 / 失败红 / 运行中与未执行中性色）：
+        // 折叠态仍是一行，但保留状态边框（成功绿 / 失败红 / 运行中琥珀 / 未执行中性色）：
         // 没有边框时整条命令在瀑布流里没有落点，分不清哪几行是同一次调用。
         border: isError
           ? "1px solid rgba(248,113,113,0.45)"
-          : notRun || running || !result
+          : notRun
             ? "1px solid var(--border)"
-            : "1px solid rgba(34,197,94,0.25)",
+            : running || !result
+              ? "1px solid rgba(245,158,11,0.45)"
+              : "1px solid rgba(34,197,94,0.25)",
         background: isError
           ? "rgba(248,113,113,0.05)"
-          : notRun || running || !result
+          : notRun
             ? undefined
-            : "rgba(34,197,94,0.04)",
+            : running || !result
+              ? "rgba(245,158,11,0.05)"
+              : "rgba(34,197,94,0.04)",
       }}
     >
       {/* ── Tool call header ── */}
@@ -1339,7 +1343,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
         >
           <span
             aria-hidden
-            style={{ flexShrink: 0, width: 7, height: 7, borderRadius: "50%", background: isError ? "#f87171" : running || notRun || !result ? "var(--text-dim)" : "#16a34a" }}
+            style={{ flexShrink: 0, width: 7, height: 7, borderRadius: "50%", background: isError ? "#f87171" : notRun ? "var(--text-dim)" : running || !result ? "#f59e0b" : "#16a34a" }}
           />
           <span
             title={block.toolName}

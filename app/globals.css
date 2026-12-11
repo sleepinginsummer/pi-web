@@ -6255,7 +6255,7 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
 .process-tool-timeline {
   display: flex;
   gap: 1px;
-  max-width: 640px;
+  /* 不封顶宽度：条子要跟过程折叠行对齐到同一右边界（原来 640px 封顶时右端会短一截）。 */
   height: 4px;
   margin: 4px 0 0 20px;
   position: relative;

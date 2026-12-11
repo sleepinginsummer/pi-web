@@ -1149,7 +1149,7 @@ test("一条消息被切成多片渲染时只有整条那一次带模型行", ()
   assert.match(renderMessage(message), /gpt-test/);
 });
 
-test("折叠态的工具调用仍保留状态边框（成功绿 / 失败红 / 运行中中性）", () => {
+test("折叠态的工具调用仍保留状态边框（成功绿 / 失败红 / 运行中琥珀）", () => {
   const block = { type: "toolCall", id: "call-bash", toolCallId: "call-bash", toolName: "bash", input: { command: "echo hi" } };
   const ok = { role: "toolResult", toolCallId: "call-bash", toolName: "bash", content: [{ type: "text", text: "hi" }], isError: false };
   const failed = { ...ok, isError: true };
@@ -1168,5 +1168,7 @@ test("折叠态的工具调用仍保留状态边框（成功绿 / 失败红 / �
   assert.match(errored, /rgba\(248,113,113,0\.45\)/, "失败的折叠行保留红框");
 
   const running = render({ ...ok, isPartial: true });
-  assert.match(running, /1px solid var\(--border\)/, "运行中的折叠行用中性边框");
+  assert.match(running, /rgba\(245,158,11,0\.45\)/, "运行中的折叠行用琥珀框");
+  assert.match(running, /rgba\(245,158,11,0\.05\)/, "运行中的折叠行保留淡琥珀底");
+  assert.match(running, /background:#f59e0b/, "运行中的状态点是琥珀色");
 });
