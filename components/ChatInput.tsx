@@ -157,6 +157,11 @@ interface Props {
   onAttachFiles?: (files: File[]) => void;
   /** 输入框正上方左侧毛玻璃上下文条（文件夹 + 分支 + Worktree），与右侧 ComposerTopUtilities 同排。 */
   leadingTopToolbar?: React.ReactNode;
+  /**
+   * 移动端已有会话：输入框收成一行（左侧 + 展开附件/模型/思考强度），框下一行小字给出
+   * 模型、上下文用量和「更多」。新会话仍然展开，选模型是发第一条消息前要做的事。
+   */
+  mobileCollapsibleControls?: boolean;
 }
 
 export interface ChatInputHandle {
@@ -774,6 +779,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   onNewSessionCwdChange,
   onAttachFiles,
   leadingTopToolbar,
+  mobileCollapsibleControls = false,
   compact = false,
 }: Props, ref) {
   const { t, locale } = useI18n();
@@ -801,6 +807,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const enterSendMode = useEnterSendMode();
   const [value, setValue] = useState(() => (draftKey ? getDraft(draftKey)?.value ?? "" : ""));
   const [queuedSubmitPending, setQueuedSubmitPending] = useState(false);
+  // 移动端一行输入框的附件/模型/思考强度那一排是否展开（见 mobileCollapsibleControls）。
+  const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
   const [attachedImages, setAttachedImagesState] = useState<AttachedImage[]>(() => (
     draftKey ? draftImagesToAttachedImages(getDraft(draftKey)?.images) : []
   ));
@@ -1609,7 +1617,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const hasInputText = Boolean(value.trim());
   const canQueueStreamingMessage = (hasInputText || attachedImages.length > 0 || attachedReferences.length > 0) && !textAttachment && !queuedSubmitPending;
   // 模型能力未知时不阻止发送；仅对明确不支持图片的模型提示。
-  const stackedComposer = stacksComposerLayout(compact, isMobile);
+  // 移动端一行输入框（已有会话）：+ | 文本框 | 发送 同一行，不再上下堆叠。
+  const stackedComposer = stacksComposerLayout(compact, isMobile) && !(isMobile && !compact && mobileCollapsibleControls);
   const showImageUnsupportedWarning = (
     attachedImages.length > 0
     && !modelSupportsImageInput(modelState.model, modelState.list)
@@ -2574,6 +2583,38 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     || retryInfo
   );
   const floatTopToolbar = !compact && attachedImages.length === 0 && !hasTopStackContent;
+  const mobileControlsCollapsed = isMobile && !compact && mobileCollapsibleControls && !mobileControlsOpen;
+  const selectedModelName = modelState.model
+    ? (modelState.list?.find((model) => model.provider === modelState.model?.provider && model.id === modelState.model?.modelId)?.name
+      ?? modelState.names?.[modelState.model.modelId]
+      ?? modelState.model.modelId)
+    : null;
+  const mobileMenuElement = isMobile && !compact ? (
+    <MobileComposerMenu
+      isStreaming={isStreaming}
+      modelState={modelState}
+      modelActions={modelActions}
+      onThinkingLevelChange={creationSettingsLocked ? undefined : onThinkingLevelChange}
+      toolPreset={toolPreset}
+      customToolNames={customToolNames}
+      activeToolNames={activeToolNames}
+      pinnedToolNames={pinnedToolNames}
+      toolSelectionKnown={toolSelectionKnown}
+      toolSelectionPending={toolSelectionPending}
+      onToolPresetChange={creationSettingsLocked ? undefined : onToolPresetChange}
+      onRefreshTools={onRefreshTools}
+      onCompact={onCompact}
+      onAbortCompaction={onAbortCompaction}
+      isCompacting={isCompacting}
+      onAbort={onAbort}
+      soundEnabled={soundEnabled}
+      onSoundToggle={onSoundToggle}
+      notificationEnabled={notificationEnabled}
+      notificationPermission={notificationPermission}
+      onNotificationToggle={onNotificationToggle}
+      endAction={messageStashElement}
+    />
+  ) : null;
   return (
     <fieldset
       disabled={builtinCommandPending}
@@ -2953,37 +2994,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 endAction={messageStashElement}
               />
             )}
-            {!compact && isMobile && (
-              <div className="composer-top-mobile-meta" style={{ flex: "0 0 auto", display: "flex", alignItems: "center", gap: 4 }}>
-                {contextUsage && contextUsage.contextWindow > 0 && contextUsage.percent !== null && (
-                  <ContextUsageIndicator contextUsage={contextUsage} sessionStats={sessionStats} compact />
-                )}
-                <MobileComposerMenu
-                  isStreaming={isStreaming}
-                  modelState={modelState}
-                  modelActions={modelActions}
-                  onThinkingLevelChange={creationSettingsLocked ? undefined : onThinkingLevelChange}
-                  toolPreset={toolPreset}
-                  customToolNames={customToolNames}
-                  activeToolNames={activeToolNames}
-                  pinnedToolNames={pinnedToolNames}
-                  toolSelectionKnown={toolSelectionKnown}
-                  toolSelectionPending={toolSelectionPending}
-                  onToolPresetChange={creationSettingsLocked ? undefined : onToolPresetChange}
-                  onRefreshTools={onRefreshTools}
-                  onCompact={onCompact}
-                  onAbortCompaction={onAbortCompaction}
-                  isCompacting={isCompacting}
-                  onAbort={onAbort}
-                  soundEnabled={soundEnabled}
-                  onSoundToggle={onSoundToggle}
-                  notificationEnabled={notificationEnabled}
-                  notificationPermission={notificationPermission}
-                  onNotificationToggle={onNotificationToggle}
-                  endAction={messageStashElement}
-                />
-              </div>
-            )}
+            {/* 移动端：上下文用量和「更多」不在这一行，挪到输入框下方那行小字里（见 composer-mobile-meta）。 */}
           </div>
         )}
 
@@ -3175,9 +3186,24 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               flexDirection: stackedComposer ? "column" : "row",
               gap: 8,
               alignItems: stackedComposer ? "stretch" : "center",
-              padding: compact ? 0 : isMobile ? "6px 6px 6px 12px" : "10px 14px 4px",
+              padding: compact ? 0 : isMobile ? (mobileCollapsibleControls ? "5px 5px 5px 5px" : "6px 6px 6px 12px") : "10px 14px 4px",
             }}
           >
+          {isMobile && !compact && mobileCollapsibleControls && (
+            <button
+              type="button"
+              className="composer-controls-toggle"
+              aria-expanded={mobileControlsOpen}
+              aria-label={t(mobileControlsOpen ? "chat.hideComposerControls" : "chat.showComposerControls")}
+              title={t(mobileControlsOpen ? "chat.hideComposerControls" : "chat.showComposerControls")}
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => setMobileControlsOpen((open) => !open)}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true" style={{ transform: mobileControlsOpen ? "rotate(45deg)" : "none", transition: "transform 0.15s" }}>
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
+          )}
           <textarea
             ref={textareaRef}
             className="chat-input-textarea"
@@ -3251,7 +3277,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           </div>
 
           {/* 一体化卡片内部底栏：桌面端放附件/模型/推理/Fast + 右侧发送/停止；移动端放附件/模型 + 折叠控制菜单 */}
-          {!compact && <div className="chat-input-controls" style={{
+          {/* 用户点 + 展开过这一排：键盘打开时也不收起（globals.css 的 is-user-expanded），
+              否则输入中点 + 只会把按钮切成「收起」，控件却被键盘规则藏着。 */}
+          {!compact && !mobileControlsCollapsed && <div className={isMobile && mobileCollapsibleControls ? "chat-input-controls is-user-expanded" : "chat-input-controls"} style={{
             padding: isMobile ? "4px 6px 6px 6px" : "4px 8px 7px 8px",
             borderTop: isMobile ? "1px solid color-mix(in srgb, var(--border) 45%, transparent)" : undefined,
             display: isMobile ? "grid" : "flex",
@@ -3362,6 +3390,29 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           </div>}
           </div>
         </div>
+
+        {/* 移动端输入框下方一行小字：模型 · 思考强度（点开附件/模型），右侧上下文用量与「更多」。 */}
+        {isMobile && !compact && (
+          <div className="composer-mobile-meta">
+            {mobileCollapsibleControls ? (
+              <button
+                type="button"
+                className="composer-mobile-meta-model"
+                aria-expanded={mobileControlsOpen}
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => setMobileControlsOpen(true)}
+                title={t("chat.showComposerControls")}
+              >
+                {selectedModelName ?? t("chat.showComposerControls")}
+                {selectedModelName && modelState.thinkingLevel && modelState.thinkingLevel !== "off" && <span> · {modelState.thinkingLevel}</span>}
+              </button>
+            ) : <span style={{ flex: 1 }} />}
+            {contextUsage && contextUsage.contextWindow > 0 && contextUsage.percent !== null && (
+              <ContextUsageIndicator contextUsage={contextUsage} sessionStats={sessionStats} compact />
+            )}
+            {mobileMenuElement}
+          </div>
+        )}
 
         {/* Bash mode status label */}
         {bashMode && (

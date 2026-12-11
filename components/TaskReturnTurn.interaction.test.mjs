@@ -100,6 +100,28 @@ test("任务事件条显示具体类型、耗时与时间，失败标记放在�
   assert.doesNotMatch(screen.getByRole("button").textContent, /✓|Other/);
 });
 
+test("任务条和工具卡同一套外观：成功绿框、失败红框、进行中中性框", () => {
+  const end = Date.now();
+  const toneOf = (info) => {
+    const view = render(h(Provider, null, h(TaskReturnRow, { info, expanded: false, onToggle() {} })));
+    const row = screen.getByRole("button");
+    const style = row.getAttribute("style") ?? "";
+    const dot = row.querySelector(".task-return-icon").getAttribute("style") ?? "";
+    view.unmount();
+    return { style, dot };
+  };
+  const ok = toneOf({ kind: "command", state: "done", name: "e2e", exitCode: 0, endedAt: end });
+  assert.match(ok.style, /border: 1px solid rgba\(34, ?197, ?94, ?0\.25\)/);
+  assert.match(ok.style, /background: rgba\(34, ?197, ?94, ?0\.04\)/);
+  assert.match(ok.dot, /#16a34a|rgb\(22, 163, 74\)/);
+  const failed = toneOf({ kind: "command", state: "failed", name: "e2e", exitCode: 1, endedAt: end });
+  assert.match(failed.style, /border: 1px solid rgba\(248, ?113, ?113, ?0\.45\)/);
+  assert.match(failed.dot, /#f87171|rgb\(248, 113, 113\)/);
+  const running = toneOf({ kind: "command", state: "running", name: "e2e", endedAt: end });
+  assert.match(running.style, /border: 1px solid var\(--border\)/);
+  assert.doesNotMatch(running.style, /rgba\(34, ?197, ?94/);
+});
+
 test("阅读恢复请求挂载较早任务串中的回复，恢复结束后允许手动收起", () => {
   const position = { anchorEntryId: "old-answer", anchorOffset: -100 };
   const ids = ["old-wake", "old-answer", "new-wake", "new-answer"];

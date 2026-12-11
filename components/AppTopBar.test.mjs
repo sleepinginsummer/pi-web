@@ -110,27 +110,22 @@ test("desktop top bar keeps text labels", () => {
   assert.doesNotMatch(html, /Language|theme/);
 });
 
-test("mobile outline button sits right before More and follows availability", () => {
-  const html = renderTopBar(true, { available: true, open: false, onToggle() {} });
-  const outlineAt = html.indexOf('data-mobile-outline-button');
-  const moreAt = html.indexOf('class="mobile-top-bar-more"');
-  assert.ok(outlineAt > 0, "有轮次时出现大纲按钮");
-  assert.ok(outlineAt < moreAt, "大纲按钮排在「更多」前面");
-  assert.match(html, /data-mobile-outline-button="" aria-pressed="false"/);
-
-  // 没有轮次（新会话）时不出现，避免点开是空的。
-  const none = renderTopBar(true, { available: false, open: false, onToggle() {} });
-  assert.doesNotMatch(none, /data-mobile-outline-button/);
-});
-
-test("工作区槽位位于移动端顶栏内，与大纲和更多同一行", () => {
+test("移动端主行只留标题、刷新与「更多」，统计和大纲收进「更多」菜单", () => {
   const html = renderTopBar(true, { available: true, open: false, onToggle() {} }, () => {});
   const primary = html.slice(html.indexOf('class="mobile-top-bar-primary"'), html.indexOf('class="app-top-bar-end"'));
   const workspaceAt = primary.indexOf('class="mobile-workspace-slot"');
-  const outlineAt = primary.indexOf("data-mobile-outline-button");
-  assert.ok(workspaceAt > 0 && workspaceAt < outlineAt);
-  assert.match(primary, /class="mobile-top-bar-more"/);
+  const moreAt = primary.indexOf('class="mobile-top-bar-more"');
+  assert.ok(workspaceAt > 0 && workspaceAt < moreAt, "会话标题槽位在「更多」前面");
+  assert.doesNotMatch(primary, /data-mobile-outline-button/, "大纲不在主行");
+  assert.doesNotMatch(primary, /top-bar-stats-btn/, "统计不在主行");
   assert.doesNotMatch(renderTopBar(false, undefined, () => {}), /mobile-workspace-slot/);
+  // 菜单默认收起，所以静态渲染里没有菜单项。
+  assert.doesNotMatch(html, /data-mobile-stats-button/);
+});
+
+test("「更多」菜单里的大纲跟随可用性", () => {
+  assert.match(topBarSource, /\{outline\.available && \(\s*<button[\s\S]*?data-mobile-outline-button=""/);
+  assert.match(topBarSource, /data-mobile-stats-button=""[\s\S]*?onTogglePanel\("session"\)/);
 });
 
 test("桌面顶栏每个控件都是「符号 + 文字」", () => {

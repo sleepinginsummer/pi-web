@@ -1,7 +1,9 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { MoreHorizontal } from "lucide-react";
+import { useRef, useState, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
+import { SidebarMenu } from "./SidebarMenu";
 
 /**
  * 侧栏一级入口。一次只显示一个视图，互斥切换。
@@ -46,6 +48,22 @@ const ICONS: Record<SidebarRailView, ReactNode> = {
     </>
   ),
 };
+
+const TRASH_ICON = (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <polyline points="3 6 5 6 21 6" />
+    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+    <path d="M10 11v6M14 11v6" />
+    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+  </svg>
+);
+
+const SETTINGS_ICON = (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <circle cx="12" cy="12" r="3" />
+    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+  </svg>
+);
 
 const ORDER: SidebarRailView[] = ["messages", "pinned", "teams", "projects"];
 
@@ -101,6 +119,10 @@ export function SidebarRail({
 }) {
   const { t } = useI18n();
   const horizontal = variant === "horizontal";
+  // 横向（移动端抽屉顶部）把回收站和设置收进右侧 ⋯，四个标签均分剩下的宽度。
+  const moreRef = useRef<HTMLButtonElement>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [moreAnchor, setMoreAnchor] = useState<{ left: number; top: number; right: number; bottom: number } | null>(null);
   return (
     <nav
       className={`sidebar-rail${horizontal ? " is-horizontal" : ""}`}
@@ -132,22 +154,49 @@ export function SidebarRail({
         })}
       </div>
       <div className="sidebar-rail-spacer" />
-      <div className="sidebar-rail-tools">
-        <button type="button" className="sidebar-rail-tool" onClick={onOpenTrash} title={t("trash.title")} aria-label={t("trash.title")}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <polyline points="3 6 5 6 21 6" />
-            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-            <path d="M10 11v6M14 11v6" />
-            <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
-          </svg>
-        </button>
-        <button type="button" className="sidebar-rail-tool" onClick={onOpenSettings} title={t("common.settings")} aria-label={t("common.settings")}>
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-          </svg>
-        </button>
-      </div>
+      {horizontal ? (
+        <div className="sidebar-rail-tools">
+          <button
+            ref={moreRef}
+            type="button"
+            className="sidebar-rail-tool"
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            title={t("sidebar.moreActions")}
+            aria-label={t("sidebar.moreActions")}
+            onClick={() => {
+              const rect = moreRef.current?.getBoundingClientRect();
+              if (rect) setMoreAnchor({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
+              setMoreOpen((open) => !open);
+            }}
+          >
+            <MoreHorizontal size={18} strokeWidth={2} aria-hidden="true" />
+          </button>
+          <SidebarMenu
+            open={moreOpen}
+            anchor={moreAnchor ? { kind: "rect", rect: moreAnchor, align: "end" } : null}
+            sheet={false}
+            ariaLabel={t("sidebar.moreActions")}
+            items={[
+              { type: "item", id: "trash", label: t("trash.title"), icon: TRASH_ICON, onSelect: onOpenTrash },
+              { type: "item", id: "settings", label: t("common.settings"), icon: SETTINGS_ICON, onSelect: onOpenSettings },
+            ]}
+            cancelLabel={t("sidebar.cancel")}
+            returnFocusTo={moreRef.current}
+            width={180}
+            onClose={() => setMoreOpen(false)}
+          />
+        </div>
+      ) : (
+        <div className="sidebar-rail-tools">
+          <button type="button" className="sidebar-rail-tool" onClick={onOpenTrash} title={t("trash.title")} aria-label={t("trash.title")}>
+            {TRASH_ICON}
+          </button>
+          <button type="button" className="sidebar-rail-tool" onClick={onOpenSettings} title={t("common.settings")} aria-label={t("common.settings")}>
+            {SETTINGS_ICON}
+          </button>
+        </div>
+      )}
     </nav>
   );
 }

@@ -19,21 +19,17 @@ const DEFAULT_NAME_KEYS: Record<TaskReturnKind, string> = {
   subagent: "chat.taskReturn.defaultName.subagent",
 };
 
-/** 每种任务一个图标：定时任务是时钟，后台命令是终端，review 和子代理是「返回」。 */
-function KindIcon({ kind }: { kind: TaskReturnKind }) {
-  const common = { width: 15, height: 15, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true } as const;
-  if (kind === "scheduled") {
-    return <svg {...common}><circle cx="8" cy="8" r="6" /><path d="M8 4.5V8l2.5 1.5" /></svg>;
-  }
-  if (kind === "command") {
-    return <svg {...common}><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" /><path d="M4.5 6.25l2 1.75-2 1.75M8.5 10.25h3" /></svg>;
-  }
-  return <svg {...common}><path d="M13 3v4.5a3 3 0 0 1-3 3H4" /><path d="M6.5 8 4 10.5 6.5 13" /></svg>;
-}
+/** 任务回报的卡片外观跟着状态走：成功绿框、失败红框、进行中/已停止/已中断用中性框（与工具卡一致）。 */
+const CARD_TONES = {
+  ok: { border: "1px solid rgba(34,197,94,0.25)", background: "rgba(34,197,94,0.04)", dot: "#16a34a" },
+  failed: { border: "1px solid rgba(248,113,113,0.45)", background: "rgba(248,113,113,0.05)", dot: "#f87171" },
+  neutral: { border: "1px solid var(--border)", background: undefined, dot: "var(--text-dim)" },
+} as const;
 
 /**
- * 任务返回的消息在信息流里的一行：图标、任务类型、名称，右边是结果（状态、退出码、耗时、结束时间）。
- * 成功不画勾，只有失败画红色 ✗；点这一行展开正文（任务触发的回合还展开整轮，见 ChatWindow）。
+ * 任务返回的消息在信息流里是一张和工具卡一样的卡片：状态点、任务类型、名称，右边是结果
+ * （状态、退出码、耗时、结束时间）。成功不画勾，只有失败画红色 ✗；点这一行展开正文
+ * （任务触发的回合还展开整轮，见 ChatWindow）。
  */
 export function TaskReturnRow({ info, expanded, onToggle }: {
   info: TaskReturnInfo;
@@ -44,6 +40,9 @@ export function TaskReturnRow({ info, expanded, onToggle }: {
   const kindLabel = t(KIND_LABEL_KEYS[info.kind]);
   const name = info.name ?? t(DEFAULT_NAME_KEYS[info.kind]);
   const failed = info.state === "failed";
+  // 只有「跑完了且没出错」才算成功；停止、中断、还在跑都用中性框，和工具卡的 running 一致。
+  const neutral = info.state !== "failed" && (info.state === "running" || info.state === "stopped" || info.state === "interrupted");
+  const tone = failed ? CARD_TONES.failed : neutral ? CARD_TONES.neutral : CARD_TONES.ok;
   const mark = failed ? "✗" : info.state === "stopped" ? "⏹" : info.state === "interrupted" ? "⚠" : null;
   const stateWord = info.state === "running"
     ? t("chat.taskReturn.running")
@@ -66,43 +65,53 @@ export function TaskReturnRow({ info, expanded, onToggle }: {
   const outcome = [stateWord, exitCode, duration, endedAt].filter((part): part is string => part !== null).join(" · ");
 
   return (
+    // 和工具卡同一套外观：状态点 + 名称 + 预览 + 右侧耗时，成功绿框、失败红框、进行中中性框。
+    // 任务回报不是工具调用，但它在信息流里的位置和一张工具卡一样，用同一种卡片更好认。
     <button
       type="button"
       className="task-return-row"
+      data-task-return-state={info.state}
       onClick={onToggle}
       aria-expanded={expanded}
       title={expanded ? t("i18n.collapse") : t("i18n.expand")}
       style={{
         display: "flex",
-        alignItems: "baseline",
-        gap: 8,
+        alignItems: "center",
+        gap: 7,
         width: "100%",
-        margin: "0 0 12px -6px",
-        padding: "2px 6px",
-        border: "none",
-        borderRadius: 6,
+        margin: "0 0 12px",
+        padding: "4px 8px",
+        borderRadius: 7,
+        border: tone.border,
+        background: tone.background,
         color: "var(--text-muted)",
         cursor: "pointer",
-        fontSize: 13,
+        fontSize: 12,
         textAlign: "left",
       }}
     >
-      <span className="task-return-icon" style={{ flexShrink: 0, display: "inline-flex", width: 15, height: 15, transform: "translateY(2px)" }}>
-        <KindIcon kind={info.kind} />
-      </span>
       <span
-        title={kindLabel}
-        style={{ flexShrink: 0, width: 62, fontSize: 12.5, color: "var(--text-dim)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+        className="task-return-icon"
+        aria-hidden
+        style={{ flexShrink: 0, width: 7, height: 7, borderRadius: "50%", background: tone.dot }}
+      />
+      <span
+        className="task-return-kind"
+        title={`${kindLabel}${name ? ` · ${name}` : ""}`}
+        style={{ flexShrink: 0, fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 11, color: failed ? "#f87171" : "var(--text-muted)", whiteSpace: "nowrap" }}
       >
         {kindLabel}
       </span>
-      <span className="task-return-name" title={name} style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", color: failed ? "#ef4444" : "var(--text)" }}>
+      <span className="task-return-name" title={name} style={{ flex: 1, minWidth: 0, fontFamily: "var(--font-mono)", fontSize: 11, color: failed ? "#f87171" : "var(--text-dim)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
         {name}
       </span>
-      <span className="task-return-outcome" style={{ flexShrink: 0, whiteSpace: "nowrap", color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>
+      <span className="task-return-outcome" style={{ flexShrink: 0, whiteSpace: "nowrap", color: "var(--text-dim)", fontSize: 11, fontVariantNumeric: "tabular-nums" }}>
         {mark && <span style={{ color: failed ? "#ef4444" : "var(--text-dim)", marginRight: 6 }}>{mark}</span>}
         {outcome}
       </span>
+      <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="var(--text-dim)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ flexShrink: 0, transform: expanded ? "rotate(180deg)" : "none", transition: "transform 0.15s" }}>
+        <polyline points="2 3.5 5 6.5 8 3.5" />
+      </svg>
     </button>
   );
 }

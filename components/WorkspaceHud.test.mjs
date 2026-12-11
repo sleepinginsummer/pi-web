@@ -300,6 +300,37 @@ test("WorkspaceHud defaults to collapsed on new session even with pre-existing g
   assert.equal(toolbar.querySelector(".workspace-hud-toolbar-trigger").textContent.includes("main"), false, "分支显示独立于工作区按钮");
   assert.equal(mobileDom.window.document.querySelector(".workspace-hud-anchor"), null, "不再显示悬浮胶囊");
   mobileDom.window.close();
+
+  // 已有会话：入口改成两行，上面是会话标题，下面是「项目 · 分支」，分支仍在独立元素里。
+  const titledHtml = renderToStaticMarkup(
+    React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(WorkspaceHud, {
+        cwd: "/repo",
+        isNewSession: false,
+        isMobile: true,
+        sessionTitle: "修复侧栏透底",
+        git: dirtyGit,
+        worktrees: [{ path: "/repo", branch: "main", isMain: true }],
+        artifacts: [],
+        onSwitchBranch: async () => ({ ok: true }),
+        onSelectWorktree() {},
+        onOpenFileDiff() {},
+        onOpenArtifactFile() {},
+        onHideArtifact() {},
+        onDeleteArtifactFile: async () => ({ ok: true }),
+      }),
+    ),
+  );
+  const titledDom = new JSDOM(titledHtml);
+  const titled = titledDom.window.document.querySelector(".workspace-hud-toolbar-titled");
+  assert.ok(titled);
+  assert.equal(titled.querySelector(".workspace-hud-toolbar-session-title").textContent, "修复侧栏透底");
+  assert.equal(titled.querySelector(".workspace-hud-toolbar-project").textContent, "repo");
+  assert.equal(titled.querySelector(".workspace-hud-toolbar-branch").textContent, "main");
+  assert.equal(titled.querySelector(".workspace-hud-toolbar-trigger").textContent.includes("main"), false);
+  titledDom.window.close();
 });
 
 

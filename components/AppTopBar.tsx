@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
-import { Bot, Bug, Check, GitBranch, History, ListTree, MoreHorizontal, RefreshCw, ScrollText, SlidersHorizontal, Sparkles, Wrench } from "lucide-react";
+import { Bot, Bug, Check, GitBranch, History, Info, ListTree, MoreHorizontal, RefreshCw, ScrollText, SlidersHorizontal, Sparkles, Wrench } from "lucide-react";
 import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionTreeNode } from "@/lib/types";
 import type { TopPanel } from "@/hooks/useTopPanel";
@@ -386,30 +386,9 @@ export function AppTopBar(props: AppTopBarProps) {
             session.show && (
               <div className="mobile-top-bar-primary">
                 {workspaceToolbarRef && <div ref={workspaceToolbarRef} className="mobile-workspace-slot" />}
-                <SessionStatsButton
-                  active={activePanel === "session"}
-                  contextUsage={session.contextUsage}
-                  isMobile
-                  locale={locale}
-                  onClick={() => { setMobileToolbarMoreOpen(false); onTogglePanel("session"); }}
-                  sessionStats={session.stats}
-                  translate={translate}
-                />
+                {/* 顶栏主行只留会话标题（工作区槽位）、刷新和「更多」；统计、大纲收进「更多」菜单。 */}
                 {session.hasPersistedSession && (
                   <RefreshTopBarButton mobile refreshed={refreshed} refreshing={refreshing} onRefresh={handleRefresh} translate={translate} />
-                )}
-                {outline.available && (
-                  <button
-                    type="button"
-                    className="mobile-top-bar-outline"
-                    data-mobile-outline-button=""
-                    aria-pressed={outline.open}
-                    title={translate("chatMinimap.mobileOpen")}
-                    aria-label={translate("chatMinimap.mobileOpen")}
-                    onClick={() => { setMobileToolbarMoreOpen(false); outline.onToggle(); }}
-                  >
-                    <ListTree size={18} aria-hidden="true" />
-                  </button>
                 )}
                 <button
                   ref={moreButtonRef}
@@ -455,6 +434,29 @@ export function AppTopBar(props: AppTopBarProps) {
       )}
       {navigation.isMobile && session.show && mobileToolbarMoreOpen && (
         <div id={mobileMenuId} className="mobile-top-bar-menu" aria-label={translate("chat.moreControls")} role="region">
+          <div className="mobile-top-bar-menu-rows">
+            <button
+              type="button"
+              data-mobile-stats-button=""
+              aria-pressed={activePanel === "session"}
+              onClick={() => { setMobileToolbarMoreOpen(false); onTogglePanel("session"); }}
+            >
+              <Info size={16} aria-hidden="true" />{translate("session.title")}
+              {session.contextUsage?.percent != null && (
+                <span aria-hidden="true" style={{ marginInlineStart: "auto", color: "var(--text-dim)", fontSize: 12, fontVariantNumeric: "tabular-nums" }}>{Math.round(session.contextUsage.percent)}%</span>
+              )}
+            </button>
+            {outline.available && (
+              <button
+                type="button"
+                data-mobile-outline-button=""
+                aria-pressed={outline.open}
+                onClick={() => { setMobileToolbarMoreOpen(false); outline.onToggle(); }}
+              >
+                <ListTree size={16} aria-hidden="true" />{translate("chatMinimap.mobileOpen")}
+              </button>
+            )}
+          </div>
           <SessionTopBarControls
             {...{ activePanel, navigation, translate, locale }}
             onOpenToolSettings={() => { setMobileToolbarMoreOpen(false); onOpenToolSettings(); }}

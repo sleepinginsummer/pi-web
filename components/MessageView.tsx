@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, memo, useState, useRef, useEffect, useMemo, type CSSProperties, type ReactNode } from "react";
+import { Fragment, memo, useState, useRef, useEffect, useMemo, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import { MarkdownBody } from "./MarkdownBody";
 import { SessionReferenceBlock } from "./SessionReferenceBlock";
@@ -15,6 +15,8 @@ import { parseCompactionSummary } from "@/lib/compaction-summary";
 import { CustomMessageView } from "./CustomMessageView";
 import { CopyActionIcon, MessageActions, createForkAction, type MessageAction } from "./MessageActions";
 import { useMessageActionsReveal } from "./useMessageActionsReveal";
+import { useMessageLongPress } from "./useMessageLongPress";
+import { SidebarMenu } from "./SidebarMenu";
 import { formatMessageTime as formatTime, getMessageImages, getMessageText, MessageImage } from "./MessageContentPrimitives";
 import { getAssistantErrorMessage, getThinkingPreview, hasAssistantAnswer, isAssistantAborted, isAssistantBodyBlock, isAssistantTruncated, isDisplayableAssistantBlock, isHiddenCustomMessage, splitThinkingPieces } from "@/lib/message-display";
 import { stripAnsi } from "@/lib/ansi";
@@ -270,6 +272,15 @@ interface Props {
   onToggleTaskReturn?: () => void;
   /** 独立任务行也接收定位信号，不依赖所在回合能否整轮折叠。 */
   taskReturnRevealToken?: unknown;
+  /**
+   * 这一条是否画模型行（模型名 + 时间）。同轮只由一条消息带模型行，其余过程消息不画，
+   * 免得每两张卡之间都夹一次模型名。
+   */
+  showModelLine?: boolean;
+  /** 页脚（用量数字 + 复制/新会话动作）只在回合末尾出现。 */
+  showFooter?: boolean;
+  /** 同轮相邻消息用 8px 间距，和消息内的块间距一致；回合末尾仍是 16px。 */
+  tightGap?: boolean;
 }
 function haveSameRelevantToolEntries<T>(
   message: AgentMessage,
@@ -285,14 +296,14 @@ function haveSameRelevantToolEntries<T>(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings, taskReturnExpanded, onToggleTaskReturn, taskReturnRevealToken }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings, taskReturnExpanded, onToggleTaskReturn, taskReturnRevealToken, showModelLine, showFooter, tightGap }: Props) {
   // display:false 的自定义消息只给模型看，pi TUI 不渲染（#1043）。
   if (isHiddenCustomMessage(message)) return null;
   if (message.role === "user") {
     return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forkEntryId={entryId ?? forkEntryId} forking={forking} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} />;
   }
   if (message.role === "assistant") {
-    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} searchBlockIndex={searchBlockIndex} onFork={onFork} forking={forking} writtenFiles={writtenFiles} visibleBlockOffset={visibleBlockOffset} visibleBlockLimit={visibleBlockLimit} hiddenProcessBlockCount={hiddenProcessBlockCount} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} markAnswerHeadings={markAnswerHeadings} />;
+    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} searchBlockIndex={searchBlockIndex} onFork={onFork} forking={forking} writtenFiles={writtenFiles} visibleBlockOffset={visibleBlockOffset} visibleBlockLimit={visibleBlockLimit} hiddenProcessBlockCount={hiddenProcessBlockCount} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} markAnswerHeadings={markAnswerHeadings} showModelLine={showModelLine} showFooter={showFooter} tightGap={tightGap} />;
   }
   if (message.role === "toolResult") {
     // Rendered inline under its toolCall — skip standalone rendering if paired
@@ -340,7 +351,10 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.markAnswerHeadings === next.markAnswerHeadings
     && prev.taskReturnExpanded === next.taskReturnExpanded
     && prev.onToggleTaskReturn === next.onToggleTaskReturn
-    && prev.taskReturnRevealToken === next.taskReturnRevealToken;
+    && prev.taskReturnRevealToken === next.taskReturnRevealToken
+    && prev.showModelLine === next.showModelLine
+    && prev.showFooter === next.showFooter
+    && prev.tightGap === next.tightGap;
 });
 
 function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing }: {
@@ -549,42 +563,41 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forkEntryI
       {/* Bottom row: shared actions + timestamp */}
       <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6, marginTop: 3 }}>
         <MessageActions actions={actions} visible={hovered || !!forking || canCancelEdit} />
-        {time && <span style={{ fontSize: 10, color: "var(--text-dim)" }}>{time}</span>}
+        {time && <span style={{ flexShrink: 0, fontSize: 10, color: "var(--text-dim)", whiteSpace: "nowrap" }}>{time}</span>}
       </div>
     </div>
   );
 }
 
-export function AssistantMessageHeader({ modelName, estimatedTokens = 0, tps = null }: {
-  modelName?: string;
-  estimatedTokens?: number;
-  tps?: number | null;
-}) {
+/**
+ * 流式期间的实时指标：估算的 token 数与吐字速度。放在回复页脚里，不再单独占一行；
+ * 行高与数字宽度必须稳定，否则每个流片段都会把下面的内容顶一下（#1566，e2e/streaming-metrics.mjs）。
+ */
+export function StreamingMetrics({ estimatedTokens, tps }: { estimatedTokens: number; tps: number | null }) {
   const { t } = useI18n();
-  const bg = tps !== null ? (tps >= 50 ? "#53b3cb" : tps >= 30 ? "#9bc53d" : tps >= 15 ? "#f9c22e" : "#e01a4f") : undefined;
+  const background = tps != null ? (tps >= 50 ? "#53b3cb" : tps >= 30 ? "#9bc53d" : tps >= 15 ? "#f9c22e" : "#e01a4f") : undefined;
+  // 与旧模型行同样预留「一行 + 2px」：速度徽标出现或消失时脚注行高不变。
   return (
-    <div style={{ fontSize: 11, lineHeight: 1.5, minHeight: "calc(1.5em + 2px)", color: "var(--text-dim)", marginBottom: 4, display: "flex", alignItems: "center", gap: 6, fontVariantNumeric: "tabular-nums" }}>
-      {modelName && <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{modelName}</span>}
-      {estimatedTokens > 0 && (
-        <span style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0, whiteSpace: "nowrap", color: "var(--text)" }} title={t("i18n.estimatedTokens")}>
-          <span style={{ display: "flex", alignItems: "center", gap: 2, fontSize: 11, fontWeight: 400 }}>
-            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round">
-              <line x1="5" y1="1.5" x2="5" y2="8.5" /><polyline points="2 6 5 8.5 8 6" />
-            </svg>
-            <span>{estimatedTokens}</span>
-          </span>
-          {tps !== null && (
-            // Room for `99.9 t/s` plus a pixel of glyph rounding; a faster rate widens it.
-            <span style={{ marginLeft: 6, padding: "1px 6px", minWidth: "calc(8ch + 1px)", boxSizing: "content-box", textAlign: "center", borderRadius: 4, background: bg, color: "#fff", fontSize: 11, fontWeight: 400 }}>
-              {tps.toFixed(1)} t/s
-            </span>
-          )}
+    <span
+      data-streaming-metrics=""
+      style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0, minHeight: "calc(1.5em + 2px)", whiteSpace: "nowrap", color: "var(--text)", fontSize: 11, lineHeight: 1.5, fontVariantNumeric: "tabular-nums" }}
+      title={t("i18n.estimatedTokens")}
+    >
+      <span style={{ display: "inline-flex", alignItems: "center", gap: 2, fontWeight: 400 }}>
+        <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+          <line x1="5" y1="1.5" x2="5" y2="8.5" /><polyline points="2 6 5 8.5 8 6" />
+        </svg>
+        <span>{Math.round(estimatedTokens)}</span>
+      </span>
+      {tps != null && (
+        // Room for `99.9 t/s` plus a pixel of glyph rounding; a faster rate widens it.
+        <span style={{ padding: "1px 6px", minWidth: "calc(8ch + 1px)", boxSizing: "content-box", textAlign: "center", borderRadius: 4, background, color: "#fff", fontWeight: 400 }}>
+          {tps.toFixed(1)} t/s
         </span>
       )}
-    </div>
+    </span>
   );
 }
-
 function AssistantMessageView({
   message,
   isStreaming,
@@ -610,6 +623,9 @@ function AssistantMessageView({
   isCompacting,
   compactError,
   markAnswerHeadings,
+  showModelLine = true,
+  showFooter = true,
+  tightGap = false,
 }: {
   message: AssistantMessage;
   isStreaming?: boolean;
@@ -635,9 +651,12 @@ function AssistantMessageView({
   isCompacting?: boolean;
   compactError?: string | null;
   markAnswerHeadings?: boolean;
+  showModelLine?: boolean;
+  showFooter?: boolean;
+  tightGap?: boolean;
 }) {
   const { t } = useI18n();
-  const time = showTimestamp ? formatTime(message.timestamp) : null;
+  const time = showTimestamp && !isStreaming ? formatTime(message.timestamp) : null;
   const allBlockItems = (message.content ?? [])
     .map((block, originalIndex) => ({ block, originalIndex }))
     .filter(({ block }) => isDisplayableAssistantBlock(block, { isStreaming }));
@@ -653,6 +672,8 @@ function AssistantMessageView({
   });
   const allBlocks = allBlockItems.map(({ block }) => block);
   const blocks = blockItems.map(({ block }) => block);
+  // 流式的那一块思考（消息的最后一个块）在框内限高滚动，其余块保持折叠预览。
+  const lastBlockOriginalIndex = blockItems.length > 0 ? blockItems[blockItems.length - 1].originalIndex : -1;
   const providerError = getAssistantErrorMessage(message, { isStreaming });
   const aborted = isAssistantAborted(message, { isStreaming });
   const truncated = isAssistantTruncated(message, { isStreaming });
@@ -809,34 +830,57 @@ function AssistantMessageView({
       onClick: () => onFork!(entryId!),
     })] : []),
   ];
+  // 触屏长按这条回答：底部操作表（模型、用量与复制/新会话），页脚在触屏上只留时间。
+  const [actionSheetOpen, setActionSheetOpen] = useState(false);
+  const longPress = useMessageLongPress(!isStreaming && actions.length > 0, () => setActionSheetOpen(true));
   if (blocks.length === 0 && !isStreaming && !providerError && !truncated && !aborted) return null;
 
+  // 模型名与实时速度都在页脚里：模型名悬停才可见，速度只在流式期间出现。
+  const modelLabel = message.provider ? getModelDisplayName(message.provider, message.model, modelNames) : undefined;
+  const usageText = [...statusStats, ...usageStats].map((part) => `${part.before ?? ""}${part.text}${part.after ?? ""}`).join(" ").trim();
   return (
     <div
       ref={reveal.ref}
       data-message-role="assistant"
       className="assistant-message"
       data-entry-id={entryId}
-      style={{ marginBottom: 16 }}
+      style={{ marginBottom: tightGap ? 8 : 16 }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      onPointerDown={reveal.onPointerDown}
+      onPointerDown={(event) => {
+        reveal.onPointerDown(event);
+        longPress.onPointerDown(event);
+      }}
+      onContextMenu={longPress.onContextMenu}
     >
-      {/* 消息被切成多片渲染时（一轮的正文段落、折叠起来的过程详情），只有覆盖整条消息的那一次
-          渲染带模型行：否则同一轮里会重复出现同一个模型名，语义上也只属于最终答复。 */}
-      {visibleBlockLimit === undefined && (
-        <AssistantMessageHeader
-          modelName={message.provider ? getModelDisplayName(message.provider, message.model, modelNames) : undefined}
-          estimatedTokens={isStreaming ? Math.round(estimatedTokens) : 0}
-          tps={isStreaming ? tps : null}
+      {actionSheetOpen && (
+        <SidebarMenu
+          open
+          anchor={null}
+          sheet
+          ariaLabel={t("chat.messageActionsSheet")}
+          title={[modelLabel, time].filter(Boolean).join(" · ") || t("chat.messageActionsSheet")}
+          items={[
+            ...(usageText ? [{ type: "header" as const, id: "usage", label: usageText }] : []),
+            ...actions.map((action) => ({
+              type: "item" as const,
+              id: action.key,
+              label: action.key === "copy" ? t("i18n.copyMessage") : action.label,
+              icon: action.icon,
+              disabled: action.disabled,
+              onSelect: action.onClick,
+            })),
+          ]}
+          cancelLabel={t("sidebar.cancel")}
+          onClose={() => setActionSheetOpen(false)}
         />
       )}
-
+      {/* 模型名不再单独占一行：它跟着页脚走，悬停或聚焦这条回答时才出现（见下面的 showModelLine）。 */}
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {/* Not keyed by the entry id: a message of this run gets one when the file is
             read again, and its blocks keep their state across that read (#1184). */}
         {blockItems.map(({ block, originalIndex }) => (
-          <BlockView key={originalIndex} block={block} searchTarget={originalIndex === searchBlockIndex} toolResults={toolResults} toolClocks={toolClocks} toolsNotRun={aborted || providerError !== null} isStreaming={isStreaming} streamingDuration={streamingDurations.get(originalIndex) ?? (block.type === "thinking" ? thinkingDurationFromFile : undefined)} toolCallDurations={toolCallDurations} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} sessionId={sessionId} entryId={entryId} blockIndex={originalIndex} markAnswerHeadings={markAnswerHeadings} />
+          <BlockView key={originalIndex} block={block} searchTarget={originalIndex === searchBlockIndex} toolResults={toolResults} toolClocks={toolClocks} toolsNotRun={aborted || providerError !== null} isStreaming={isStreaming} liveBlock={isStreaming && originalIndex === lastBlockOriginalIndex} streamingDuration={streamingDurations.get(originalIndex) ?? (block.type === "thinking" ? thinkingDurationFromFile : undefined)} toolCallDurations={toolCallDurations} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} sessionId={sessionId} entryId={entryId} blockIndex={originalIndex} markAnswerHeadings={markAnswerHeadings} />
         ))}
       </div>
 
@@ -909,35 +953,46 @@ function AssistantMessageView({
         <TurnWrittenFiles files={writtenFiles} onOpenFile={onOpenFile} />
       )}
 
-      <div style={{
-        display: "flex", alignItems: "center", gap: 8, marginTop: 4,
-      }}>
-        {(statusStats.length > 0 || usageStats.length > 0) && !isStreaming && (
-          // One item per count: a single space at 11px ran them together. The
-          // spaces stay in the text for copying; the flex gap draws the room.
-          <div style={{ display: "flex", flexWrap: "wrap", columnGap: 7, fontSize: 11, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>
-            {statusStats.map((part, index) => (
-              <Fragment key={`status-${index}`}>{index > 0 && " "}<UsagePart part={part} /></Fragment>
-            ))}
-            {usageStats.length > 0 && (
-              <span className="usage-numbers" style={{ display: "flex", columnGap: 7 }}>
-                {usageStats.map((part, index) => (
-                  <Fragment key={`usage-${index}`}>{index > 0 && " "}<UsagePart part={part} /></Fragment>
-                ))}
-              </span>
-            )}
-          </div>
-        )}
-        <MessageActions actions={actions} visible={hovered || !!forking} />
-        {time && !isStreaming && (
-          <span className="message-time" style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto", whiteSpace: "nowrap" }}>{time}</span>
-        )}
-      </div>
+      {showFooter && (
+        // 窄屏（320–390px）放不下一整行：允许换行，时间靠 marginLeft:auto 保持在最右，
+        // 挤不下时它自己落到下一行的右端，而不是被聊天区的 overflow-x:hidden 裁掉。
+        <div style={{
+          display: "flex", flexWrap: "wrap", alignItems: "center", gap: "2px 8px", marginTop: 4, minWidth: 0,
+        }}>
+          {showModelLine && modelLabel && visibleBlockLimit === undefined && (
+            // 模型名跟用量一起悬停出现：页面上不再为它留一行，也不会在两张卡之间夹一行重复的模型名。
+            <span className="model-name" title={modelLabel} style={{ minWidth: 0, flexShrink: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--text-dim)" }}>
+              {modelLabel}
+            </span>
+          )}
+          {isStreaming && estimatedTokens > 0 && <StreamingMetrics estimatedTokens={estimatedTokens} tps={tps} />}
+          {(statusStats.length > 0 || usageStats.length > 0) && !isStreaming && (
+            // One item per count: a single space at 11px ran them together. The
+            // spaces stay in the text for copying; the flex gap draws the room.
+            <div style={{ display: "flex", flexWrap: "wrap", columnGap: 7, minWidth: 0, fontSize: 11, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>
+              {statusStats.map((part, index) => (
+                <Fragment key={`status-${index}`}>{index > 0 && " "}<UsagePart part={part} /></Fragment>
+              ))}
+              {usageStats.length > 0 && (
+                <span className="usage-numbers" style={{ display: "flex", flexWrap: "wrap", columnGap: 7, minWidth: 0 }}>
+                  {usageStats.map((part, index) => (
+                    <Fragment key={`usage-${index}`}>{index > 0 && " "}<UsagePart part={part} /></Fragment>
+                  ))}
+                </span>
+              )}
+            </div>
+          )}
+          <MessageActions actions={actions} visible={hovered || !!forking} />
+          {time && !isStreaming && visibleBlockLimit === undefined && (
+            <span className="message-time" style={{ marginLeft: "auto", flexShrink: 0, fontSize: 10, color: "var(--text-dim)", whiteSpace: "nowrap" }}>{time}</span>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-function BlockView({ block, searchTarget, toolResults, toolsNotRun, toolClocks, isStreaming, streamingDuration, toolCallDurations, cwd, onOpenFile, onOpenSubagent, sessionId, entryId, blockIndex, markAnswerHeadings }: { block: AssistantContentBlock; searchTarget?: boolean; toolResults?: Map<string, ToolResultMessage>; toolsNotRun?: boolean; toolClocks?: ToolClocks; isStreaming?: boolean; streamingDuration?: number; toolCallDurations?: Map<string, number>; cwd?: string; onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void; onOpenSubagent?: (sessionId: string, label: string) => void; sessionId?: string; entryId?: string; blockIndex: number; markAnswerHeadings?: boolean }) {
+function BlockView({ block, searchTarget, toolResults, toolsNotRun, toolClocks, isStreaming, liveBlock, streamingDuration, toolCallDurations, cwd, onOpenFile, onOpenSubagent, sessionId, entryId, blockIndex, markAnswerHeadings }: { block: AssistantContentBlock; searchTarget?: boolean; toolResults?: Map<string, ToolResultMessage>; toolsNotRun?: boolean; toolClocks?: ToolClocks; isStreaming?: boolean; liveBlock?: boolean; streamingDuration?: number; toolCallDurations?: Map<string, number>; cwd?: string; onOpenFile?: (filePath: string, target?: FileLinkTarget | number) => void; onOpenSubagent?: (sessionId: string, label: string) => void; sessionId?: string; entryId?: string; blockIndex: number; markAnswerHeadings?: boolean }) {
   if (block.type === "text") {
     return <div data-search-target={searchTarget || undefined}><TextBlock block={block as TextContent} isStreaming={isStreaming} cwd={cwd} sessionId={sessionId} onOpenFile={onOpenFile} markAnswerHeadings={markAnswerHeadings} answerBlockIndex={blockIndex} /></div>;
   }
@@ -945,13 +1000,13 @@ function BlockView({ block, searchTarget, toolResults, toolsNotRun, toolClocks, 
     return <ImageBlock block={block as ImageContent} />;
   }
   if (block.type === "thinking") {
-    return <ThinkingBlock block={block as ThinkingContent} duration={streamingDuration} sessionId={sessionId} entryId={entryId} blockIndex={blockIndex} />;
+    return <ThinkingBlock block={block as ThinkingContent} duration={streamingDuration} streaming={liveBlock} sessionId={sessionId} entryId={entryId} blockIndex={blockIndex} />;
   }
   if (block.type === "toolCall") {
     const tc = block as ToolCallContent;
     const result = toolResults?.get(tc.toolCallId);
     const duration = toolCallDurations?.get(tc.toolCallId);
-    return <ToolCallBlock block={tc} result={result} notRun={toolsNotRun} duration={duration} clock={toolClocks?.get(tc.toolCallId)} onOpenSubagent={onOpenSubagent} />;
+    return <ToolCallBlock block={tc} result={result} notRun={toolsNotRun} duration={duration} clock={toolClocks?.get(tc.toolCallId)} onOpenSubagent={onOpenSubagent} cwd={cwd} />;
   }
   return null;
 }
@@ -1002,9 +1057,15 @@ function ThinkingText({ text: rawText }: { text: string }) {
   // its chunk (995 MB retained streaming 2M Chinese characters).
   return pieces.map((piece, index) => <div key={index}>{piece.text}</div>);
 }
-export function ThinkingBlock({ block, duration, sessionId, entryId, blockIndex }: {
+/** 思考框最多显示的行数：运行中与展开态都限高，超出部分在框内滚动。 */
+const THINKING_MAX_LINES = 8;
+const THINKING_BODY_MAX_HEIGHT = `calc(1.5em * ${THINKING_MAX_LINES})`;
+
+export function ThinkingBlock({ block, duration, streaming = false, sessionId, entryId, blockIndex }: {
   block: ThinkingContent;
   duration?: number;
+  /** 这一块正在流式输出：折叠时也显示正文（限高滚动，自动跟随到底部）。 */
+  streaming?: boolean;
   sessionId?: string;
   entryId?: string;
   blockIndex: number;
@@ -1027,6 +1088,25 @@ export function ThinkingBlock({ block, duration, sessionId, entryId, blockIndex 
   const tRef = useRef(t);
   tRef.current = t;
   const preview = getThinkingPreview(block.thinking);
+  const text = (block.deferred ? content : block.thinking) ?? "";
+  // 折叠时：运行中显示正文（限高滚动），其余情况仍是一行省略预览。
+  const bodyVisible = expanded || streaming;
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  // 只有贴着底部时才跟随新内容；用户往上翻过就不要再把滚动位置抢回去。
+  const followsBottomRef = useRef(true);
+  useEffect(() => {
+    if (!streaming) return;
+    const el = scrollRef.current;
+    if (!el || !followsBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [streaming, expanded, text]);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    followsBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
+  };
 
   // Keep already-mounted blocks in sync when the preference changes.
   useEffect(() => {
@@ -1066,29 +1146,53 @@ export function ThinkingBlock({ block, duration, sessionId, entryId, blockIndex 
     };
   }, [expanded, block.deferred, content, sessionId, entryId, blockIndex]);
 
+  const toggle = () => setExpanded((value) => !value);
+  // 整块可点：单击折叠/展开。刚拖选过正文时不抢，否则复制思考内容会顺手把卡片折叠。
+  const selectionCollapsedAtDownRef = useRef(true);
+  const handleMouseDown = () => {
+    selectionCollapsedAtDownRef.current = window.getSelection()?.isCollapsed ?? true;
+  };
+  const handleClick = (event: MouseEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    if (!selectionCollapsedAtDownRef.current) return;
+    if (!(window.getSelection()?.isCollapsed ?? true)) return;
+    toggle();
+  };
+
   return (
-    <div style={{
-      display: "flex", alignItems: "flex-start", gap: 6, minWidth: 0,
-      border: "1px solid var(--border)",
-      borderRadius: 7,
-      padding: "6px 10px",
-      background: "var(--bg)",
-      fontFamily: "var(--font-mono)",
-      fontSize: "calc(11px + var(--chat-font-size-offset, 0px))",
-      lineHeight: 1.5,
-    }}>
+    <div
+      data-thinking-block=""
+      data-streaming={streaming ? "true" : undefined}
+      onMouseDown={handleMouseDown}
+      onClick={handleClick}
+      style={{
+        display: "flex", alignItems: "flex-start", gap: 6, minWidth: 0,
+        border: "1px solid var(--border)",
+        borderRadius: 7,
+        padding: "6px 10px",
+        background: "var(--bg)",
+        // 思考用正文字体、灰字，工具行仍是等宽字体：一眼分清「想」和「做」。
+        fontFamily: "var(--font-ui)",
+        fontSize: "calc(12px + var(--chat-font-size-offset, 0px))",
+        lineHeight: 1.5,
+        cursor: "pointer",
+      }}
+    >
       <button
         type="button"
         aria-expanded={expanded}
         aria-label={`${t("i18n.thinking")}${preview ? `: ${preview}` : ""}`}
         title={t("i18n.thinking")}
-        onClick={() => setExpanded((v) => !v)}
+        onClick={(event) => {
+          event.stopPropagation();
+          toggle();
+        }}
         style={{
           display: "inline-flex",
           alignItems: "center",
           gap: 6,
-          width: expanded ? 14 : "100%",
-          flexShrink: expanded ? 0 : 1,
+          width: bodyVisible ? 14 : "100%",
+          flexShrink: bodyVisible ? 0 : 1,
           minWidth: 0,
           minHeight: "1.5em",
           padding: 0,
@@ -1101,23 +1205,31 @@ export function ThinkingBlock({ block, duration, sessionId, entryId, blockIndex 
         }}
       >
         <ThinkingIcon active={expanded} />
-        {!expanded && (
+        {!bodyVisible && (
+          <span aria-hidden="true" style={{ flexShrink: 0, color: "var(--text-dim)", fontSize: "0.92em", fontWeight: 500 }}>{t("i18n.thinking")}</span>
+        )}
+        {!bodyVisible && (
           <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {preview ? <ReactMarkdown allowedElements={[]} unwrapDisallowed skipHtml>{preview}</ReactMarkdown> : "..."}
           </span>
         )}
       </button>
-      {expanded && (
+      {bodyVisible && (
         <div
+          ref={scrollRef}
+          onScroll={handleScroll}
           style={{
             flex: 1,
             minWidth: 0,
+            maxHeight: THINKING_BODY_MAX_HEIGHT,
+            overflowY: "auto",
+            overflowX: "hidden",
             color: error ? "#f87171" : "var(--text-muted)",
             whiteSpace: "pre-wrap",
             overflowWrap: "anywhere",
           }}
         >
-           {loading ? t("i18n.loadingThinking") : error ?? <ThinkingText text={(block.deferred ? content : block.thinking) ?? ""} />}
+          {loading ? t("i18n.loadingThinking") : error ?? <ThinkingText text={text} />}
         </div>
       )}
       {duration !== undefined && (
@@ -1143,7 +1255,7 @@ function recordedDurationMs(value: unknown): number | undefined {
 // what it offers acts on the result the reader is looking at.
 // `notRun`: the message ended aborted or in an error, so pi ran none of its
 // calls and no result will come (pi-agent-core's agent loop).
-function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent, resultFooter, timing, timingRunning }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; duration?: number; clock?: ToolClock; onOpenSubagent?: (sessionId: string, label: string) => void; resultFooter?: ReactNode; timing?: ToolTimingInfo; timingRunning?: boolean }) {
+function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent, resultFooter, timing, timingRunning, cwd }: { block: ToolCallContent; result?: ToolResultMessage; notRun?: boolean; duration?: number; clock?: ToolClock; onOpenSubagent?: (sessionId: string, label: string) => void; resultFooter?: ReactNode; timing?: ToolTimingInfo; timingRunning?: boolean; /** 会话目录：折叠行预览里去掉它（`stripProjectDir`），悬停仍是原文。 */ cwd?: string }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(() => isToolCallExpanded(block.toolCallId));
   const cardRef = useRef<HTMLDivElement>(null);
@@ -1228,6 +1340,12 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
   const imageUnsupportedBy = readImageUnsupportedModel(block.toolName, result?.details);
   const codemodeCallCount = codemode ? codemode.calls.length + codemode.omitted : 0;
   const running = timingRunning ?? (!notRun && (clock ? "startedAt" in clock : isStreamingInput || result?.isPartial === true));
+  const previewText = isStreamingInput
+    ? t("chat.generatingToolInput")
+    : (patchLabel ?? (codemode ? codemodeScriptPreview(codemode.code) : toolInputPreview(block.input, resultPatchPath, block.toolName, cwd)));
+  // 预览去掉了项目目录时，悬停给出原文。
+  const fullPreview = !isStreamingInput && !patchLabel && !codemode && cwd ? toolInputPreview(block.input, resultPatchPath, block.toolName) : previewText;
+  const previewTitle = fullPreview !== previewText ? fullPreview : undefined;
 
   return (
     <div ref={cardRef}
@@ -1286,10 +1404,8 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
               </>
             ) : block.toolName}
           </span>
-          <span style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
-            {isStreamingInput
-              ? t("chat.generatingToolInput")
-              : (patchLabel ?? (codemode ? codemodeScriptPreview(codemode.code) : toolInputPreview(block.input, resultPatchPath, block.toolName)))}
+          <span title={previewTitle} style={{ color: "var(--text-dim)", fontFamily: "var(--font-mono)", fontSize: 11, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>
+            {previewText}
           </span>
           {codemodeCallCount > 0 && (
             <span style={{ fontSize: 11, color: "var(--text-dim)", flexShrink: 0, fontVariantNumeric: "tabular-nums" }}>

@@ -65,6 +65,7 @@ import { getTranscriptNotices, summarizeCacheMisses } from "@/lib/transcript-not
 import type { TranscriptNotice } from "@/lib/transcript-notices";
 import { TranscriptNoticeLines } from "@/components/TranscriptNotices";
 import { ProcessDetailsGroup } from "./ProcessDetailsGroup";
+import { collectProcessToolSteps, type ProcessToolStep } from "@/lib/process-tool-summary";
 import {
   captureScrollDistance,
   getNextVisibleCount,
@@ -1325,6 +1326,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       sessionId={session?.id}
       isNewSession={!session}
       isMobile={isMobile}
+      // 移动端顶栏只剩这一处能看出当前是哪个会话。
+      sessionTitle={session ? (session.name || (session.firstMessage !== "(no messages)" ? session.firstMessage : "") || t("i18n.newSession")).replace(/\s+/g, " ").slice(0, 120) : undefined}
       git={workspaceGit}
       worktrees={effectiveWorktrees}
       artifacts={sessionArtifacts}
@@ -1411,7 +1414,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       newSessionWorktrees={!session ? newSessionWorktrees : undefined}
       newSessionCwd={!session ? newSessionCwd : undefined}
       onNewSessionCwdChange={onNewSessionCwdChange}
-      leadingTopToolbar={composerLeadingToolbar}
+      // 移动端已有会话：顶栏已经写了项目与分支，输入框上方那排胶囊不再重复；输入框收成一行。
+      leadingTopToolbar={isMobile && session ? null : composerLeadingToolbar}
+      mobileCollapsibleControls={isMobile && Boolean(session)}
     />
   );
 
@@ -1741,7 +1746,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 pendingScrollRestore ? { entryId: pendingScrollRestore.anchorEntryId, token: pendingScrollRestore } : null,
               ];
               const revealTaskRange = (start: number, end: number) => taskReturnRevealToken(entryIds, start, end, taskRevealTargets);
-              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; visibleBlockOffset?: number; visibleBlockLimit?: number; hiddenProcessBlockCount?: number; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean; finalAnswer?: boolean; taskReturnExpanded?: boolean; onToggleTaskReturn?: () => void } = {}): ReactNode => {
+              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; visibleBlockOffset?: number; visibleBlockLimit?: number; hiddenProcessBlockCount?: number; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean; finalAnswer?: boolean; taskReturnExpanded?: boolean; onToggleTaskReturn?: () => void; showModelLine?: boolean; showFooter?: boolean; tightGap?: boolean } = {}): ReactNode => {
                 const msg = options.messageOverride ?? messages[idx];
                 if (msg.role === "custom" && msg.customType === SIDE_BOUNDARY_MESSAGE_TYPE) return <SideChatDivider key="side-chat-divider" />;
                 if (isHiddenCustomMessage(msg)) return null;
@@ -1795,6 +1800,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     taskReturnExpanded={options.taskReturnExpanded}
                     taskReturnRevealToken={revealTaskRange(idx, idx + 1)}
                     onToggleTaskReturn={options.onToggleTaskReturn}
+                    showModelLine={options.showModelLine}
+                    showFooter={options.showFooter}
+                    tightGap={options.tightGap}
                   />
                 );
                 const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices} /> : null;
@@ -1906,7 +1914,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   );
                   const renderAll = () => (
                     <>
-                      {Array.from({ length: end - processStart }, (_, offset) => renderMessage(processStart + offset))}
+                      {/* 运行中的过程详情：模型行与页脚只留在末尾的流式回复上。 */}
+                      {Array.from({ length: end - processStart }, (_, offset) => renderMessage(processStart + offset, { showModelLine: false, showFooter: false, tightGap: true }))}
                       {renderStreamingMessage()}
                     </>
                   );
@@ -1919,6 +1928,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                           attachRef: false,
                           keyPrefix: "live-process",
                           hiddenProcessBlockCount,
+                          showModelLine: false,
+                          showFooter: false,
+                          tightGap: true,
                         });
                       })}
                       {renderStreamingMessage(recentWindow.visibleOffsets[sources.length] ?? 0)}
@@ -1963,6 +1975,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       descriptors: ProcessDescriptor[];
                       messageCount: number;
                       toolCallCount: number;
+                      toolSteps: ProcessToolStep[];
                       refIdx: number | undefined;
                       reveal: boolean;
                       rangeStart: number;
@@ -1989,6 +2002,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 let bucketDescriptors: ProcessDescriptor[] = [];
                 let bucketMessageCount = 0;
                 let bucketToolCount = 0;
+                let bucketToolSteps: ProcessToolStep[] = [];
                 let bucketRefIdx: number | undefined;
                 let bucketReveal = false;
                 let bucketRangeStart = processStart;
@@ -2006,6 +2020,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     descriptors: bucketDescriptors,
                     messageCount: bucketMessageCount,
                     toolCallCount: bucketToolCount,
+                    toolSteps: bucketToolSteps,
                     refIdx: bucketRefIdx,
                     reveal: bucketReveal,
                     rangeStart: bucketRangeStart,
@@ -2014,6 +2029,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   bucketDescriptors = [];
                   bucketMessageCount = 0;
                   bucketToolCount = 0;
+                  bucketToolSteps = [];
                   bucketRefIdx = undefined;
                   bucketReveal = false;
                 };
@@ -2087,6 +2103,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       bucketRangeEnd = processIdx;
                       bucketRefIdx ??= visibleRefIndexByMessage.get(processIdx);
                       bucketToolCount += countToolCallBlocks(sliceBlocks);
+                      bucketToolSteps.push(...collectProcessToolSteps(sliceBlocks, toolResults));
                       bucketMessageCount += 1;
                       bucketReveal ||= Boolean(
                         pendingSearchScroll
@@ -2119,6 +2136,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   }
                 }
                 const hasExposedBodySegment = segments.some((seg) => seg.kind === "body");
+                // 没有最终回答（这一轮以工具调用或中止结束）时，最后一个正文段接替「模型行 + 页脚」。
+                const lastBodySegmentIdx = finalAnswerMessage ? -1 : segments.findLastIndex((seg) => seg.kind === "body");
 
                 let finalAnswerRendered = false;
                 const renderFinalAnswer = () => {
@@ -2133,6 +2152,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     // 没有过程详情时，本轮耗时显示在答复下方。
                     turnDurationMs: lastProcessSegmentIdx === -1 ? turnDurationMs : undefined,
                     recoverTruncation: end === messages.length && !isStreaming && !hasAssistantAnswer(finalAnswerMessage),
+                    // 最终回答是本轮唯一的「带模型行 + 页脚」的消息：模型名、时间和用量只在这里出现一次。
+                    showModelLine: true,
+                    showFooter: true,
                   }));
                 };
 
@@ -2154,6 +2176,11 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       visibleBlockLimit: seg.visibleBlockLimit,
                       showTimestamp: seg.showTimestamp,
                       withNotices: seg.withNotices,
+                      // 一轮只在「最后一段正文 / 最终回答」上保留模型行与页脚；
+                      // 中间的过程消息不画，卡与卡之间才不会夹着一行模型名。
+                      showModelLine: segIdx === lastBodySegmentIdx,
+                      showFooter: segIdx === lastBodySegmentIdx,
+                      tightGap: segIdx !== lastBodySegmentIdx,
                     }));
                     continue;
                   }
@@ -2163,7 +2190,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       return <TranscriptNoticeLines key={`process-notices-${seg.keySuffix}-${messageKeys[entry.index]}`} notices={entry.notices} />;
                     }
                     if (entry.kind === "plain") {
-                      return renderMessage(entry.index, { attachRef: false, keyPrefix: `process-${seg.keySuffix}` });
+                      // 过程详情（思考、工具调用）不画模型行与页脚：它们属于本轮，不属于每一条消息。
+                      return renderMessage(entry.index, { attachRef: false, keyPrefix: `process-${seg.keySuffix}`, showModelLine: false, showFooter: false, tightGap: true });
                     }
                     return renderMessage(entry.index, {
                       attachRef: false,
@@ -2173,6 +2201,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       visibleBlockLimit: entry.visibleBlockLimit,
                       showTimestamp: entry.showTimestamp,
                       withNotices: entry.withNotices,
+                      showModelLine: false,
+                      showFooter: false,
+                      tightGap: true,
                     });
                   });
 
@@ -2212,6 +2243,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                         <ProcessDetailsGroup
                           messageCount={seg.messageCount}
                           toolCallCount={seg.toolCallCount}
+                          toolSteps={seg.toolSteps}
                           durationMs={isLastProcessGroup ? turnDurationMs : undefined}
                           cacheMisses={processCacheMisses}
                           reveal={seg.reveal}

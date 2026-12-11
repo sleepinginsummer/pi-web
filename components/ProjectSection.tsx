@@ -11,6 +11,7 @@ import { SessionItem } from "./SessionItem";
 import { ProjectMark } from "./ProjectMark";
 import { orderTopPinnedProjects, type SessionPinColor } from "@/lib/sidebar-preference-state";
 import { useReorderDrag } from "@/hooks/useReorderDrag";
+import { sessionRowHeight } from "@/lib/session-row-metrics";
 
 interface ProjectSectionProps {
   project: {
@@ -145,20 +146,26 @@ function ProjectHeader({
     actions.onMove(source, project.path);
   };
 
+  // 项目头弱化：13px、折叠箭头 + 会话数；− / + 只在悬停时出现（触屏常驻，见 globals.css）。
+  // 吸顶：滚动时项目头停在列表顶部，知道自己在哪个项目里。
   return (
     <div
       ref={drag?.registerHitRef}
+      className="project-section-header"
       draggable={!project.isMobile}
       onDragStart={handleDragStart}
       onDragEnd={handleDragEnd}
       onDragOver={handleDragOver}
       onDrop={handleDrop}
       style={{
+        position: "sticky",
+        top: 0,
+        zIndex: 4,
         display: "flex",
         alignItems: "center",
-        minHeight: 34,
+        minHeight: 32,
         borderRadius: 6,
-        background: "transparent",
+        background: "var(--bg)",
         cursor: project.isMobile ? "default" : "grab",
       }}
     >
@@ -170,11 +177,11 @@ function ProjectHeader({
         style={{
           display: "flex",
           alignItems: "center",
-          gap: 7,
+          gap: 6,
           flex: 1,
           minWidth: 0,
-          height: 34,
-          padding: "0 4px 0 7px",
+          height: 32,
+          padding: "0 4px 0 4px",
           border: 0,
           background: "transparent",
           color: "var(--text-muted)",
@@ -182,33 +189,42 @@ function ProjectHeader({
           textAlign: "left",
         }}
       >
+        <ChevronRight
+          size={12}
+          strokeWidth={2.2}
+          aria-hidden="true"
+          style={{ flexShrink: 0, color: "var(--text-dim)", transform: project.collapsed ? "none" : "rotate(90deg)", transition: "transform 120ms ease" }}
+        />
         <ProjectIcon key={project.path} path={project.path} collapsed={project.collapsed} />
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13, fontWeight: 600 }}>{project.name}</span>
+        <span data-project-name style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 13, fontWeight: 600, color: "var(--text)" }}>{project.name}</span>
+        <span data-project-session-count style={{ flexShrink: 0, color: "var(--text-dim)", fontSize: 11, fontWeight: 500 }}>{project.sessions.length}</span>
         {project.activity}
       </button>
-      <button
-        type="button"
-        onClick={actions.onRemove}
-        title={labels.remove}
-        aria-label={labels.remove}
-        style={{ width: 28, height: 28, padding: 0, display: "flex", alignItems: "center", justifyContent: "center", border: 0, borderRadius: 5, background: "transparent", color: "var(--text-dim)", cursor: "pointer", flexShrink: 0 }}
-      >
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-          <line x1="2" y1="6" x2="10" y2="6" />
-        </svg>
-      </button>
-      <button
-        type="button"
-        onClick={actions.onNewSession}
-        title={labels.newSession}
-        aria-label={labels.newSession}
-        style={{ width: 28, height: 28, padding: 0, marginRight: 3, display: "flex", alignItems: "center", justifyContent: "center", border: 0, borderRadius: 5, background: "transparent", color: "var(--text-dim)", cursor: "pointer", flexShrink: 0 }}
-      >
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-          <line x1="6" y1="1" x2="6" y2="11" />
-          <line x1="1" y1="6" x2="11" y2="6" />
-        </svg>
-      </button>
+      <span className="project-section-header-ops" style={{ display: "flex", alignItems: "center", flexShrink: 0 }}>
+        <button
+          type="button"
+          onClick={actions.onRemove}
+          title={labels.remove}
+          aria-label={labels.remove}
+          style={{ width: 26, height: 26, padding: 0, display: "flex", alignItems: "center", justifyContent: "center", border: 0, borderRadius: 5, background: "transparent", color: "var(--text-dim)", cursor: "pointer", flexShrink: 0 }}
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+            <line x1="2" y1="6" x2="10" y2="6" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          onClick={actions.onNewSession}
+          title={labels.newSession}
+          aria-label={labels.newSession}
+          style={{ width: 26, height: 26, padding: 0, marginRight: 3, display: "flex", alignItems: "center", justifyContent: "center", border: 0, borderRadius: 5, background: "transparent", color: "var(--text-dim)", cursor: "pointer", flexShrink: 0 }}
+        >
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+            <line x1="6" y1="1" x2="6" y2="11" />
+            <line x1="1" y1="6" x2="11" y2="6" />
+          </svg>
+        </button>
+      </span>
     </div>
   );
 }
@@ -564,7 +580,6 @@ export interface SessionTreeSharedProps {
 }
 
 
-const SESSION_TREE_ROW_HEIGHT = 54;
 const SESSION_TREE_OVERSCAN = 6;
 
 interface FlatSessionTreeRow {
@@ -609,6 +624,7 @@ function VirtualizedSessionTree({
   layoutVersion?: ReadonlySet<string>;
 }) {
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  const SESSION_TREE_ROW_HEIGHT = sessionRowHeight(treeProps.isMobile);
   const rows = useMemo(() => flattenSessionTree(tree, collapsedIds), [collapsedIds, tree]);
   const rowIds = useMemo(() => rows.map((row) => row.node.session.id), [rows]);
   const wrapperRef = useRef<HTMLDivElement>(null);
@@ -649,7 +665,7 @@ function VirtualizedSessionTree({
       scroll.removeEventListener("scroll", update);
       resizeObserver.disconnect();
     };
-  }, [rows, treeProps.selectedSessionId, layoutVersion]);
+  }, [rows, treeProps.selectedSessionId, layoutVersion, SESSION_TREE_ROW_HEIGHT]);
 
   const mountedRows = useMemo(() => {
     const visible = rows.slice(range.start, range.end).map((row, offset) => ({ row, index: range.start + offset }));
@@ -687,7 +703,7 @@ function VirtualizedSessionTree({
     const top = Math.max(0, targetTop - (scroll.clientHeight - SESSION_TREE_ROW_HEIGHT) / 2);
     scroll.scrollTo({ top, behavior: "auto" });
     handledLocateRevisionRef.current = request.revision;
-  }, [handledLocateRevisionRef, rows, tree, treeProps.locateSessionRequest]);
+  }, [SESSION_TREE_ROW_HEIGHT, handledLocateRevisionRef, rows, tree, treeProps.locateSessionRequest]);
 
   return (
     <div
@@ -780,7 +796,7 @@ function SessionTreeRow({
         const sourceId = event.dataTransfer.getData("text/plain");
         if (sourceId) onMoveSession(sourceId, node.session.id);
       }}
-      style={{ position: "relative", height: SESSION_TREE_ROW_HEIGHT, cursor: "grab" }}
+      style={{ position: "relative", height: sessionRowHeight(isMobile), cursor: "grab" }}
     >
       {depth > 0 && <div style={{ position: "absolute", left: depth * 12 + 6, top: 0, bottom: 0, width: 1, background: "var(--border)", pointerEvents: "none" }} />}
       <SessionItem

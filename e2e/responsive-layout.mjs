@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import "../public/sse-broker-core.js";
 import { newContext } from "./browser-context.mjs";
+import { checkFooterLayout } from "./footer-layout.mjs";
 
 export const layoutViewports = [
   { width: 320, height: 568 },
@@ -371,6 +372,7 @@ async function checkResizeAndKeyboard(page, tag) {
     await setKeyboard(page, false);
     await input.fill("");
   }
+  await openComposerControls(page);
   await page.locator('.chat-input-shell button[title="Change model"]').click();
   const models = page.getByRole("listbox");
   const filter = models.getByRole("textbox", { name: "Filter models…", exact: true });
@@ -383,6 +385,12 @@ async function checkResizeAndKeyboard(page, tag) {
   } finally {
     await setKeyboard(page, false);
   }
+}
+
+// 移动端已有会话的输入框收成一行：附件/模型/思考强度那一排要先点 + 展开。
+async function openComposerControls(page) {
+  const toggle = page.locator('.composer-controls-toggle[aria-expanded="false"]');
+  if (await toggle.isVisible()) await toggle.click();
 }
 
 async function stopAgent(page) {
@@ -473,6 +481,7 @@ async function checkDialogs(page, tag, artifacts) {
   await checkPopup(page, history, `${tag} 历史草稿`);
   await input.press("Escape");
   await history.waitFor({ state: "hidden" });
+  await openComposerControls(page);
   const beforePicker = await checkComposer(page, `${tag} 模型菜单前`);
   await page.locator('.chat-input-shell button[title="Change model"]').click();
   const models = page.getByRole("listbox");
@@ -618,6 +627,8 @@ export async function checkResponsiveLayout(browser, { base, agentDir, project, 
           return snapshot.alive && !snapshot.busy;
         }, sessionId, { polling: 100 });
         await page.waitForFunction(() => !document.querySelector(".chat-input-textarea")?.placeholder.includes("Steer"));
+        // 页脚在 320px 最窄：时间不能被聊天区的 overflow-x: hidden 裁掉。
+        if (viewport.width === 320) await checkFooterLayout(page);
         await checkViewportFallback(page, tag);
         await checkTypingAndSlash(page, tag);
         await checkResizeAndKeyboard(page, tag);

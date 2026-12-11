@@ -39,8 +39,9 @@ export function ToolTiming({ startedAt, durationMs, elapsedMs, running, clock }:
     : durationMs;
   return (
     <span data-tool-timing="" style={{ fontSize: 11, color: "var(--text-dim)", flexShrink: 0, marginLeft: "auto", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
-      <time dateTime={start === undefined ? undefined : new Date(start).toISOString()}>{formatToolStartedAt(start)}</time>
-      {" · "}{elapsed === undefined ? "—" : formatToolDuration(elapsed)}
+      {/* 开始时刻在折叠工具行里只在悬停/聚焦时出现（globals.css 的 .tool-call-row 规则），耗时常驻。 */}
+      <span data-tool-clock=""><time dateTime={start === undefined ? undefined : new Date(start).toISOString()}>{formatToolStartedAt(start)}</time>{" · "}</span>
+      {elapsed === undefined ? "—" : formatToolDuration(elapsed)}
     </span>
   );
 }

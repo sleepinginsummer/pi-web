@@ -3474,6 +3474,46 @@ span.token.table {
   line-height: 28px;
 }
 .workspace-hud-toolbar-branch::-webkit-scrollbar { display: none; }
+/* 移动端顶栏的会话标题：两行，上面是标题（点开工作区卡片），下面是「项目 · ⎇ 分支」。 */
+.workspace-hud-toolbar-titled {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  padding: 0 4px;
+}
+.workspace-hud-toolbar-titled .workspace-hud-toolbar-trigger {
+  position: relative;
+  justify-content: flex-start;
+  min-width: 0;
+  height: 20px;
+  padding: 0;
+  border-radius: 4px;
+  background: transparent;
+}
+.workspace-hud-toolbar-session-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.workspace-hud-toolbar-titled .workspace-hud-toolbar-git {
+  flex: 0 0 auto;
+  height: 16px;
+  padding: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.workspace-hud-toolbar-titled .workspace-hud-toolbar-branch { line-height: 16px; }
+.workspace-hud-toolbar-project {
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .app-top-bar-shell[data-mobile-toolbar="true"] > .app-top-bar { overflow: visible; }
 .workspace-hud-toolbar > .workspace-hud-card {
   position: absolute;
@@ -4297,7 +4337,8 @@ span.token.table {
     top: 0;
     left: 0;
     bottom: 0;
-    width: 280px;
+    /* 抽屉占屏宽 85%（最多 340px），右侧留一条遮罩可点关闭；标题不再被截得很短。 */
+    width: min(85vw, 340px);
     max-width: 85vw;
     transition: transform 0.25s ease, box-shadow 0.25s ease;
   }
@@ -4408,6 +4449,11 @@ span.token.table {
      Its own rule, so a browser without :has() drops only this one. */
   html[data-keyboard-open] .chat-input-controls:not(:has(.model-selector [role="listbox"])) {
     display: none !important;
+  }
+  /* 一行输入框里用户显式点了 + 展开：这一排是他刚要的，键盘开着也照常显示。
+     选择器比上一条多两个类，所以同为 !important 时它胜出。 */
+  html[data-keyboard-open] .chat-input-shell .composer-card .chat-input-controls.is-user-expanded {
+    display: grid !important;
   }
   html[data-keyboard-open] .chat-content {
     padding-bottom: 0 !important;
@@ -5090,6 +5136,39 @@ span.token.table {
   bottom: 5px;
   pointer-events: auto;
   max-width: calc(100% - 156px);
+}
+
+/* 浮动工具条压在正文上：底部一层渐隐遮罩，滚到输入框上方的正文淡出，胶囊去掉描边与投影。
+ * 遮罩不接收指针，下面的正文仍可选中、链接仍可点。 */
+.composer-top-row--floating::before {
+  content: "";
+  position: absolute;
+  left: -16px;
+  right: -16px;
+  bottom: -2px;
+  height: 44px;
+  background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 0%, transparent), var(--bg) 72%);
+  pointer-events: none;
+}
+
+.composer-top-row--floating > .composer-top-utils {
+  border-color: transparent;
+  background: transparent;
+}
+
+.composer-top-row--floating .composer-context-pill {
+  border-color: transparent;
+  background: transparent;
+}
+
+.composer-top-row--floating .workspace-hud-pill-btn {
+  border-color: transparent;
+  box-shadow: none;
+  background: transparent;
+}
+
+.composer-top-row--floating .workspace-hud-pill-btn:hover {
+  background: var(--bg-hover);
 }
 
 /* 预设角色使用原生模态顶层，手机上独占可视区域，不受侧栏滑入动画裁切。 */
@@ -6079,21 +6158,21 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   margin-top: 2px;
 }
 
-/* 任务返回的消息在信息流里的一行（components/TaskReturnRow.tsx）。 */
+/* 任务返回的消息在信息流里的一张卡片（components/TaskReturnRow.tsx），外观跟工具卡一致：
+ * 成功绿框、失败红框、进行中/已停止/已中断中性框，状态点与右侧耗时由组件内联。 */
 .task-return-row { background: transparent; }
-.task-return-icon { color: var(--text-dim); }
 
 /* 手机把结果放到下一行，长耗时与日期不能挤掉任务名称。 */
 @media (max-width: 600px) {
   .task-return-row { flex-wrap: wrap; }
-  .task-return-row .task-return-name { flex-basis: calc(100% - 110px); }
-  .task-return-row .task-return-outcome { width: 100%; padding-left: 23px; font-size: 11px; white-space: normal !important; }
+  .task-return-row .task-return-name { flex-basis: calc(100% - 120px); }
+  .task-return-row .task-return-outcome { width: 100%; padding-left: 14px; font-size: 11px; white-space: normal !important; }
 }
 .task-return-row:hover {
   background: var(--bg-subtle);
 }
 
-.task-return-row[aria-expanded="true"] .task-return-icon {
+.task-return-row[aria-expanded="true"] .task-return-kind {
   color: var(--accent);
 }
 
@@ -6138,15 +6217,107 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   background: var(--bg-subtle);
 }
 
-/* 用量脚注：时间常驻，token 与费用数字悬停或聚焦这条回复时才出现；触屏没有 hover，照常显示。 */
+/* 过程折叠行上的工具分布（components/ProcessDetailsGroup.tsx）：bash ×8 · read ×1 · 失败 1，
+ * 下面一条按耗时着色的时间条。窄屏放不下时 chips 换到第二行。 */
+.process-details-summary {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.process-tool-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.process-tool-chip {
+  padding: 0 6px;
+  border-radius: 9px;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.process-tool-chip b {
+  margin-right: 2px;
+  font-weight: 600;
+}
+
+.process-tool-chip.is-failed {
+  color: #ef4444;
+}
+
+.process-tool-timeline {
+  display: flex;
+  gap: 1px;
+  max-width: 640px;
+  height: 4px;
+  margin: 4px 0 0 20px;
+  overflow: hidden;
+  border-radius: 2px;
+}
+
+.process-tool-timeline > span {
+  flex-basis: 0;
+  min-width: 2px;
+  opacity: 0.85;
+}
+
+/* 步骤多（ProcessDetailsGroup 按数量加 is-dense）时去掉段间距和最小宽度：
+ * 否则 120 步至少要 359px，超出部分被 overflow 裁掉，末尾的失败段会看不见、比例也失真。 */
+.process-tool-timeline.is-dense {
+  gap: 0;
+}
+
+.process-tool-timeline.is-dense > span {
+  min-width: 0;
+}
+
+@media (max-width: 640px) {
+  .process-tool-chips {
+    flex-basis: 100%;
+    padding-left: 20px;
+  }
+}
+
+/* 折叠工具行的开始时刻（08:48:24）只在悬停/聚焦时出现，耗时常驻，给命令预览多留字符。
+ * 触屏没有悬停：时刻在展开卡片里看。 */
+.tool-call-row [data-tool-clock] {
+  display: none;
+}
+
 @media (hover: hover) {
-  .assistant-message .usage-numbers {
+  .tool-call-row:hover [data-tool-clock],
+  .tool-call-row:focus-within [data-tool-clock] {
+    display: inline;
+  }
+}
+
+/* 用量脚注：时间常驻右下角，模型名、token 与费用数字悬停或聚焦这条回复时才出现；
+ * 触屏没有 hover：页脚只留时间（和点一下才出现的复制/新会话），模型名与用量在长按的操作表里。 */
+@media (hover: none) {
+  /* 元素自带内联 display:flex，这里必须 !important 才盖得住。 */
+  .assistant-message .usage-numbers,
+  .assistant-message .model-name {
+    display: none !important;
+  }
+}
+
+@media (hover: hover) {
+  .assistant-message .usage-numbers,
+  .assistant-message .model-name {
     opacity: 0;
     transition: opacity 0.12s ease;
   }
 
   .assistant-message:hover .usage-numbers,
-  .assistant-message:focus-within .usage-numbers {
+  .assistant-message:hover .model-name,
+  .assistant-message:focus-within .usage-numbers,
+  .assistant-message:focus-within .model-name {
     opacity: 1;
   }
 }
@@ -6293,8 +6464,22 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
 }
 
 .sidebar-rail.is-horizontal .sidebar-rail-item {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 44px;
+  justify-content: center;
   padding: 5px 0 4px;
   border-radius: 8px;
+}
+
+/* 横向标签：选中只留底部蓝条，不画白卡。 */
+.sidebar-rail.is-horizontal .sidebar-rail-item.is-active {
+  background: transparent;
+  box-shadow: none;
+}
+
+.sidebar-rail.is-horizontal .sidebar-rail-label {
+  font-size: 11px;
 }
 
 .sidebar-rail.is-horizontal .sidebar-rail-item.is-active::before {
@@ -6304,8 +6489,8 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
 .sidebar-rail.is-horizontal .sidebar-rail-item.is-active::after {
   content: "";
   position: absolute;
-  left: 22%;
-  right: 22%;
+  left: 30%;
+  right: 30%;
   bottom: -1px;
   height: 2px;
   border-radius: 2px 2px 0 0;
@@ -6323,7 +6508,7 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   letter-spacing: 0.01em;
 }
 
-/* 三个角标互不重叠：红点（未读）右上、黄点（ask）右下、蓝圈（运行中）左下 */
+/* 三个角标互不重叠：红点（未读）右上、黄点（ask）右下、蓝圈（运行中）左上 */
 .sidebar-rail-badge {
   position: absolute;
   min-width: 14px;
@@ -6353,7 +6538,7 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
 
 .sidebar-rail-run {
   position: absolute;
-  bottom: -7px;
+  top: -7px;
   left: -7px;
   width: 9px;
   height: 9px;
@@ -6382,6 +6567,7 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
 }
 
 .sidebar-rail.is-horizontal .sidebar-rail-tools {
+  flex: none;
   flex-direction: row;
   width: auto;
   gap: 2px;
@@ -6629,4 +6815,81 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   font-size: 11.5px;
   color: var(--text-dim);
   text-align: center;
+}
+
+/* 侧栏会话行的悬停小按钮（components/SessionItem.tsx）：无框，悬停才有底色。 */
+.session-row-action:hover,
+.session-row-action:focus-visible,
+.session-row-action[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--text) 8%, transparent) !important;
+}
+
+/* 项目头的 − / + 只在悬停或键盘聚焦时出现；触屏没有悬停，常驻。 */
+@media (hover: hover) {
+  .project-section-header .project-section-header-ops {
+    opacity: 0;
+    transition: opacity 0.12s ease;
+  }
+
+  .project-section-header:hover .project-section-header-ops,
+  .project-section-header:focus-within .project-section-header-ops {
+    opacity: 1;
+  }
+}
+@media (max-width: 360px) { .workspace-hud-toolbar-titled .workspace-hud-toolbar-git > .workspace-hud-toolbar-project { display: inline; } }
+
+/* 移动端一行输入框（components/ChatInput.tsx 的 mobileCollapsibleControls）：
+ * 左侧 + 展开附件/模型/思考强度那一排，框下一行小字：模型 · 思考强度、上下文用量、更多。 */
+.composer-controls-toggle {
+  flex-shrink: 0;
+  align-self: flex-end;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.composer-controls-toggle[aria-expanded="true"] {
+  background: var(--bg-selected);
+  color: var(--accent);
+}
+
+.composer-mobile-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 30px;
+  margin: 2px 4px 0;
+  color: var(--text-dim);
+  font-size: 11.5px;
+}
+
+.composer-mobile-meta-model {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 2px;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+@media (max-width: 640px) {
+  html[data-keyboard-open] .composer-mobile-meta {
+    display: none !important;
+  }
 }

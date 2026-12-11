@@ -2,11 +2,17 @@
 
 import { useRef, useState, type ReactNode } from "react";
 import { formatTurnDuration } from "@/lib/turn-duration";
+import { formatToolDuration } from "@/lib/tool-timing";
+import { countProcessTools, processToolColor, processToolWeights, type ProcessToolStep } from "@/lib/process-tool-summary";
 import type { CacheMissSummary } from "@/lib/transcript-notices";
 import { cacheMissSummaryText, TRANSCRIPT_NOTICE_WARNING_COLOR } from "./TranscriptNotices";
 
 // 主会话与回收站共用过程折叠样式和交互。
-export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, cacheMisses, defaultExpanded = false, reveal = false, renderRecent, renderChildren, t }: { messageCount: number; toolCallCount: number; durationMs?: number; cacheMisses?: CacheMissSummary; defaultExpanded?: boolean; reveal?: boolean; renderRecent?: () => ReactNode; renderChildren: () => ReactNode; t: (key: string, params?: Record<string, string | number>) => string }) {
+// 超过这么多步，时间条按 2px 最小宽度 + 1px 间距会超出最窄的容器（约 300px），改成紧凑画法。
+export const PROCESS_TIMELINE_DENSE_STEPS = 60;
+
+// `toolSteps`：这一段的工具调用（按发生顺序），折叠行据此列出工具分布和耗时条；不传时只有文字摘要（回收站）。
+export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, cacheMisses, toolSteps, defaultExpanded = false, reveal = false, renderRecent, renderChildren, t }: { messageCount: number; toolCallCount: number; durationMs?: number; cacheMisses?: CacheMissSummary; toolSteps?: ProcessToolStep[]; defaultExpanded?: boolean; reveal?: boolean; renderRecent?: () => ReactNode; renderChildren: () => ReactNode; t: (key: string, params?: Record<string, string | number>) => string }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const containerRef = useRef<HTMLDivElement>(null);
   const contentVisible = expanded || reveal;
@@ -23,13 +29,23 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
   if (durationMs !== undefined) parts.push(t("chat.turnDuration", { time: formatTurnDuration(durationMs) }));
   // Folded, the cache misses inside are added up here (#1265); open, each shows under its step.
   const cacheMissText = cacheMisses && !(expanded || reveal) ? cacheMissSummaryText(t, cacheMisses) : undefined;
+  const toolCounts = toolSteps && toolSteps.length > 0 ? countProcessTools(toolSteps) : null;
+  const toolCountText = toolCounts
+    ? [
+      ...toolCounts.chips.map((chip) => `${chip.name} ×${chip.count}`),
+      ...(toolCounts.otherKinds > 0 ? [`+${toolCounts.otherKinds}`] : []),
+      ...(toolCounts.failed > 0 ? [t("chat.processToolsFailed", { count: toolCounts.failed })] : []),
+    ]
+    : [];
+  const weights = toolSteps && toolSteps.length >= 2 ? processToolWeights(toolSteps) : null;
 
   return (
     <div ref={containerRef} style={{ marginBottom: 14 }}>
       <button
         type="button"
         aria-expanded={contentVisible}
-        aria-label={[t("chat.processDetails"), ...parts, ...(cacheMissText ? [cacheMissText] : [])].join(" · ")}
+        className="process-details-summary"
+        aria-label={[t("chat.processDetails"), ...parts, ...toolCountText, ...(cacheMissText ? [cacheMissText] : [])].join(" · ")}
         onClick={() => setExpanded((v) => !v)}
         style={{
           display: "flex",
@@ -55,7 +71,29 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
           {parts.join(" · ")}
           {cacheMissText && <span style={{ color: TRANSCRIPT_NOTICE_WARNING_COLOR }}>{` · ${cacheMissText}`}</span>}
         </span>
+        {toolCounts && (
+          <span className="process-tool-chips" aria-hidden="true">
+            {toolCounts.chips.map((chip) => (
+              <span key={chip.name} className="process-tool-chip">
+                <b style={{ color: processToolColor(chip.name) }}>{chip.name}</b>×{chip.count}
+              </span>
+            ))}
+            {toolCounts.otherKinds > 0 && <span className="process-tool-chip">+{toolCounts.otherKinds}</span>}
+            {toolCounts.failed > 0 && <span className="process-tool-chip is-failed">{t("chat.processToolsFailed", { count: toolCounts.failed })}</span>}
+          </span>
+        )}
       </button>
+      {weights && toolSteps && (
+        <div className={toolSteps.length > PROCESS_TIMELINE_DENSE_STEPS ? "process-tool-timeline is-dense" : "process-tool-timeline"} aria-hidden="true">
+          {toolSteps.map((step, index) => (
+            <span
+              key={index}
+              title={`${step.name}${step.durationMs === undefined ? "" : ` ${formatToolDuration(step.durationMs)}`}`}
+              style={{ flexGrow: weights[index], background: processToolColor(step.name, step.failed) }}
+            />
+          ))}
+        </div>
+      )}
       {/* 折叠时也可以先亮出最新几条（当前轮用），点开才是全部。 */}
       {contentVisible ? (
         <div className={expanded ? "collapse-rail-layout" : undefined} style={{ marginTop: 8 }}>

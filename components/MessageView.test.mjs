@@ -33,13 +33,38 @@ function renderMessage(message, props = {}) {
   );
 }
 
-test("助手时间独立于悬停用量容器；数字仍保留在 DOM 以便查看与复制", () => {
+test("模型名悬停才出现，时间常驻在页脚右下角", () => {
   const timestamp = Date.now();
-  const html = renderMessage({ role: "assistant", timestamp, content: [{ type: "text", text: "done" }], usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } }, { showTimestamp: true });
+  const html = renderMessage({ role: "assistant", provider: "openai", model: "gpt-test", timestamp, content: [{ type: "text", text: "done" }], usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } }, { showTimestamp: true });
   assert.match(html, /class="usage-numbers"/);
   assert.match(html, /1\.2k/);
+  // 模型名不再单独占一行：它挪到页脚，由 CSS 在悬停/聚焦时显现。
+  assert.doesNotMatch(html, /data-model-line/);
+  assert.match(html, /class="model-name"/);
+  assert.match(html, /openai\/gpt-test/);
+  assert.ok(html.indexOf('class="model-name"') > html.indexOf("done"), "模型名在回答下方，和用量同一行");
+  // 时间固定在页脚最右，排在动作后面。
   assert.match(html, /class="message-time"/);
-  assert.ok(html.indexOf('class="message-time"') > html.indexOf('data-message-actions'), "时间在用量容器与动作之后，独立常驻");
+  assert.ok(html.indexOf('class="message-time"') > html.indexOf('data-message-actions'), "时间排在页脚最右");
+  assert.match(html, /margin-left:auto/);
+  // 窄屏（320–390px）放不下整行时页脚可以换行，时间不参与收缩：被 overflow-x:hidden 裁掉的正是它。
+  assert.match(html, /display:flex;flex-wrap:wrap[^"]*margin-top:4px/, "页脚行允许换行");
+  assert.match(html, /class="usage-numbers" style="display:flex;flex-wrap:wrap/, "用量数字可换行，才能收缩");
+  assert.match(html, /class="message-time" style="[^"]*flex-shrink:0/, "时间不收缩");
+});
+
+test("同轮后续消息可以不画模型行与页脚，间距收紧到 8px", () => {
+  const message = { role: "assistant", provider: "openai", model: "gpt-test", content: [{ type: "text", text: "接着做" }], usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } };
+  const full = renderMessage(message);
+  assert.match(full, /class="model-name"/);
+  assert.match(full, /data-message-actions/);
+
+  const quiet = renderMessage(message, { showModelLine: false, showFooter: false, tightGap: true });
+  assert.doesNotMatch(quiet, /class="model-name"/, "过程消息不重复画模型名");
+  assert.doesNotMatch(quiet, /data-message-actions/, "页脚只在回合末尾出现");
+  assert.doesNotMatch(quiet, /usage-numbers/, "用量跟着页脚一起移到回合末尾");
+  assert.match(quiet, /margin-bottom:8px/, "同轮相邻消息之间是 8px");
+  assert.doesNotMatch(full, /margin-bottom:8px/);
 });
 
 test("后台命令与 review 默认显示事件条，外部展开时才渲染原始报告", () => {
@@ -135,6 +160,31 @@ test("previews the first thinking line and reveals the full text with the saved 
   }
 });
 
+test("运行中的思考在框内限高滚动，不再只露一行预览", () => {
+  const previousWindow = globalThis.window;
+  globalThis.window = { localStorage: { getItem: () => "false" } };
+  try {
+    const html = renderToStaticMarkup(React.createElement(
+      I18nProvider,
+      null,
+      React.createElement(ThinkingBlock, {
+        block: { type: "thinking", thinking: "第一行推理\n第二行推理\n第三行推理" },
+        blockIndex: 0,
+        streaming: true,
+        duration: 5,
+      }),
+    ));
+    assert.match(html, /data-streaming="true"/);
+    assert.match(html, /max-height:calc\(1\.5em \* 8\)/, "运行中限高 8 行，多的在框内滚动");
+    assert.match(html, /overflow-y:auto/);
+    assert.match(html, /第三行推理/, "折叠时也显示正文，不再只剩一行省略预览");
+    assert.match(html, /aria-expanded="false"/);
+    assert.match(html, /5s/);
+  } finally {
+    if (previousWindow === undefined) delete globalThis.window;
+    else globalThis.window = previousWindow;
+  }
+});
 test("renders long expanded thinking in pieces and short thinking as one text node (#1196)", () => {
   const previousWindow = globalThis.window;
   globalThis.window = { localStorage: { getItem: () => "true" } };
@@ -344,10 +394,10 @@ test("工具时间显示开始时刻与 SDK 耗时，短操作不隐藏，缺失
   const header = (result) => renderMessage(message, { toolResults: new Map([[block.toolCallId, result]]) });
   const result = { role: "toolResult", toolCallId: block.toolCallId, toolName: "bash", content: [], isError: false };
   // pi 1.1 records the execution itself; the timestamps would count the model's 4 s of generation too.
-  assert.match(header({ ...result, timestamp: 1_006_400, durationMs: 2_400 }), / · 2\.4s</);
+  assert.match(header({ ...result, timestamp: 1_006_400, durationMs: 2_400 }), / · <\/span>2\.4s</);
   // 旧结果没有执行计时时，不拿模型请求的时间冒充工具耗时。
-  assert.match(header({ ...result, timestamp: 1_006_400 }), /—<\/time> · —</);
-  assert.match(header({ ...result, timestamp: 1_006_400, durationMs: 40 }), / · 0\.0s</);
+  assert.match(header({ ...result, timestamp: 1_006_400 }), /—<\/time> · <\/span>—</);
+  assert.match(header({ ...result, timestamp: 1_006_400, durationMs: 40 }), / · <\/span>0\.0s</);
 
   assert.equal(formatToolDuration(400), "0.4s");
   assert.equal(formatToolDuration(59_940), "59.9s");
@@ -1030,10 +1080,10 @@ test("工具时间显示开始时刻与 SDK 耗时，短操作不隐藏，缺失
   const header = (result) => renderMessage(message, { toolResults: new Map([[block.toolCallId, result]]) });
   const result = { role: "toolResult", toolCallId: block.toolCallId, toolName: "bash", content: [], isError: false };
   // pi 1.1 records the execution itself; the timestamps would count the model's 4 s of generation too.
-  assert.match(header({ ...result, timestamp: 1_006_400, durationMs: 2_400 }), / · 2\.4s</);
+  assert.match(header({ ...result, timestamp: 1_006_400, durationMs: 2_400 }), / · <\/span>2\.4s</);
   // 旧结果没有执行计时时，不拿模型请求的时间冒充工具耗时。
-  assert.match(header({ ...result, timestamp: 1_006_400 }), /—<\/time> · —</);
-  assert.match(header({ ...result, timestamp: 1_006_400, durationMs: 40 }), / · 0\.0s</);
+  assert.match(header({ ...result, timestamp: 1_006_400 }), /—<\/time> · <\/span>—</);
+  assert.match(header({ ...result, timestamp: 1_006_400, durationMs: 40 }), / · <\/span>0\.0s</);
 
   assert.equal(formatToolDuration(400), "0.4s");
   assert.equal(formatToolDuration(59_940), "59.9s");

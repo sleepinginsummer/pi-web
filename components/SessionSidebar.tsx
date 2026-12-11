@@ -35,10 +35,11 @@ import { loadSidebarRailView, saveSidebarRailView } from "@/lib/sidebar-rail-vie
 import type { TeamSummary } from "@/lib/team-types";
 import { usePolledJson } from "@/hooks/usePolledJson";
 import { ensureProviderIconSpriteLoaded } from "@/lib/provider-icon-sprite";
+import { SESSION_ROW_HEIGHT } from "@/lib/session-row-metrics";
 
 // Fixed row height for the session list. SessionItem renders at exactly this
 // height, so the list can be windowed (only the visible slice is mounted).
-const SESSION_LIST_ITEM_HEIGHT = 54;
+const SESSION_LIST_ITEM_HEIGHT = SESSION_ROW_HEIGHT;
 
 interface FileManagerAvailability {
   supported: boolean;

@@ -51,6 +51,11 @@ export interface WorkspaceHudProps {
   sessionId?: string | null;
   isNewSession: boolean;
   isMobile?: boolean;
+  /**
+   * 移动端顶栏显示的会话标题。给了就把入口改成两行：标题 + 「项目 · 分支」，
+   * 否则（新会话）仍是「工作区」按钮 + 分支。
+   */
+  sessionTitle?: string;
   git: WorkspaceGitState;
   worktrees: WorktreeInfo[];
   artifacts: SessionArtifact[];
@@ -111,6 +116,7 @@ export const WorkspaceHud = memo(function WorkspaceHud({
   sessionId,
   isNewSession,
   isMobile = false,
+  sessionTitle,
   git,
   worktrees,
   artifacts,
@@ -588,7 +594,34 @@ export const WorkspaceHud = memo(function WorkspaceHud({
   return (
     <>
       <div ref={hudRef} className={isMobile ? "workspace-hud-toolbar" : `workspace-hud-anchor${isExpandedCard ? " is-expanded" : ""}`}>
-        {isMobile && (
+        {isMobile && sessionTitle ? (
+          <div className="workspace-hud-toolbar-titled">
+            <button
+              ref={toolbarButtonRef}
+              type="button"
+              className="workspace-hud-toolbar-trigger"
+              aria-expanded={mobileOpen}
+              aria-controls={mobileOpen ? mobilePanelId : undefined}
+              aria-label={`${t("workspaceHud.button")}: ${sessionTitle}`}
+              title={t(mobileOpen ? "workspaceHud.collapseCard" : "workspaceHud.expandCard")}
+              onClick={handleToggleCard}
+            >
+              <span className="workspace-hud-toolbar-session-title">{sessionTitle}</span>
+              {hasAnyActiveIndicator && <span className="workspace-hud-dot" aria-hidden="true" />}
+            </button>
+            <div className="workspace-hud-toolbar-git">
+              <span className="workspace-hud-toolbar-project">{projectName}</span>
+              {isGit && currentBranch && (
+                <>
+                  <span aria-hidden="true">· ⎇</span>
+                  <div className="workspace-hud-toolbar-branch" tabIndex={0} title={currentBranch} aria-label={`${t("workspaceHud.gitBranch")}: ${currentBranch}`}>
+                    {currentBranch}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        ) : isMobile && (
           <>
             <button
               ref={toolbarButtonRef}

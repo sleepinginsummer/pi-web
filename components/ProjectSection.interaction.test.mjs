@@ -180,8 +180,10 @@ test("重命名期间输入框不继承会话拖拽，退出后恢复拖拽", ()
     const row = container.querySelector("[data-session-row]");
     assert.ok(row);
     assert.equal(row.parentElement.getAttribute("draggable"), "true");
+    // 桌面改名收进 ⋯ 菜单：悬停 → ⋯ → 重命名。
     fireEvent.mouseEnter(row);
-    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
     const input = row.querySelector("input");
     assert.ok(input);
     assert.equal(input.closest('[draggable="true"]'), null);
@@ -338,7 +340,7 @@ test("PinnedSessionsSection 按项目合并分组，组头展示目录名和会�
 
   // 目录信息只由组头给出，行内不再重复项目名。
   assert.deepEqual([...container.querySelectorAll("[data-session-project]")], []);
-  assert.deepEqual([...container.querySelectorAll("[data-session-row] div[title]")].map((el) => el.textContent), ["Second Pinned", "First Pinned", "Third Pinned"]);
+  assert.deepEqual([...container.querySelectorAll("[data-session-row] [data-session-title]")].map((el) => el.textContent), ["Second Pinned", "First Pinned", "Third Pinned"]);
 });
 
 
@@ -420,7 +422,7 @@ test("置顶分组按项目根目录合并，折叠互相独立且保留选择�
   })));
   assert.deepEqual([...container.querySelectorAll("[data-pinned-group-count]")].map((node) => node.textContent), ["2", "1"]);
   assert.equal(container.querySelectorAll("[data-session-project-mark]").length, 2);
-  assert.deepEqual([...container.querySelectorAll("[data-session-row] div[title]")].map((node) => node.textContent), ["Worktree pin", "Main pin", "Blog pin"]);
+  assert.deepEqual([...container.querySelectorAll("[data-session-row] [data-session-title]")].map((node) => node.textContent), ["Worktree pin", "Main pin", "Blog pin"]);
   fireEvent.click(screen.getByText("Worktree pin"));
   assert.deepEqual(selected, ["branch"]);
   const target = screen.getByText("Main pin").closest("[data-session-row]").parentElement;

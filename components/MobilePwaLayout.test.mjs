@@ -65,7 +65,7 @@ test("collapses secondary composer chrome while the mobile keyboard is open", ()
   assert.match(viewportHookSource, /delete root\.dataset\.keyboardOpen/);
   // Every selector the keyboard rules target must exist on the element it
   // means; a renamed class would otherwise leave the rule silently dead.
-  assert.match(chatInputSource, /className="chat-input-controls"/);
+  assert.match(chatInputSource, /"chat-input-controls is-user-expanded" : "chat-input-controls"/);
   assert.match(chatInputSource, /className=\{compact \? undefined : "chat-input-shell"\}/);
   assert.match(extensionStatusBarSource, /className=\{`extension-status-bar/);
   assert.match(chatWindowSource, /className="[^"]*chat-content /);
@@ -120,4 +120,13 @@ test("keeps Settings › MCP usable in the 190px phone sidebar", () => {
     .flatMap((match) => (match[1] ?? match[2]).split(/\s+/))
     .filter((name) => name.startsWith("mcp-")));
   assert.deepEqual([...styled].sort(), [...rendered].sort());
+});
+
+test("一行输入框里点 + 展开的控件排，键盘打开时也不被收起", () => {
+  assert.match(chatInputSource, /isMobile && mobileCollapsibleControls \? "chat-input-controls is-user-expanded" : "chat-input-controls"/);
+  // 同在手机断点里、排在键盘收起规则之后，选择器多两个类：同为 !important 时它胜出。
+  const hide = cssSource.indexOf('html[data-keyboard-open] .chat-input-controls:not(:has(.model-selector [role="listbox"]))');
+  const show = cssSource.indexOf("html[data-keyboard-open] .chat-input-shell .composer-card .chat-input-controls.is-user-expanded");
+  assert.ok(hide > 0 && show > hide);
+  assert.match(cssSource.slice(show), /^[^{]+\{\s*display: grid !important;/);
 });

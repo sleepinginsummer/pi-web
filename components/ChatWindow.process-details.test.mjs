@@ -42,6 +42,20 @@ test("运行中只预览最近三项过程内容并可按需展开", () => {
   assert.match(source, /hiddenProcessBlockCount=\{options\.hiddenProcessBlockCount\}/);
 });
 
+test("模型行与页脚只留在最终回答上，过程消息只收紧间距", () => {
+  // 一轮里每条 assistant 消息都画模型名和时间，会在两张工具卡之间多出两行和 16px 下边距。
+  assert.match(source, /const lastBodySegmentIdx = finalAnswerMessage \? -1 : segments\.findLastIndex\(\(seg\) => seg\.kind === "body"\)/);
+  assert.match(source, /showModelLine: segIdx === lastBodySegmentIdx/);
+  assert.match(source, /showFooter: segIdx === lastBodySegmentIdx/);
+  assert.match(source, /tightGap: segIdx !== lastBodySegmentIdx/);
+  // 最终回答：一条模型行 + 一条页脚。
+  assert.match(source, /showModelLine: true,\s*\n\s*showFooter: true,/);
+  // 过程详情与运行中预览都不画模型行和页脚。
+  const processCalls = source.match(/keyPrefix: `process-\$\{seg\.keySuffix\}`[^;]*showModelLine: false[^;]*showFooter: false[^;]*tightGap: true/g) ?? [];
+  assert.equal(processCalls.length, 1, "普通过程消息不发模型行和页脚");
+  assert.match(source, /keyPrefix: "live-process",[\s\S]{0,200}?showModelLine: false,[\s\S]{0,80}?showFooter: false,[\s\S]{0,80}?tightGap: true/);
+});
+
 
 test("正文段落把一轮的过程详情切成多段，各自折叠、各自计数", () => {
   // 长对话里连着几十步工具调用会被中间几段正文分隔开：整轮做成一个折叠组会把正文埋掉，

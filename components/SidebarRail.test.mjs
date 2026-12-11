@@ -17,13 +17,13 @@ test("导轨底部是回收站与设置，不再有主题切换", () => {
   assert.doesNotMatch(railSource, /theme|sun|moon/i);
 });
 
-test("三个角标各占一角：红右上、黄右下、运行中转圈左下", () => {
+test("三个角标各占一角：红右上、黄右下、运行中转圈左上", () => {
   assert.match(railSource, /className="sidebar-rail-badge is-unread"/);
   assert.match(railSource, /className="sidebar-rail-badge is-ask"/);
   assert.match(railSource, /className="sidebar-rail-run"/);
   assert.match(cssSource, /\.sidebar-rail-badge\.is-unread \{[^}]*top: -7px;[^}]*right: -7px;/s);
   assert.match(cssSource, /\.sidebar-rail-badge\.is-ask \{[^}]*bottom: -7px;[^}]*right: -7px;/s);
-  assert.match(cssSource, /\.sidebar-rail-run \{[^}]*bottom: -7px;[^}]*left: -7px;/s);
+  assert.match(cssSource, /\.sidebar-rail-run \{[^}]*top: -7px;[^}]*left: -7px;/s);
 });
 
 test("导轨菜单选中时保留左侧蓝条（桌面），移动端用底部蓝条", () => {

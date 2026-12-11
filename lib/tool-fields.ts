@@ -89,7 +89,34 @@ function nestedText(value: unknown): string | null {
 /** pi's built-in tools whose cards show their path through `shortenPath()`. */
 const HOME_SHORTENED_TOOLS = new Set(["read", "edit", "write", "ls"]);
 
-export function toolInputPreview(input: unknown, resultPatchPath: string | null = null, toolName?: string): string {
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * 折叠工具行里去掉会话自己的项目目录：开头的 `cd <项目目录> &&`（或 `;`）整段去掉，
+ * 其余位置的 `<项目目录>/x` 写成 `x`、单独的 `<项目目录>` 写成 `.`。
+ * 只改单行预览，完整参数仍在展开卡片和悬停提示里；去完为空时保留原文。
+ * 根目录（`/`、`C:\`）不处理，否则每条绝对路径都会被截掉开头。
+ */
+export function stripProjectDir(text: string, cwd?: string): string {
+  if (!cwd) return text;
+  const trimmed = cwd.replace(/[\\/]+$/, "");
+  if (trimmed.length <= 1 || /^[A-Za-z]:$/.test(trimmed)) return text;
+  // Windows 的 cwd 用反斜杠，命令里常写正斜杠：两种写法都认。
+  const roots = Array.from(new Set([trimmed, trimmed.replace(/\\/g, "/")]));
+  let out = text;
+  for (const root of roots) {
+    const r = escapeRegExp(root);
+    out = out
+      .replace(new RegExp(`^\\s*cd\\s+(["']?)${r}[\\\\/]?\\1\\s*(?:&&|;)\\s*`), "")
+      .replace(new RegExp(`(^|[\\s"'=(:])${r}[\\\\/](?=\\S)`, "g"), "$1")
+      .replace(new RegExp(`(^|[\\s"'=(:])${r}(?=$|[\\s"')])`, "g"), "$1.");
+  }
+  return out.trim() === "" ? text : out;
+}
+
+export function toolInputPreview(input: unknown, resultPatchPath: string | null = null, toolName?: string, cwd?: string): string {
   if (!input || typeof input !== "object" || Array.isArray(input)) return "";
   const record = input as Record<string, unknown>;
   const clip = (text: string) => {
@@ -104,11 +131,13 @@ export function toolInputPreview(input: unknown, resultPatchPath: string | null 
   }
   for (const key of ["command", "path", "file_path"]) {
     // An argv-style command reads as the command line it is.
-    const text = firstRankText(record[key], key === "command" ? " " : ", ");
+    const raw = firstRankText(record[key], key === "command" ? " " : ", ");
+    if (raw === null) continue;
+    const text = stripProjectDir(raw, cwd);
     // pi's own read, edit, write and ls cards show the home folder as `~`.
-    if (text !== null) return clip(key !== "command" && toolName && HOME_SHORTENED_TOOLS.has(toolName) ? shortenPath(text) : text);
+    return clip(key !== "command" && toolName && HOME_SHORTENED_TOOLS.has(toolName) && text === raw ? shortenPath(text) : text);
   }
-  if (resultPatchPath) return clip(resultPatchPath);
+  if (resultPatchPath) return clip(stripProjectDir(resultPatchPath, cwd));
   for (const key of ["pattern", "query"]) {
     const text = firstRankText(record[key]);
     if (text !== null) return clip(text);

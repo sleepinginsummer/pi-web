@@ -29,32 +29,37 @@ test("does not register row-level session deletion shortcuts", () => {
 
 test("置顶装饰标记在桌面选中和悬浮时保持置顶显示", () => {
   assert.match(source, /paddingRight: isPinned \? 32 : 8/);
-  assert.match(source, /background: mutations\.confirmDelete \? "rgba\(239,68,68,0\.06\)" : isSelected/);
+  assert.match(source, /background: mutations\.confirmDelete \? "color-mix\(in srgb, #ef4444 8%, var\(--bg-panel\)\)" : isSelected/);
   assert.match(source, /isPinned && <button type="button" data-session-pin-marker/);
   assert.match(source, /data-session-pin-marker[\s\S]*?zIndex: 3/);
   assert.match(source, /background: pinColorStyle\.background, borderBottomLeftRadius: 5/);
   assert.match(source, /PinIcon size=\{12\}[^>]*transform: "rotate\(45deg\)"/);
-  assert.match(source, /PinIcon size=\{mobile \? 17 : 14\}/);
+  assert.match(source, /PinIcon size=\{17\}/);
+  assert.match(source, /PinIcon size=\{14\}/);
   assert.match(source, /aria-pressed=\{tone === "pin" \|\| tone === "topPin" \? pressed : undefined\}/);
   assert.doesNotMatch(source, /paddingRight: !isMobile \? DESKTOP_SESSION_ACTIONS_WIDTH \+ 8 : 0/);
-  assert.match(source, /background: hovered \|\| isSelected \? \(isSelected \? "var\(--session-selected-bg\)" : "var\(--bg-hover\)"\) : "transparent"/);
+  // 悬停或 ⋯ 菜单打开时才露出操作；选中行不常驻按钮，标题不被挤短。
+  assert.match(source, /const showActions = !isMobile && \(hovered \|\| menuOpen\)/);
   // 容器只做底衬，命中交给按钮：hover 时不能整条盖住标题（点标题会误触删除）。
   assert.match(source, /pointerEvents: "none"/);
   assert.match(source, /pointerEvents: "auto"/);
 });
 
 
-test("移动端会话行保持满宽，不做圆角卡片（回到 merge.15 的观感）", () => {
-  assert.doesNotMatch(source, /borderRadius: isMobile \? 10 : 0/);
-  assert.doesNotMatch(source, /paddingLeft: isMobile \? 6 : 0/);
-  assert.match(source, /borderLeft: mutations\.confirmDelete \? "2px solid #ef4444" : isSelected \? "2px solid var\(--accent\)" : "2px solid transparent"/);
+test("选中态是内缩圆角浅蓝块；移动端行底不透明，左滑按钮未滑开时不画", () => {
+  assert.match(source, /borderRadius: 7,/);
+  assert.doesNotMatch(source, /borderLeft: mutations\.confirmDelete/);
+  // 深色主题的选中色是半透明：移动端叠在不透明底色上，否则会透出下面的滑动按钮。
+  assert.match(source, /linear-gradient\(var\(--session-selected-bg\), var\(--session-selected-bg\)\) var\(--bg\)/);
+  assert.match(source, /visibility: revealed \? "visible" : "hidden"/);
+  assert.match(source, /revealed=\{swipeOpen \|\| swipe\.dragging \|\| swipe\.offset !== 0\}/);
 });
 
 test("prefills rename with the displayed title and exposes the desktop context menu", () => {
   assert.match(source, /const displayFirstMessage = parseSkillMessage\(session\.firstMessage\)\?\.displayText/);
   assert.match(mutationSource, /setRenameValue\(title\)/);
   assert.match(source, /dispatchSessionRowContextMenu\(/);
-  assert.match(source, /onContextMenu=\{isMobile \|\| mutations\.confirmDelete \|\| mutations\.renaming \? undefined : handleContextMenu\}/);
+  assert.match(source, /onContextMenu=\{isMobile \|\| mutations\.confirmDelete \|\| mutations\.renaming \|\| showPinColorPicker \? undefined : handleContextMenu\}/);
 });
 
 test("会话运行蓝圈匀速合成旋转，并尊重减少动态效果偏好", async () => {

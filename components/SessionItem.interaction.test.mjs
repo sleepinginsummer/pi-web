@@ -13,7 +13,7 @@ Object.defineProperties(globalThis, {
   Node: { configurable: true, value: dom.window.Node },
 });
 
-const { cleanup, fireEvent, render } = await import("@testing-library/react");
+const { cleanup, fireEvent, render, screen } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { SessionItem } = await jiti.import("./SessionItem.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
@@ -59,7 +59,8 @@ test("桌面操作层垂直居中且悬浮前后几何稳定", () => {
   fireEvent.mouseEnter(row);
   assert.equal(document.querySelector("[data-session-actions]"), slot);
   assert.equal(`${slot.style.top}|${slot.style.right}|${slot.style.width}|${slot.style.height}|${slot.style.transform}`, stableGeometry);
-  assert.equal(slot.querySelectorAll("button").length, 3);
+  // 悬停只露出两个小按钮（标记 + ⋯），改名、删除收进 ⋯ 菜单。
+  assert.equal(slot.querySelectorAll("button").length, 2);
   // 容器只做底衬：命中交给按钮，否则 hover 时它会把标题右半边一起吃掉。
   assert.equal(slot.style.pointerEvents, "none");
   assert.equal(slot.querySelector("button").style.pointerEvents, "auto");
@@ -112,7 +113,10 @@ test("独立置顶按钮与项目目录元数据行正确渲染", () => {
   const slot = document.querySelector("[data-session-actions]");
   assert.ok(row);
   assert.ok(slot);
-  assert.equal(slot.querySelectorAll("button").length, 4);
+  // 选中行不再常驻操作按钮，悬停才出现：置顶 + ⋯。
+  assert.equal(slot.querySelectorAll("button").length, 0);
+  fireEvent.mouseEnter(row);
+  assert.equal(slot.querySelectorAll("button").length, 2);
 
   const topPinButton = slot.querySelector('button[aria-pressed="true"]');
   assert.ok(topPinButton);
@@ -225,5 +229,54 @@ test("品牌图标精灵表加载完成后，新挂载的会话行直接同步�
     if (originalDOMParser === undefined) delete globalThis.DOMParser;
     else Object.defineProperty(globalThis, "DOMParser", { configurable: true, value: originalDOMParser });
     resetProviderIconSpriteForTests();
+  }
+});
+
+test("桌面右键会话行在指针处打开与 ⋯ 相同的菜单；宿主认领时让给宿主", async (t) => {
+  const { SESSION_ROW_CONTEXT_MENU_EVENT } = await jiti.import("@/lib/session-row-context-menu");
+  // 行的右键处理器在 window 上派发 CustomEvent：要用 jsdom 自己的构造函数，Node 的那个派发不到 jsdom 的 window。
+  const originalCustomEvent = globalThis.CustomEvent;
+  globalThis.CustomEvent = dom.window.CustomEvent;
+  // 改名会在下一帧聚焦输入框。
+  const originalRaf = globalThis.requestAnimationFrame;
+  const originalCaf = globalThis.cancelAnimationFrame;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  t.after(() => {
+    globalThis.CustomEvent = originalCustomEvent;
+    globalThis.requestAnimationFrame = originalRaf;
+    globalThis.cancelAnimationFrame = originalCaf;
+  });
+  const renamed = [];
+  const element = React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+    session,
+    status: { isSelected: false, isRunning: false, isUnread: false, isPinned: false },
+    mobile: { enabled: false, swipeOpen: false, onSwipeOpenChange() {} },
+    actions: { onClick() {}, onTogglePinned() {}, onToggleTopPinned() {}, onRenamed: () => renamed.push("x") },
+  }));
+  const { unmount } = render(element);
+  const row = document.querySelector("[data-session-row]");
+  // fireEvent 包在 act 里：菜单经 portal 挂到 body，挂载点在 effect 里才就绪。
+  const notPrevented = fireEvent.contextMenu(row, { clientX: 40, clientY: 50 });
+  assert.equal(notPrevented, false, "不再弹出浏览器自带的右键菜单");
+  const menu = document.querySelector('[role="menu"]');
+  assert.ok(menu, "右键打开会话菜单");
+  assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent.trim()), ["标记会话", "重命名", "删除"]);
+  // 与 ⋯ 是同一份菜单：⋯ 按钮显示为展开。
+  assert.equal(document.querySelector('[data-session-actions] button[aria-haspopup="menu"]').getAttribute("aria-expanded"), "true");
+  fireEvent.click(screen.getByRole("menuitem", { name: "重命名" }));
+  assert.ok(row.querySelector("input"), "菜单里的重命名照常生效");
+  unmount();
+
+  // 宿主（桌面壳）认领了这次右键：不再叠一份自己的菜单。
+  const claim = (claimed) => claimed.preventDefault();
+  window.addEventListener(SESSION_ROW_CONTEXT_MENU_EVENT, claim);
+  try {
+    render(element);
+    const claimedRow = document.querySelector("[data-session-row]");
+    fireEvent.contextMenu(claimedRow, { clientX: 40, clientY: 50 });
+    assert.equal(document.querySelector('[role="menu"]'), null);
+  } finally {
+    window.removeEventListener(SESSION_ROW_CONTEXT_MENU_EVENT, claim);
   }
 });
