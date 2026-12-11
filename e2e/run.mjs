@@ -24,7 +24,9 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const mode = process.env.E2E_SERVER_MODE || "dev";
 assert.ok(mode === "dev" || mode === "start", "E2E_SERVER_MODE must be dev or start");
 assert.ok(mode !== "dev" || !existsSync(join(root, ".next/dev/lock")), "Use a checkout without an active dev server");
-const artifacts = join(root, "test-results/e2e");
+const artifactSubdir = process.env.E2E_ARTIFACT_SUBDIR;
+assert.ok(artifactSubdir === undefined || /^[a-z0-9-]+$/.test(artifactSubdir), "E2E_ARTIFACT_SUBDIR 只能使用小写字母、数字和连字符");
+const artifacts = join(root, "test-results/e2e", artifactSubdir || "");
 mkdirSync(artifacts, { recursive: true });
 const agentDir = mkdtempSync(join(tmpdir(), "pi-web-e2e-"));
 const project = join(agentDir, "project");
@@ -735,7 +737,7 @@ try {
     context = undefined;
     page = undefined;
   }
-  if (!taskReturnsOnly) await checkResponsiveLayout(browser, { base, agentDir, project, artifacts });
+  if (!taskReturnsOnly && !process.argv.includes("--skip-layout")) await checkResponsiveLayout(browser, { base, agentDir, project, artifacts });
 } catch (error) {
   console.error(error);
   process.exitCode = 1;

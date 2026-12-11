@@ -87,3 +87,9 @@
 - 顶栏控件统一是「图标 + 文字」：桌面（`SessionTopBarControls` 的 `top-bar-controls-row`）不再有只有图标的会话按钮，智能体入口带名称和计数，调试按钮也带文字；图标尺寸随行高变（桌面 14、`更多` 菜单 16）。都带图标之后桌面窄窗口放不下，`.app-top-bar` 改为横向滚动（滚动条仍隐藏），不裁掉右侧控件。移动端主行只留刷新、统计、大纲和「更多」方图标位（`.mobile-top-bar-action` 与 `.mobile-top-bar-outline` 共用样式）。
 - 顶栏「刷新」重读当前会话，走的是回到前台那条补读（`useAgentSession` 的 `refreshSession()` → `resumeForegroundSession()`）：空闲时先读运行态再补历史，运行中补一整页，去重、乐观气泡和流式气泡收尾都不用另写一套。它不重新挂载 `ChatWindow`，草稿和输入状态因此留着；但整页这次必须先 `invalidateSessionContext()` + `deleteSessionViewSnapshot()`：留着服务端浏览缓存会按 `If-None-Match` 拿到 304、留着页面视图快照会在版本与活动 leaf 一致时复用本地那份 messages，两种都会让刷新看起来一点没动，本地视图脏了也救不回来。丢掉之后按磁盘重新投影整页，历史窗口随之收回默认页数、阅读位置回到最新。读取入口在聊天子树里，由 `ChatWindow` 通过 `onSessionRefreshChange` 登记到 `AppShell` 的 `sessionRefreshRef`（卸载时收回，避免按钮点到旧实例）；按钮的转圈等到这次读取的 Promise 结算——包括恰好在途、需要排队再补一轮的那次，最多 15 秒（读接口没有超时，卡住的请求不该让按钮一直转）。刷新状态按操作代号管理：换会话（`session.identityKey`）时推进代号、清掉计时器并复位转圈，收尾与超时只在代号未变时写状态，否则会话 A 在途的那次会让 B 的点击被忽略、迟到的收尾还会提前清掉 B 的转圈。没有已存会话（全新未写盘）时不显示。读取常常三四十毫秒就结束，所以转圈至少留 500ms、结束后换对勾再留 1.4s；进行中只加 `aria-disabled` + `is-busy` 压暗，不用 `disabled`（会把键盘焦点丢给页面），15 秒上限那条路径不给对勾。对勾只属于「真的重开过」：`ChatWindow` 把 `refreshSession()` 的布尔值原样交回顶栏（`onSessionRefreshChange` → `AppShell.sessionRefreshRef` → `session.onRefresh`），`false`（读取失败、外部写入挡住、判定过期、运行中只补读）或抛错都只结束转圈、保留已有的错误提示。
 - portal 保留 React 的逻辑父级，点击不会沿顶栏组件冒泡；更多菜单因此在原生 `pointerdown` 捕获阶段识别工作区槽位并关闭。工作区 Esc 先处理自己的菜单或面板，阻止继续触发停止会话，关闭面板后焦点回到工作区按钮。
+
+## 响应式 e2e 并发
+
+- `npm run test:e2e` / `test:e2e:layout` 通过 `e2e/run-parallel.mjs` 调度。生产模式默认 `E2E_LAYOUT_CONCURRENCY=2`，主功能流程与布局分片在独立子进程中执行：每个进程都有独立临时 agentDir、后端端口、浏览器、模型服务和产物子目录，只共享只读 `.next`。同一后端的完成/等待输入通知会跨会话广播，不能只隔离浏览器上下文就并发。
+- `E2E_LAYOUT_SHARD=1/2` 由 `e2e/concurrent-cases.mjs` 按视口序号划分，确保完整覆盖且不重复。每个分片内部仍串行，避免通知互相遮挡；开发模式因共享 `.next/dev/lock` 保持单进程，`E2E_LAYOUT_CONCURRENCY=1` 可在生产模式串行复现。并发数限制为 1–4，非法值直接报错。
+- 首个子进程失败后不再派发新分片，并等待在途进程完成后再退出。产物存放在 `test-results/e2e/core`、`layout-1-of-2` 等目录，避免日志和 trace 互相覆盖；CI 继续上传整个 `test-results/e2e/`。

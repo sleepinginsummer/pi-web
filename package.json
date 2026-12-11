@@ -48,8 +48,8 @@
     "start:lan": "node bin/pi-web.js -H 0.0.0.0 -p 30141 --no-open",
     "lint": "eslint .",
     "test:terminal": "node e2e/terminal.mjs",
-    "test:e2e": "node e2e/run.mjs",
-    "test:e2e:layout": "node e2e/run.mjs --layout-only",
+    "test:e2e": "node e2e/run-parallel.mjs",
+    "test:e2e:layout": "node e2e/run-parallel.mjs --layout-only",
     "test": "node scripts/run-tests.mjs",
     "release": "npm run build && npm publish --access public"
   },

@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import "../public/sse-broker-core.js";
 import { newContext } from "./browser-context.mjs";
+import { shardCases } from "./concurrent-cases.mjs";
 import { checkFooterLayout } from "./footer-layout.mjs";
 
 export const layoutViewports = [
@@ -473,7 +474,8 @@ async function checkStream(page, model, tag) {
 
 async function dismissCompletion(page) {
   const close = page.getByRole("region", { name: "Session notifications", exact: true }).getByRole("button", { name: /^Close:/ });
-  for (const button of await close.all()) await button.click();
+  // 其他并发视口也会发来完成通知；关闭一条会让 nth 序号变化，每次都重新取首条。
+  while (await close.count() > 0) await close.first().click();
 }
 
 async function checkDialogs(page, tag, artifacts) {
@@ -603,6 +605,7 @@ export async function prewarmLayoutEventStream(base, sessionId) {
 }
 
 export async function checkResponsiveLayout(browser, { base, agentDir, project, artifacts }) {
+  const viewports = shardCases(layoutViewports, process.env.E2E_LAYOUT_SHARD);
   const model = await startLayoutModel(agentDir);
   const post = async (path, body) => {
     const response = await fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
@@ -611,11 +614,11 @@ export async function checkResponsiveLayout(browser, { base, agentDir, project, 
     return data;
   };
   try {
-    for (const viewport of layoutViewports) {
+    for (const viewport of viewports) {
       const tag = `${viewport.width}x${viewport.height}`;
       const { sessionId } = await post("/api/agent/new", { cwd: project, type: "prompt", message: `Layout seed ${tag}`, provider: "layout-fixture", modelId: "layout-model" });
       // 与主入口的开发预热保持一致；SSE 路由也需完成冷编译，生产模式仍验证冷启动。
-      if (viewport === layoutViewports[0] && (process.env.E2E_SERVER_MODE || "dev") === "dev") {
+      if (viewport === viewports[0] && (process.env.E2E_SERVER_MODE || "dev") === "dev") {
         await prewarmLayoutEventStream(base, sessionId);
       }
       const context = await newContext(browser, { viewport, locale: "en-US", isMobile: viewport.width <= 640, hasTouch: viewport.width <= 844 });
