@@ -22,6 +22,7 @@ process.on("SIGTERM", interrupt);
 
 async function run({ name, args: childArgs, shard }) {
   if (interrupted) throw new Error("e2e 已被中止");
+  const startedAt = performance.now();
   console.log(`START: 独立 e2e 进程 ${name}`);
   await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [entry, ...childArgs], {
@@ -41,7 +42,7 @@ async function run({ name, args: childArgs, shard }) {
       else reject(new Error(`${name} e2e 失败：${signal ?? code}`));
     });
   });
-  console.log(`PASS: 独立 e2e 进程 ${name}`);
+  console.log(`PASS: 独立 e2e 进程 ${name}，耗时 ${((performance.now() - startedAt) / 1000).toFixed(1)}s`);
 }
 
 try {

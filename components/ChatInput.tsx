@@ -2941,6 +2941,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         {!compact && (
           <div
             className={floatTopToolbar ? "composer-top-row composer-top-row--floating" : "composer-top-row"}
+            data-running={isStreaming || undefined}
             style={{
               display: "flex",
               alignItems: "flex-end",

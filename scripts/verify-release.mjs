@@ -18,8 +18,12 @@ let serverLog = "";
 /** 独立目录只安装生产依赖，防止开发目录里的模块掩盖发布包缺失。 */
 async function install() {
   await writeFile(path.join(directory, "package.json"), JSON.stringify({ private: true }), "utf8");
-  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-  const child = spawn(npm, ["install", "--omit=dev", "--no-audit", "--no-fund", "--prefer-offline", packageFile], { cwd: directory, stdio: "inherit" });
+  // Windows 的 npm.cmd 不能直接 spawn；用当前 Node 执行同安装目录的 npm CLI，避免 shell 转义。
+  const args = ["install", "--omit=dev", "--no-audit", "--no-fund", "--prefer-offline", packageFile];
+  const npmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  const child = process.platform === "win32"
+    ? spawn(process.execPath, [npmCli, ...args], { cwd: directory, stdio: "inherit" })
+    : spawn("npm", args, { cwd: directory, stdio: "inherit" });
   const [code, signal] = await once(child, "exit");
   assert.equal(code, 0, `发布包安装失败：${signal ?? code}`);
 }

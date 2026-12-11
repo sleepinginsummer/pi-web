@@ -71,7 +71,8 @@ test("正文段落把一轮的过程详情切成多段，各自折叠、各自�
   assert.match(source, /kind: "body"/);
   assert.match(source, /messageCount=\{seg\.messageCount\}/);
   assert.match(source, /toolCallCount=\{seg\.toolCallCount\}/);
-  assert.match(source, /durationMs=\{isLastProcessGroup \? turnDurationMs : undefined\}/);
+  assert.ok(!source.includes("durationMs={isLastProcessGroup ? turnDurationMs : undefined}"));
+  assert.ok(source.includes("turnDurationMs,\n                    recoverTruncation:"), "整轮耗时交给最终回答页脚");
   assert.match(processSource, /collapse-rail-btn/);
   // 折叠竖条在长内容里点一下就收起，并把已经滚出视口的组顶回来。
   assert.match(processSource, /scrollIntoView\(\{ block: "nearest" \}\)/);

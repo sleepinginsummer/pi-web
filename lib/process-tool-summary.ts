@@ -8,6 +8,7 @@
 import type { AssistantContentBlock, ToolCallContent, ToolResultMessage } from "./types";
 import { applyPatchResultHasFailures } from "./apply-patch";
 import { isApplyPatchToolName } from "./tool-names";
+import { recordedMs } from "./turn-duration";
 
 export interface ProcessToolStep {
   /** 折叠行上显示的短名：MCP 工具只留工具名（`mcp__server__tool` → `tool`）。 */
@@ -15,8 +16,10 @@ export interface ProcessToolStep {
   failed: boolean;
   /** pi 记录的执行耗时；还在运行或旧结果没有计时时为 undefined。 */
   durationMs?: number;
+  /** 与 durationMs 使用同一计时口径的开始时刻。 */
+  startedAt?: number;
   /** 思考步骤不参与工具调用次数统计。 */
-  kind?: "thinking";
+  kind?: "thinking" | "other";
   targetId?: string;
   estimated?: boolean;
 }
@@ -56,19 +59,21 @@ export function collectProcessToolSteps(blocks: readonly AssistantContentBlock[]
       // 写在 details.result.failures 里，不设 isError。
       failed: result?.isError === true || (isApplyPatchToolName(call.toolName) && applyPatchResultHasFailures(result?.details)),
       durationMs: typeof duration === "number" && Number.isFinite(duration) && duration >= 0 ? duration : undefined,
+      startedAt: recordedMs(result?.toolTiming?.startedAt)
+        ?? (recordedMs(result?.timestamp) !== undefined && recordedMs(duration) !== undefined ? result!.timestamp! - duration! : undefined),
     });
   }
   return steps;
 }
 /** 思考和工具共用时间条；历史只有整次生成耗时，单个思考块只能作估算。 */
-export function collectProcessTimelineSteps(blocks: readonly AssistantContentBlock[], toolResults: ReadonlyMap<string, ToolResultMessage> | undefined, message: { content: AssistantContentBlock[]; durationMs?: number }, entryId?: string): ProcessToolStep[] {
+export function collectProcessTimelineSteps(blocks: readonly AssistantContentBlock[], toolResults: ReadonlyMap<string, ToolResultMessage> | undefined, message: { content: AssistantContentBlock[]; durationMs?: number; timestamp?: number }, entryId?: string): ProcessToolStep[] {
   const thinkingCount = message.content.filter((block) => block.type === "thinking").length;
   return blocks.flatMap((block): ProcessToolStep[] => {
     if (block.type !== "thinking") return collectProcessToolSteps([block], toolResults);
     if (!block.deferred && !block.thinking.trim()) return [];
     const duration = message.durationMs;
     const durationMs = thinkingCount === 1 && typeof duration === "number" && Number.isFinite(duration) && duration >= 0 ? duration : undefined;
-    return [{ name: "thinking", kind: "thinking", failed: false, durationMs, estimated: durationMs !== undefined,
+    return [{ name: "thinking", kind: "thinking", failed: false, durationMs, startedAt: recordedMs(message.timestamp), estimated: durationMs !== undefined,
       targetId: entryId ? `thinking:${entryId}:${message.content.indexOf(block)}` : undefined }];
   });
 }
@@ -77,7 +82,7 @@ export function countProcessTools(steps: readonly ProcessToolStep[], limit = 5):
   const counts = new Map<string, number>();
   let failed = 0;
   for (const step of steps) {
-    if (step.kind === "thinking") continue;
+    if (step.kind === "thinking" || step.kind === "other") continue;
     counts.set(step.name, (counts.get(step.name) ?? 0) + 1);
     if (step.failed) failed += 1;
   }
@@ -86,12 +91,48 @@ export function countProcessTools(steps: readonly ProcessToolStep[], limit = 5):
   return { chips: all.slice(0, limit), otherKinds: Math.max(0, all.length - limit), failed };
 }
 
-/** 时间条每一段的相对宽度：没有计时的步骤按已知耗时的中位数算，全都没有时等宽。 */
+/** 没有完整时间坐标时只展示步骤顺序，不能用中位数伪造缺失耗时。 */
 export function processToolWeights(steps: readonly ProcessToolStep[]): number[] {
-  const known = steps.map((step) => step.durationMs).filter((value): value is number => value !== undefined).sort((a, b) => a - b);
-  const fallback = known.length > 0 ? known[Math.floor(known.length / 2)] : 1;
-  // 极短的调用（0ms）也要看得见：至少按 1ms 算，渲染侧再给最小像素宽度。
-  return steps.map((step) => Math.max(1, step.durationMs ?? fallback));
+  return steps.map(() => 1);
+}
+
+export interface ProcessTimelineLayout {
+  steps: ProcessToolStep[];
+  positions?: Array<{ left: number; width: number; lane: number }>;
+  durationMs?: number;
+  lanes: number;
+}
+
+/**
+ * 每段过程独立使用真实起止时刻；空档显式保留，并行步骤共用时间轴、分行显示。
+ * 只要有一个步骤缺少坐标，就退回顺序条，避免已知步骤被放大或未知步骤被编造。
+ */
+export function buildProcessTimeline(steps: readonly ProcessToolStep[]): ProcessTimelineLayout {
+  const sequence: ProcessTimelineLayout = { steps: [...steps], lanes: 1 };
+  if (steps.length === 0 || steps.some((step) => recordedMs(step.startedAt) === undefined || recordedMs(step.durationMs) === undefined)) return sequence;
+  const ordered = steps.map((step, index) => ({ index, start: step.startedAt!, end: step.startedAt! + step.durationMs! }))
+    .sort((a, b) => a.start - b.start || a.index - b.index);
+  const start = ordered[0].start;
+  const end = ordered.reduce((latest, item) => Math.max(latest, item.end), start);
+  const durationMs = end - start;
+  if (!Number.isFinite(end) || durationMs <= 0) return sequence;
+  const positions: NonNullable<ProcessTimelineLayout["positions"]> = new Array(steps.length);
+  const laneEnds: number[] = [];
+  const timelineSteps = [...steps];
+  let coveredUntil = start;
+  for (const item of ordered) {
+    // 只补所有并行区间之外的空档，不把并行调用累计成更长的墙钟时间。
+    if (item.start > coveredUntil) {
+      timelineSteps.push({ name: "other", kind: "other", failed: false, startedAt: coveredUntil, durationMs: item.start - coveredUntil });
+      positions.push({ left: (coveredUntil - start) / durationMs * 100, width: (item.start - coveredUntil) / durationMs * 100, lane: 0 });
+    }
+    coveredUntil = Math.max(coveredUntil, item.end);
+    let lane = laneEnds.findIndex((until) => until <= item.start);
+    if (lane === -1) lane = laneEnds.length;
+    laneEnds[lane] = item.end;
+    positions[item.index] = { left: (item.start - start) / durationMs * 100, width: (item.end - item.start) / durationMs * 100, lane };
+  }
+  return { steps: timelineSteps, positions, durationMs, lanes: laneEnds.length };
 }
 
 const TOOL_COLORS: Record<string, string> = {

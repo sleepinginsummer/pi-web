@@ -41,7 +41,7 @@ Lint: `npm run lint`
 - 环境：远端 Node 23 / npm 11，`node_modules` 用 `npm ci` 装（postinstall 会跑 `bin/prepare-terminal.js` 与 SDK 补丁）。
 - 同步改动，两条路都要**校验哈希**（`shasum -a 256 <文件>` vs 远端 `certutil -hashfile <file> SHA256`）：
   - 小文件：`agentsshcli upload syynas <本地绝对路径> E:/project/pi-web-e2e/app/<相对路径>`。实测它会把 300KB 的文件后半段写成全 0 却报 `File uploaded successfully`——不校验就等于没同步。
-  - 稳妥做法（推荐）：`tar czf` 打包（排除 `node_modules`、`.next`、`test-results`、`.git`、`._*`），本机 `python3 -m http.server <端口> --bind 10.0.0.4` 起个临时服务，远端用 Node `fetch` 拉下来再 `tar -xzf ... -C app`，最后按哈希核对。SSH 上传通道在这条链路上很不稳（大文件每次只前进 1~2MB）。
+  - 稳妥做法（推荐）：`COPYFILE_DISABLE=1 tar czf` 打包（排除 `node_modules`、`.next`、`test-results`、`.git`、`._*`），本机 `python3 -m http.server <端口> --bind 10.0.0.4` 起个临时服务，远端用 Node `fetch` 拉下来再 `tar -xzf ... -C app`，最后按哈希核对。macOS 必须设 `COPYFILE_DISABLE=1`：仅排除 `._*` 仍会额外生成二进制 AppleDouble 文件，被当成 `._*.ts` 源码污染 lint、tsc 和构建。SSH 上传通道在这条链路上很不稳（大文件每次只前进 1~2MB）。
 - 跑（三条都是远端路径 `E:\project\pi-web-e2e\app`）：
   ```
   agentsshcli exec --timeout 900000  syynas "cd /d E:\project\pi-web-e2e\app && node node_modules\typescript\bin\tsc --noEmit"

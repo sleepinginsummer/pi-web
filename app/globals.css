@@ -5162,6 +5162,12 @@ span.token.table {
   background: transparent;
 }
 
+/* 运行时为左右工具组恢复清晰的轮廓，避免浮动工具与消息正文混在一起。 */
+.composer-top-row[data-running="true"] > .composer-top-utils,
+.composer-top-row[data-running="true"] .composer-context-pill {
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
 .composer-top-row--floating .workspace-hud-pill-btn {
   border-color: transparent;
   box-shadow: none;

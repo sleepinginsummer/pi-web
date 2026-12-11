@@ -3,7 +3,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import { formatTurnDuration } from "@/lib/turn-duration";
 import { formatToolDuration } from "@/lib/tool-timing";
-import { countProcessTools, processToolColor, type ProcessToolStep } from "@/lib/process-tool-summary";
+import { buildProcessTimeline, countProcessTools, processToolColor, type ProcessToolStep } from "@/lib/process-tool-summary";
 import { ProcessTimeline } from "./ProcessTimeline";
 import { ProcessStepNavigation, type ProcessStepRequest } from "./ProcessStepNavigation";
 export { PROCESS_TIMELINE_DENSE_STEPS } from "./ProcessTimeline";
@@ -33,7 +33,11 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
   // 折叠箭头已表达可展开，「过程详情」文字只保留在无障碍名称中。
   const parts = [`${messageCount} ${t(messageCount === 1 ? "chat.message" : "chat.messages")}`];
   if (toolCallCount > 0) parts.push(`${toolCallCount} ${t(toolCallCount === 1 ? "chat.toolCall" : "chat.toolCalls")}`);
-  if (durationMs !== undefined) parts.push(t("chat.turnDuration", { time: formatTurnDuration(durationMs) }));
+  const timeline = toolSteps ? buildProcessTimeline(toolSteps) : undefined;
+  const processDurationMs = timeline?.durationMs;
+  if (processDurationMs !== undefined) parts.push(t("chat.processDuration", { time: formatTurnDuration(processDurationMs) }));
+  else if (!toolSteps && durationMs !== undefined) parts.push(t("chat.turnDuration", { time: formatTurnDuration(durationMs) }));
+  if (toolSteps && toolSteps.length > 1 && !timeline?.positions) parts.push(t("chat.processSequenceShort"));
   // Folded, the cache misses inside are added up here (#1265); open, each shows under its step.
   const cacheMissText = cacheMisses && !(expanded || reveal) ? cacheMissSummaryText(t, cacheMisses) : undefined;
   const toolCounts = toolSteps && toolSteps.length > 0 ? countProcessTools(toolSteps) : null;
@@ -83,7 +87,7 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
         </span>
         {toolCounts && (
           <span className="process-tool-chips" aria-hidden="true">
-            {thinkingSteps.length > 0 && <span className="process-tool-chip"><b style={{ color: processToolColor("thinking") }}>{t("i18n.thinking")}</b>{thinkingDuration === undefined ? `×${thinkingSteps.length}` : ` ${t("chat.processDurationEstimate")}${formatToolDuration(thinkingDuration)}`}</span>}
+            {thinkingSteps.length > 0 && <span className="process-tool-chip"><b style={{ color: processToolColor("thinking") }}>{t(thinkingDuration === undefined ? "i18n.thinking" : "chat.processGeneration")}</b>{thinkingDuration === undefined ? `×${thinkingSteps.length}` : ` ${t("chat.processDurationEstimate")}${formatToolDuration(thinkingDuration)}`}</span>}
             {toolCounts.chips.map((chip) => (
               <span key={chip.name} className="process-tool-chip">
                 <b style={{ color: processToolColor(chip.name) }}>{chip.name}</b>×{chip.count}
@@ -94,7 +98,7 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
           </span>
         )}
       </button>
-      {toolSteps && toolSteps.length > 1 && <ProcessTimeline steps={toolSteps} onSelect={selectStep} t={t} />}
+      {timeline && timeline.steps.length > 1 && <ProcessTimeline timeline={timeline} onSelect={selectStep} t={t} />}
       {/* 折叠时也可以先亮出最新几条（当前轮用），点开才是全部。 */}
       {contentVisible ? (
         <div className={expanded ? "collapse-rail-layout" : undefined} style={{ marginTop: 8 }}>

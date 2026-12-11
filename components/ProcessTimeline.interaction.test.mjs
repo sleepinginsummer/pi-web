@@ -21,9 +21,10 @@ const { ProcessDetailsGroup } = await jiti.import("./ProcessDetailsGroup.tsx");
 const { MessageView } = await jiti.import("./MessageView.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 const { clearExpandedToolCalls } = await jiti.import("../lib/tool-call-expansion.ts");
-const { collectProcessTimelineSteps } = await jiti.import("../lib/process-tool-summary.ts");
+const { buildProcessTimeline, collectProcessTimelineSteps } = await jiti.import("../lib/process-tool-summary.ts");
+const { ProcessTimeline } = await jiti.import("./ProcessTimeline.tsx");
 const h = React.createElement;
-const t = (key) => ({ "i18n.thinking": "思考", "chat.processDurationEstimate": "约 ", "chat.processDurationUnknown": "耗时未知" })[key] ?? key;
+const t = (key) => ({ "i18n.thinking": "思考", "chat.processGeneration": "生成（含思考）", "chat.processDurationEstimate": "约 ", "chat.processDurationUnknown": "耗时未知" })[key] ?? key;
 afterEach(() => { cleanup(); clearExpandedToolCalls(); scrolled.length = 0; });
 function fixture() {
   const message = { role: "assistant", durationMs: 8000, content: [
@@ -59,7 +60,7 @@ test("思考节点显示估算耗时，点击展开思考正文并定位，工�
   const view = setup();
   const node = view.container.querySelector(".process-timeline-node");
   fireEvent.focus(node);
-  assert.match(view.getByRole("tooltip").textContent, /思考 · 约 8\.0s/);
+  assert.match(view.getByRole("tooltip").textContent, /生成（含思考） · 约 8\.0s/);
   fireEvent.click(node);
   const card = view.container.querySelector("[data-thinking-block]");
   assert.equal(card.querySelector("button").getAttribute("aria-expanded"), "true");
@@ -82,4 +83,29 @@ test("指针按位置命中细节点，聚焦支持方向键和 Escape", () => {
   assert.match(view.getByRole("tooltip").textContent, /bash/);
   fireEvent.keyDown(nodes[1], { key: "Escape" });
   assert.equal(view.queryByRole("tooltip"), null);
+});
+
+
+test("并行轨道按横纵坐标命中，空档只显示时间而不触发工具定位", () => {
+  const selected = [];
+  const timeline = buildProcessTimeline([
+    { name: "bash", failed: false, targetId: "tool:a", startedAt: 0, durationMs: 10000 },
+    { name: "read", failed: false, targetId: "tool:b", startedAt: 0, durationMs: 5000 },
+    { name: "read", failed: false, targetId: "tool:c", startedAt: 11000, durationMs: 1000 },
+  ]);
+  const view = render(h(ProcessTimeline, { timeline, onSelect: (id) => selected.push(id), t }));
+  const track = view.container.querySelector(".process-tool-timeline");
+  const nodes = [...track.querySelectorAll("button")];
+  nodes.forEach((node, index) => {
+    const position = timeline.positions[index];
+    node.getBoundingClientRect = () => ({ left: position.left, right: position.left + position.width, top: position.lane * 6, bottom: position.lane * 6 + 4, width: position.width });
+  });
+  fireEvent.click(track, { clientX: 20, clientY: 8, detail: 1 });
+  assert.deepEqual(selected, ["tool:b"]);
+  fireEvent.click(track, { clientX: 20, clientY: 2, detail: 1 });
+  assert.deepEqual(selected, ["tool:b", "tool:a"]);
+  fireEvent.click(track, { clientX: 87, clientY: 2, detail: 1 });
+  assert.equal(selected.length, 2);
+  fireEvent.focus(nodes[3]);
+  assert.match(view.getByRole("tooltip").textContent, /chat.processOtherDuration · 1\.0s/);
 });

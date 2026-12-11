@@ -11,7 +11,7 @@ import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey
 import { collapsesProcessDetails, countToolCallBlocks, hasAssistantAnswer, getAssistantErrorMessage, isAssistantAborted, isAssistantTruncated, hasAssistantFinalAnswer, getDisplayableAssistantBlocks, isAssistantBodyBlock, isHiddenCustomMessage, getTurnAnchors, hasTurnRef, LIVE_OUTPUT_PREVIEW_LINES, liveOutputPreview } from "@/lib/message-display";
 import { canFoldTaskReturnGroup, isTaskReturnFailure, taskReturnSources, taskReturnRuns, taskReturnRevealToken, taskTurnTrailingReplyIndex, type TaskReturnInfo } from "@/lib/task-return";
 import { windowOffsetForGroup } from "@/lib/render-window-offset";
-import { getTurnDurationMs } from "@/lib/turn-duration";
+import { formatTurnDuration, getTurnDurationMs } from "@/lib/turn-duration";
 import { compactNotificationText, getAssistantNotificationPreview, NOTIFICATION_TITLE_CHARS } from "@/lib/notification-text";
 import { collectDroppedItems, splitDroppedItems, uploadFiles, type DroppedItem } from "@/lib/file-upload-client";
 import type { SessionReferenceTarget } from "@/lib/session-reference-target";
@@ -2112,8 +2112,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     writtenFiles: turnWrittenFiles ? keepWrittenFiles(finalViews, turnWrittenFiles) : undefined,
                     // 最终回答的顶层标题带标记：右侧大纲跳转靠它和预览的编号逐个对上。
                     finalAnswer: true,
-                    // 没有过程详情时，本轮耗时显示在答复下方。
-                    turnDurationMs: lastProcessSegmentIdx === -1 ? turnDurationMs : undefined,
+                    // 整轮耗时独立放在最终答复页脚，不能与某一段过程的局部时间条混用。
+                    turnDurationMs,
                     recoverTruncation: end === messages.length && !isStreaming && !hasAssistantAnswer(finalAnswerMessage),
                     // 最终回答是本轮唯一的「带模型行 + 页脚」的消息：模型名、时间和用量只在这里出现一次。
                     showModelLine: true,
@@ -2231,7 +2231,6 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                           messageCount={seg.messageCount}
                           toolCallCount={seg.toolCallCount}
                           toolSteps={seg.toolSteps}
-                          durationMs={isLastProcessGroup ? turnDurationMs : undefined}
                           cacheMisses={processCacheMisses}
                           reveal={seg.reveal}
                           // 运行中的最后一段在折叠态也露出最新几条过程（见 livePreview）。
@@ -2245,6 +2244,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 }
 
                 renderFinalAnswer();
+                if (!finalAnswerMessage && !isLiveTail && turnDurationMs !== undefined) {
+                  nodes.push(<div key={`turn-duration-${messageKeys[start] ?? start}`} style={{ color: "var(--text-muted)", fontSize: 11, textAlign: "right" }}>{t("chat.turnDuration", { time: formatTurnDuration(turnDurationMs) })}</div>);
+                }
                 // 运行中：流式回复跟在整轮之后，模型行与页脚留在它身上。
                 const streamingReply = isLiveTail ? renderStreamingMessage() : null;
                 if (streamingReply) nodes.push(<Fragment key={`streaming-${messageKeys[start] ?? start}`}>{streamingReply}</Fragment>);
