@@ -27,13 +27,13 @@ test("does not register row-level session deletion shortcuts", () => {
   assert.doesNotMatch(source, /onKeyDown=\{handleKeyDown\}/);
 });
 
-test("置顶装饰标记在桌面选中和悬浮时保持置顶显示", () => {
-  assert.match(source, /paddingRight: isPinned \? 32 : 8/);
+test("彩色时间卡片保留颜色，移除后方图钉", () => {
+  assert.match(source, /paddingRight: 8/);
   assert.match(source, /background: mutations\.confirmDelete \? "color-mix\(in srgb, #ef4444 8%, var\(--bg-panel\)\)" : isSelected/);
-  assert.match(source, /isPinned && <button type="button" data-session-pin-marker/);
-  assert.match(source, /data-session-pin-marker[\s\S]*?zIndex: 3/);
-  assert.match(source, /background: pinColorStyle\.background, borderBottomLeftRadius: 5/);
-  assert.match(source, /PinIcon size=\{12\}[^>]*transform: "rotate\(45deg\)"/);
+  assert.match(source, /data-session-pin-marker data-session-time/);
+  assert.match(source, /textOverflow: "ellipsis"/);
+  assert.match(source, /color-mix\(in srgb, \$\{pinColorStyle\.background\} 18%/);
+  assert.doesNotMatch(source, /PinIcon size=\{11\} fill="currentColor"/);
   assert.match(source, /PinIcon size=\{17\}/);
   assert.match(source, /PinIcon size=\{14\}/);
   assert.match(source, /aria-pressed=\{tone === "pin" \|\| tone === "topPin" \? pressed : undefined\}/);

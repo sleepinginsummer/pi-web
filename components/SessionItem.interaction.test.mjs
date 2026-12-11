@@ -31,7 +31,7 @@ const session = {
   firstMessage: "Stable hover title",
 };
 
-test("桌面操作层垂直居中且悬浮前后几何稳定", () => {
+test("桌面操作层与时间卡片并排且悬浮前后几何稳定", () => {
   render(React.createElement(
     I18nProvider,
     null,
@@ -72,7 +72,7 @@ test("桌面操作层垂直居中且悬浮前后几何稳定", () => {
   assert.equal(slot.style.pointerEvents, "none");
   assert.ok(row.querySelector("[data-session-pin-marker]"));
 });
-test("运行状态位于卡片外侧且移动端标题最多两行", () => {
+test("运行状态位于卡片外侧且两端标题保持单行", () => {
   for (const enabled of [false, true]) {
     const { unmount } = render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
       session: { ...session, name: "超长会话标题".repeat(12) },
@@ -86,8 +86,8 @@ test("运行状态位于卡片外侧且移动端标题最多两行", () => {
     assert.equal(row.contains(status), false, "状态不能挤占卡片内部布局");
     assert.equal(row.querySelector("[data-session-meta] .session-running-indicator"), null);
     const title = row.querySelector("[data-session-title]");
-    assert.equal(title.style.whiteSpace, enabled ? "normal" : "nowrap");
-    assert.equal(title.style.webkitLineClamp, enabled ? "2" : "");
+    assert.equal(title.style.whiteSpace, "nowrap");
+    assert.equal(title.style.textOverflow, "ellipsis");
     unmount();
   }
 });
@@ -297,5 +297,44 @@ test("桌面右键会话行在指针处打开与 ⋯ 相同的菜单；宿主认
     assert.equal(document.querySelector('[role="menu"]'), null);
   } finally {
     window.removeEventListener(SESSION_ROW_CONTEXT_MENU_EVENT, claim);
+  }
+});
+
+test("两端的标记卡片只显示时间，点击选色不打开会话", () => {
+  for (const enabled of [false, true]) {
+    let opened = 0;
+    const colors = [];
+    const element = (isPinned) => React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+      session,
+      status: { isSelected: false, isPinned, pinColor: "orange" },
+      mobile: { enabled, swipeOpen: false, onSwipeOpenChange() {} },
+      actions: { onClick() { opened += 1; }, onSetPinColor(color) { colors.push(color); } },
+    }));
+    const mounted = render(element(true));
+    const row = document.querySelector("[data-session-row]");
+    const capsule = row.querySelector("[data-session-pin-marker]");
+    assert.ok(capsule.matches("[data-session-time]"));
+    assert.doesNotMatch(capsule.textContent, /·/);
+    assert.equal(capsule.querySelector("svg"), null);
+    assert.equal(capsule.style.flexShrink, "0");
+    assert.equal(capsule.style.height, "18px");
+    const timeGeometry = [capsule.style.width, capsule.style.padding, capsule.style.boxSizing, capsule.style.marginLeft];
+    assert.equal(capsule.style.justifyContent, "flex-end");
+    assert.equal(row.querySelectorAll("[data-session-time]").length, 1);
+    fireEvent.mouseEnter(row);
+    assert.notEqual(capsule.style.visibility, "hidden");
+    fireEvent.click(capsule);
+    assert.equal(opened, 0);
+    fireEvent.click(row.querySelector('[data-session-pin-color="blue"]'));
+    assert.deepEqual(colors, ["blue"]);
+    assert.equal(opened, 0);
+    assert.ok(row.querySelector("[data-session-title]"));
+    mounted.rerender(element(false));
+    assert.equal(row.querySelector("[data-session-pin-marker]"), null);
+    assert.ok(row.querySelector("[data-session-time]").textContent.trim());
+    const plainTime = row.querySelector("[data-session-time]");
+    assert.deepEqual([plainTime.style.width, plainTime.style.padding, plainTime.style.boxSizing, plainTime.style.marginLeft], timeGeometry);
+    assert.equal(plainTime.style.textAlign, "right");
+    mounted.unmount();
   }
 });

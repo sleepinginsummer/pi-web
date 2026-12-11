@@ -462,7 +462,7 @@ function SessionRowContent({ session, view, actions }: {
   session: SessionInfo;
   view: {
     title: string;
-    status: Required<Pick<SessionItemStatus, "isSelected" | "isPinned" | "isTopPinned">> & Pick<SessionItemStatus, "isRunning" | "isAwaitingInput" | "backgroundCommands" | "nextScheduledTaskAt" | "isUnread" | "startingFirstMessage">;
+    status: Required<Pick<SessionItemStatus, "isSelected" | "isPinned" | "isTopPinned">> & Pick<SessionItemStatus, "isRunning" | "isAwaitingInput" | "backgroundCommands" | "nextScheduledTaskAt" | "isUnread" | "startingFirstMessage" | "pinColor">;
     isMobile: boolean;
     hovered: boolean;
     menuAnchor: SidebarMenuAnchor | null;
@@ -474,6 +474,7 @@ function SessionRowContent({ session, view, actions }: {
     onMenuAnchorChange: (anchor: SidebarMenuAnchor | null) => void;
     onToggleTopPinned?: (event: MouseEvent<HTMLButtonElement>) => void;
     onTogglePinned: (event: MouseEvent<HTMLButtonElement>) => void;
+    onPickPinColor: () => void;
     onRename: (event: MouseEvent<HTMLButtonElement>) => void;
     onDelete: (event: MouseEvent<HTMLButtonElement>) => void;
   };
@@ -482,7 +483,8 @@ function SessionRowContent({ session, view, actions }: {
   const menuOpen = menuAnchor !== null;
   const { isSelected, isRunning, backgroundCommands = 0, nextScheduledTaskAt = null, isUnread, isPinned, isTopPinned, startingFirstMessage } = status;
   const { depth, hasChildren, collapsed } = tree;
-  const { onToggleCollapse, onMenuAnchorChange, onToggleTopPinned, onTogglePinned, onRename, onDelete } = actions;
+  const { onToggleCollapse, onMenuAnchorChange, onToggleTopPinned, onTogglePinned, onPickPinColor, onRename, onDelete } = actions;
+  const pinColorStyle = SESSION_PIN_COLORS[status.pinColor ?? DEFAULT_SESSION_PIN_COLOR];
   const { locale, t } = useI18n();
   const title = startingFirstMessage === undefined
     ? view.title
@@ -495,7 +497,7 @@ function SessionRowContent({ session, view, actions }: {
         return modelBrandIcon?.vendor ? `${modelBrandIcon.vendor} · ${label}` : label;
       })()
     : undefined;
-  // 桌面单行、移动端标题最多两行；右侧保留短时间，完整信息在悬停提示中。
+  // 标题单行省略，时间卡片单独保留宽度，标记颜色仍可点击选择。
   const branchLine = session.currentBranch ? `\n${session.isWorktree ? "Worktree" : "当前分支"}: ${session.currentBranch}` : "";
   const rowTooltip = `${title}\n${formatRelativeTime(session.modified, locale)} · ${t("sidebar.messagesCount", { count: session.messageCount })}${project ? ` · ${project.path}` : ""}${branchLine}`;
   const showActions = !isMobile && (hovered || menuOpen);
@@ -504,13 +506,16 @@ function SessionRowContent({ session, view, actions }: {
       {depth > 0 && (
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true"><rect x="5" y="7" width="14" height="11" rx="2" /><path d="M9 11h.01M15 11h.01M9 15h6M12 7V4M10 4h4" /></svg>
       )}
-      <div title={rowTooltip} style={{ position: "relative", flex: 1, minWidth: 0, height: "100%", display: "flex", alignItems: "center", gap: 6, boxSizing: "border-box" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 0, color: isSelected ? "var(--session-selected-text)" : "var(--text)", fontSize: isMobile ? 14 : 13, fontWeight: isSelected ? 600 : isUnread ? 500 : 400, lineHeight: 1.3 }}>
-          {modelBrandIcon && <ModelBrandIcon resolved={modelBrandIcon} size={14} title={modelTooltip} />}
-          <span data-session-title style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: isMobile ? "normal" : "nowrap", minWidth: 0, ...(isMobile ? { display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflowWrap: "anywhere" } as const : {}) }}>{title}</span>
-        </div>
-        {/* 右侧一列：悬停出现操作时整列让位（visibility），行宽不跳。 */}
-        <div data-session-meta style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0, maxWidth: "45%", minWidth: 0, color: "var(--text-dim)", fontSize: 11, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums", visibility: showActions ? "hidden" : "visible" }}>
+      <div title={rowTooltip} style={{ position: "relative", flex: 1, minWidth: 0, height: "100%", display: "flex", alignItems: "center", gap: 8, boxSizing: "border-box" }}>
+        {modelBrandIcon && <ModelBrandIcon resolved={modelBrandIcon} size={14} title={modelTooltip} />}
+        <div data-session-title-flow style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", color: isSelected ? "var(--session-selected-text)" : "var(--text)", fontSize: isMobile ? 14 : 13, fontWeight: isSelected ? 600 : isUnread ? 500 : 400, lineHeight: "18px" }}>
+          {isPinned ? (
+            <button type="button" data-session-pin-marker data-session-time title={t("sidebar.pinColor")} aria-label={t("sidebar.pinColor")} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onPickPinColor(); }} style={{ order: 3, flexShrink: 0, display: "inline-flex", alignItems: "center", justifyContent: "flex-end", boxSizing: "border-box", height: 18, marginLeft: 8, padding: "0 5px", border: "none", borderRadius: 4, background: `color-mix(in srgb, ${pinColorStyle.background} 18%, var(--bg-panel))`, color: `color-mix(in srgb, ${pinColorStyle.background} 65%, var(--text))`, fontSize: 11, lineHeight: "18px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap", cursor: "pointer", touchAction: "manipulation" }}>
+              {formatShortRelativeTime(session.modified, locale)}
+            </button>
+          ) : <span data-session-time title={session.modified} style={{ order: 3, flexShrink: 0, height: 18, boxSizing: "border-box", padding: "0 5px", textAlign: "right", marginLeft: 8, color: "var(--text-dim)", fontSize: 11, lineHeight: "18px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{formatShortRelativeTime(session.modified, locale)}</span>}
+          <span data-session-title style={{ order: 0, flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{title}</span>
+        <span data-session-meta style={{ order: 1, maxWidth: "35%", overflow: "hidden", color: "var(--text-dim)", fontSize: 10, whiteSpace: "nowrap", visibility: showActions ? "hidden" : "visible" }}>
           {!isRunning && <SessionStatusIndicator modified={session.modified} backgroundCommands={backgroundCommands} nextScheduledTaskAt={nextScheduledTaskAt} isUnread={isUnread} compact />}
           {session.isWorktree && session.currentBranch && (
             <span style={{ display: "flex", alignItems: "center", gap: 3, color: "var(--accent)", minWidth: 0, overflow: "hidden" }}>
@@ -521,19 +526,23 @@ function SessionRowContent({ session, view, actions }: {
           {project && (
             <span data-session-project title={project.path} style={{ color: "var(--text-muted)", fontWeight: 500, minWidth: "2.5ch", overflow: "hidden", textOverflow: "ellipsis" }}>{project.name}</span>
           )}
-          <span title={session.modified} style={{ flexShrink: 0, fontSize: isPinned ? 10 : undefined }}>{formatShortRelativeTime(session.modified, locale)}</span>
-        </div>
+        </span>
         {!isMobile && (
           <div
             data-session-actions
             style={{
-              position: "absolute",
+              position: "relative",
               top: 0,
               right: 0,
+              order: 2,
+              flexShrink: 0,
+              display: showActions ? "flex" : "none",
               width: DESKTOP_SESSION_ACTIONS_WIDTH,
-              height: "100%",
-              // 容器只负责定位：命中交给里面的按钮，否则 hover 时它会盖住标题右半边，
-              // 点标题会落到这些按钮上。
+              height: 24,
+              background: "var(--bg-panel)",
+              borderRadius: 5,
+              visibility: showActions ? "visible" : "hidden",
+              // 操作与时间卡片并排，出现时只压缩标题，不遮住时间或选色入口。
               pointerEvents: "none",
               zIndex: 2,
             }}
@@ -552,6 +561,7 @@ function SessionRowContent({ session, view, actions }: {
             )}
           </div>
         )}
+        </div>
       </div>
       {hasChildren && (
         <button type="button" onClick={(event) => { event.stopPropagation(); onToggleCollapse?.(); }} title={collapsed ? "Expand forks" : "Collapse forks"} style={{ width: 20, height: 20, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, flexShrink: 0, background: "none", border: "none", color: "var(--text-dim)", transform: collapsed ? "rotate(-90deg)" : "none", transition: "transform 0.15s" }}><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polyline points="2 3.5 5 6.5 8 3.5" /></svg></button>
@@ -570,10 +580,8 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
   const menuOpen = menuAnchor !== null;
   const [pinColorPickerOpen, setPinColorPickerOpen] = useState(false);
   const rowHeight = sessionRowHeight(isMobile);
-  const pinColorStyle = SESSION_PIN_COLORS[pinColor];
   const displayFirstMessage = parseSkillMessage(session.firstMessage)?.displayText ?? session.firstMessage;
   const title = session.name || displayFirstMessage.slice(0, 50) || session.id.slice(0, 12);
-  const { t } = useI18n();
   const mutations = useSessionItemMutations({ session, title, onRenamed, onDeleted, onSwipeOpenChange });
   const showPinColorPicker = pinColorPickerOpen && isPinned && !mutations.renaming && !mutations.confirmDelete;
   const swipeActionWidth = SESSION_SWIPE_ACTION_BUTTON_WIDTH * (onToggleTopPinned ? 4 : 3);
@@ -680,14 +688,13 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
         onContextMenu={isMobile || mutations.confirmDelete || mutations.renaming || showPinColorPicker ? undefined : handleContextMenu}
         onMouseEnter={handleRowMouseEnter}
         onMouseLeave={handleRowMouseLeave}
-        style={{ width: "100%", height: rowHeight - 2, marginTop: 1, boxSizing: "border-box", display: "flex", position: "relative", zIndex: 1, alignItems: "center", paddingLeft: depth > 0 ? depth * 12 + 10 : 10, paddingRight: isPinned ? 32 : 8, borderRadius: 7, cursor: mutations.confirmDelete || mutations.renaming ? "default" : "pointer",
+        style={{ width: "100%", height: rowHeight - 2, marginTop: 1, boxSizing: "border-box", display: "flex", position: "relative", zIndex: 1, alignItems: "center", paddingLeft: depth > 0 ? depth * 12 + 10 : 10, paddingRight: 8, borderRadius: 7, cursor: mutations.confirmDelete || mutations.renaming ? "default" : "pointer",
           // 选中态是内缩圆角浅蓝块，不再画通栏底色和左侧蓝条。移动端底色必须不透明：
           // 左滑按钮就在它下面，半透明（深色主题的选中色）会让按钮透出来。
           background: mutations.confirmDelete ? "color-mix(in srgb, #ef4444 8%, var(--bg-panel))" : isSelected ? (isMobile ? "linear-gradient(var(--session-selected-bg), var(--session-selected-bg)) var(--bg)" : "var(--session-selected-bg)") : hovered || menuOpen ? "var(--bg-hover)" : isMobile ? "var(--bg)" : "transparent",
           boxShadow: mutations.confirmDelete ? "inset 0 0 0 1px rgba(239,68,68,0.45)" : undefined,
           transform: isMobile ? `translateX(${swipe.offset}px)` : "none", transition: swipe.dragging ? "none" : "background 0.1s, transform 0.18s ease-out", touchAction: isMobile ? "pan-y" : "auto", willChange: isMobile ? "transform" : "auto", opacity: mutations.deleting ? 0.5 : 1, gap: 6, overflow: "hidden" }}
       >
-        {isPinned && <button type="button" data-session-pin-marker title={t("sidebar.pinColor")} aria-label={t("sidebar.pinColor")} aria-expanded={showPinColorPicker} onClick={(event) => { event.stopPropagation(); setPinColorPickerOpen((open) => !open); }} style={{ position: "absolute", top: 0, right: 0, width: 24, height: 16, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, border: "none", background: pinColorStyle.background, borderBottomLeftRadius: 5, color: pinColorStyle.foreground, boxShadow: "0 1px 2px rgba(0,0,0,0.24)", cursor: "pointer", zIndex: 3 }}><PinIcon size={12} strokeWidth={2.4} aria-hidden="true" style={{ transform: "rotate(45deg)" }} /></button>}
         {mutations.deleteStep ? (
           <SessionDeleteConfirm title={title} step={mutations.deleteStep} onChoose={mutations.chooseDeleteMode} onConfirm={(mode) => void mutations.performDelete(mode)} onBack={mutations.backToDeleteChoice} onCancel={mutations.cancelDelete} />
         ) : mutations.renaming ? (
@@ -699,14 +706,14 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
             session={session}
             view={{
               title,
-              status: { isSelected, isRunning, isAwaitingInput, backgroundCommands, nextScheduledTaskAt, startingFirstMessage, isUnread, isPinned, isTopPinned },
+              status: { isSelected, isRunning, isAwaitingInput, backgroundCommands, nextScheduledTaskAt, startingFirstMessage, isUnread, isPinned, isTopPinned, pinColor },
               isMobile,
               hovered,
               menuAnchor,
               tree: { depth, hasChildren, collapsed },
               project,
             }}
-            actions={{ onToggleCollapse, onMenuAnchorChange: setMenuAnchor, onToggleTopPinned: stopAndToggleTopPin, onTogglePinned: stopAndTogglePin, onRename: stopAndRename, onDelete: stopAndDelete }}
+            actions={{ onToggleCollapse, onMenuAnchorChange: setMenuAnchor, onToggleTopPinned: stopAndToggleTopPin, onTogglePinned: stopAndTogglePin, onPickPinColor: () => setPinColorPickerOpen(true), onRename: stopAndRename, onDelete: stopAndDelete }}
           />
         )}
       </div>
