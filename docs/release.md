@@ -1,5 +1,7 @@
 # Release Checklist
 
+> 本 fork 的本地预构建 GitHub Release 使用 [`scripts/release-local.mjs`](../scripts/release-local.mjs)，流程与踩坑记录见[本地发布说明](local-release.md)。下文保留上游 npm / Docker 的发布流程，不用于本 fork 的本次发布。
+
 This repo publishes three artifacts for each release:
 
 - npm package: `@agegr/pi-web`, published by GitHub Actions (`.github/workflows/publish.yml`) when a `v*` tag is pushed

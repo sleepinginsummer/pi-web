@@ -25,6 +25,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npx tsc --noEmit
+      - run: node --test scripts/release-local.test.mjs
       - run: npm test
 
   e2e:
