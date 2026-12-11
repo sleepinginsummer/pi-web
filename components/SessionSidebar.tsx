@@ -358,7 +358,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     const explorer = explorerSectionRef.current;
     if (!shell || !explorer) return;
     const apply = () => {
-      const barHeight = Number.parseFloat(getComputedStyle(shell).getPropertyValue("--explorer-bar-height")) || 34;
+      const barHeight = Number.parseFloat(getComputedStyle(shell).getPropertyValue("--explorer-bar-height")) || 36;
       shell.style.setProperty("--explorer-float-padding", `${Math.max(0, explorer.offsetHeight - barHeight)}px`);
     };
     apply();

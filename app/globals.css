@@ -39,7 +39,9 @@
   --rail-active-bg: var(--bg);
   --session-selected-bg: var(--bg-selected);
   --session-selected-text: var(--accent);
-  --explorer-bar-height: 34px;
+  /* 文件浏览器底栏：与聊天区底部的扩展状态条（36px）同高，
+   * 两条底栏的上边框才会连成一条线。 */
+  --explorer-bar-height: 36px;
 }
 
 :root,
@@ -4578,6 +4580,12 @@ span.token.table {
   flex-shrink: 0;
   height: 32px;
   padding: 0 4px 0 2px;
+}
+
+/* 收起时头部撑满整条底栏（去掉 1px 上边框），标签和右侧状态条那行垂直对齐；
+ * 展开后仍按 32px 的行高排，不受影响。 */
+.sidebar-explorer-section:not(.is-open) .sidebar-explorer-header {
+  height: 100%;
 }
 
 .sidebar-explorer-section.is-open .sidebar-explorer-header {

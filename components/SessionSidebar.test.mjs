@@ -173,6 +173,18 @@ test("文件浏览器是浮出的底栏：展开不改变列表高度", () => {
   assert.match(sidebarCssSource, /\.sidebar-explorer-section\.is-open \{[^}]*height: min\(62%, 460px\);/s);
 });
 
+test("文件浏览器底栏和聊天区底部状态条等高，两条上边框连成一条线", async () => {
+  const statusBarSource = await readFile(new URL("./ExtensionStatusBar.tsx", import.meta.url), "utf8");
+  const statusBarHeight = statusBarSource.match(/height: (\d+), padding: "0 10px"/);
+  assert.ok(statusBarHeight, "状态条应在内联样式里写死高度");
+  // 两条底栏并排，高度不一致时上边框会错开几像素。
+  assert.match(
+    sidebarCssSource,
+    new RegExp(`--explorer-bar-height: ${statusBarHeight[1]}px`),
+    "文件浏览器底栏高度必须跟随状态条高度",
+  );
+});
+
 test("消息视图导轨只显示未读与等待，不显示运行中转圈", async () => {
   const railCountsSource = await readFile(new URL("../lib/sidebar-rail-counts.ts", import.meta.url), "utf8");
   // 消息视图：红点是未读消息条数，运行中转圈只落在置顶 / 团队 / 项目上。
