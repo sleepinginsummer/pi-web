@@ -87,3 +87,14 @@ test("the preview says why there is no picture", () => {
   assert.match(body({ code: "x", status: "failed" }), /mermaid-block-error">Couldn&#x27;t load from plantuml.com</);
   assert.doesNotMatch(body({ code: "x", status: "tooLong" }), /<img/);
 });
+
+test("审批记录有上限，最早的源码会被淘汰", () => {
+  const first = "@startuml\noldest\n@enduml";
+  approvePlantUmlSource(first);
+  for (let index = 0; index < 200; index += 1) approvePlantUmlSource(`@startuml\nlater-${index}\n@enduml`);
+
+  const oldest = render(React.createElement(PlantUmlBlock, { code: first, lang: "plantuml" }));
+  assert.match(oldest, />Render on plantuml.com</, "最早那份不再自动展开");
+  const newest = render(React.createElement(PlantUmlBlock, { code: "@startuml\nlater-199\n@enduml", lang: "plantuml" }));
+  assert.match(newest, />Source</);
+});

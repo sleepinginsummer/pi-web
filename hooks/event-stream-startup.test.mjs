@@ -501,6 +501,12 @@ function mountHistory(env, { alive, fetchContext } = {}) {
       return fetchContext?.() ?? Promise.resolve({ kind: "loaded", snapshot: { version: "v2", messages: ["旧消息", "空档内完成的回复"] }, leafId: "new-leaf" });
     },
     contextLoaderRef: { current: { run: async (_sid, task, commit) => commit(await task(new AbortController().signal)) } },
+    // 挂载时就捕获的管理器实例（清理时用），沙箱要给出它们的替身。
+    contextRefreshSchedulerRef: { current: { cancel() {} } },
+    shadowLifecycleRef: { current: { reset() {} } },
+    navigationChainRef: { current: new Map() },
+    navigationGenerationRef: { current: new Map() },
+    releaseUnconfirmedSendRef: { current() {} },
     deleteSessionViewSnapshot() {}, loadSessionDetails() {},
     commitContextSnapshot: (sid, snapshot, leafId, options) => { commits.push({ sid, snapshot, leafId, options }); return true; },
   });

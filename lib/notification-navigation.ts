@@ -17,6 +17,8 @@ export function openNotificationTarget(rawUrl: string): void {
     detail: { url },
   });
   if (window.dispatchEvent(event)) {
+    // 没有应用内监听者（独立窗口/旧页面）时的刻意回退：整页导航到目标会话。
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- 应用内没有监听者时只能整页导航
     window.location.assign(url);
   }
 }

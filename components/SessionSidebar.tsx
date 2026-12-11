@@ -5,7 +5,6 @@ import { parseUnreadMarks, sameMarksOr, serializeUnreadMarks, UNREAD_SESSIONS_ST
 import { useSessionReadReceipt } from "@/hooks/useSessionReadReceipt";
 import { useEffect, useState, useCallback, useMemo, useRef, type ReactNode } from "react";
 import type { SessionInfo, WorktreeState } from "@/lib/types";
-import { isHiddenRelation } from "@/lib/session-family";
 import { countFaviconUnread, syncFaviconBadge } from "@/lib/favicon-badge";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -18,15 +17,13 @@ import { expandSidebarProject, resolveSidebarProjectMove, groupSidebarProjects, 
 import { portablePathIdentity, samePortablePath } from "@/lib/path-equality";
 import { commitCustomProjectSelection } from "@/lib/custom-project-selection";
 import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
-import { DirectoryPicker } from "./DirectoryPicker";
 import { DismissButton } from "./DismissButton";
-import { FileExplorer, type FileExplorerHandle } from "./FileExplorer";
+import type { FileExplorerHandle } from "./FileExplorer";
+import { LazyDirectoryPicker, LazyFileExplorer, LazyTeamSidebarSection, LazyTrashPanel } from "./lazy";
 import { PinnedSessionsSection, PROJECT_DRAG_TYPE, ProjectSection, type SessionTreeSharedProps } from "./ProjectSection";
 import { useReorderDrag } from "@/hooks/useReorderDrag";
 import { collectTopPinnedSessionIds } from "@/lib/session-tree";
-import { TrashPanel } from "./TrashPanel";
 import { SessionSearch } from "./SessionSearch";
-import { TeamSidebarSection } from "./TeamSidebarSection";
 import { SidebarRail, type SidebarRailCounts, type SidebarRailView } from "./SidebarRail";
 import { buildRailCounts, nextInCycle, resolveSessionBucket, unreadSessionsForView } from "@/lib/sidebar-rail-counts";
 import { SidebarMessages } from "./SidebarMessages";
@@ -1000,7 +997,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
       )}
       <div className="sidebar-panel">
       {customPathOpen && (
-        <DirectoryPicker
+        <LazyDirectoryPicker
           initialPath={customPathValue || undefined}
           busy={customPathValidating}
           error={customPathError}
@@ -1012,7 +1009,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
         />
       )}
       {trashOpen && (
-        <TrashPanel
+        <LazyTrashPanel
           onClose={() => setTrashOpen(false)}
           // 恢复后保持面板打开，便于连续恢复多个会话；侧边栏同步刷新
           onRestored={() => loadSessions()}
@@ -1275,7 +1272,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           };
           return (
             <>
-              {railView === "teams" && <TeamSidebarSection
+              {railView === "teams" && <LazyTeamSidebarSection
                 teams={teams}
                 collapsedTeamIds={collapsedTeams}
                 onToggleTeamCollapsed={(teamId) => setCollapsedGroups("team", [teamId], !collapsedTeams.has(teamId))}
@@ -1509,8 +1506,8 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           )}
           {explorerOpen && (
             <div ref={explorerScrollRef} className="scrollbar-subtle" style={{ flex: 1, overflowY: "auto", overflowX: "hidden" }}>
-              <FileExplorer
-                ref={fileExplorerRef}
+              <LazyFileExplorer
+                handleRef={fileExplorerRef}
                 cwd={selectedCwd ?? selectedCwdProp!}
                 onOpenFile={onOpenFile ?? (() => {})}
                 refreshKey={explorerKey}

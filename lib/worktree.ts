@@ -400,6 +400,8 @@ async function loadWorktrees(cwd: string): Promise<WorktreeInfo[]> {
   // them prunable yet.
   return (await listRegisteredWorktrees(cwd))
     .filter((worktree) => !worktree.missing)
+    // 只为把 missing 从返回值里去掉，`_missing` 本身不用。
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 解构取其余键
     .map(({ missing: _missing, ...worktree }, index) => ({ ...worktree, isMain: index === 0 }));
 }
 

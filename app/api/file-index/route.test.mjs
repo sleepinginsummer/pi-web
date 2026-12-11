@@ -59,3 +59,67 @@ test("the @ index lists a file in a merge conflict once", async () => {
 
   assert.deepEqual((await list(root)).sort(), ["keep.txt", "new file.txt", "other.txt"]);
 });
+
+test("缓存按 LRU 淘汰最久未用的目录，而不是整体清空", async () => {
+  const dirs = [];
+  for (let index = 0; index < 21; index += 1) {
+    const dir = path.join(base, `lru-${index}`);
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "a.txt"), "x");
+    allowFileRoot(dir);
+    dirs.push(dir);
+  }
+  for (const dir of dirs) await list(dir);
+
+  const cache = globalThis.__piFileIndexCache;
+  assert.equal(cache.size, 20, "超过上限只淘汰，不清空");
+  assert.equal(cache.has(dirs[0]), false, "最久未用的目录被淘汰");
+  assert.equal(cache.has(dirs[1]), true, "其余条目仍然可用");
+
+  await list(dirs[0]);
+  assert.equal(cache.has(dirs[1]), false, "再次命中会把目录移到最新一端");
+  assert.equal(cache.has(dirs[2]), true);
+});
+
+test("同一目录的并发冷查询只扫描一次", async () => {
+  const dir = path.join(base, "inflight");
+  fs.mkdirSync(dir);
+  for (let index = 0; index < 20; index += 1) fs.mkdirSync(path.join(dir, `d${index}`));
+  allowFileRoot(dir);
+
+  const original = fs.promises.readdir;
+  let reads = 0;
+  fs.promises.readdir = async (...args) => {
+    reads += 1;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return original.apply(fs.promises, args);
+  };
+  try {
+    const [first, second] = await Promise.all([list(dir), list(dir)]);
+    assert.deepEqual(first, second);
+    assert.equal(reads, 21, "根目录 + 20 个子目录各读一次");
+  } finally {
+    fs.promises.readdir = original;
+  }
+});
+
+test("非 Git 目录的遍历不会阻塞事件循环", async () => {
+  const dir = path.join(base, "async-walk");
+  for (let index = 0; index < 60; index += 1) {
+    fs.mkdirSync(path.join(dir, `sub${index}`, "nested"), { recursive: true });
+    for (let file = 0; file < 5; file += 1) {
+      fs.writeFileSync(path.join(dir, `sub${index}`, `f${file}.txt`), "x");
+    }
+  }
+  allowFileRoot(dir);
+
+  let completed = false;
+  const pending = list(dir).then((files) => {
+    completed = true;
+    return files;
+  });
+  // 同步 readdir 遍历会在任何一个定时器跑起来之前读完并返回。
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(completed, false, "遍历必须在 await 之间让出事件循环");
+  assert.equal((await pending).length, 60 * 5);
+});

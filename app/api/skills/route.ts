@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { existsSync, readFileSync, writeFileSync } from "fs";
+import { readFile, stat, writeFile } from "fs/promises";
 import { homedir } from "os";
 import path from "path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -35,27 +35,39 @@ async function getSkillEditRoots(): Promise<Set<string>> {
   // the real target sits outside getAgentDir(). Allow the global skills root
   // too (the SDK always treats ~/.agents/skills as trusted).
   const globalSkillsDir = path.join(homedir(), ".agents", "skills");
-  if (existsSync(globalSkillsDir)) allowedRoots.add(globalSkillsDir);
+  try {
+    // 只在打开了才加入：这里做的是「目录存在吗」的一次性探测。
+    const stats = await stat(globalSkillsDir);
+    if (stats.isDirectory()) allowedRoots.add(globalSkillsDir);
+  } catch {
+    // 没有全局技能目录。
+  }
   return allowedRoots;
 }
 
 /** Edits one SKILL.md, or returns the status and message that refused it. */
-function toggleSkillFile(
+async function toggleSkillFile(
   filePath: string,
   disableModelInvocation: boolean,
   allowedRoots: Set<string>,
-): { status: number; error: string } | null {
+): Promise<{ status: number; error: string } | null> {
   // Skills are SKILL.md or *.md files. The allowed roots also hold settings,
   // auth.json and project files, whose top a frontmatter edit would break.
   if (path.extname(filePath).toLowerCase() !== ".md") return { status: 400, error: "Not a skill file" };
-  if (!existsSync(filePath)) return { status: 404, error: "file not found" };
+  // 先确认文件存在（必要时才给 404），再走允许根校验，最后才读内容：
+  // 顺序不能反过来，否则未授权的文件也会被读进内存。
+  try {
+    await stat(filePath);
+  } catch {
+    return { status: 404, error: "file not found" };
+  }
   if (!isExistingFilePathAllowed(filePath, allowedRoots)) {
     return { status: 403, error: "Access denied" };
   }
-  const content = readFileSync(filePath, "utf8");
+  const content = await readFile(filePath, "utf8");
   const updated = setDisableModelInvocation(content, disableModelInvocation);
   // A skill already in the requested state keeps its file and mtime.
-  if (updated !== content) writeFileSync(filePath, updated, "utf8");
+  if (updated !== content) await writeFile(filePath, updated, "utf8");
   return null;
 }
 
@@ -84,7 +96,7 @@ export async function PATCH(req: Request) {
       const results: SkillToggleResult[] = [];
       for (const target of new Set(filePaths as string[])) {
         try {
-          const refused = toggleSkillFile(target, disableModelInvocation, allowedRoots);
+          const refused = await toggleSkillFile(target, disableModelInvocation, allowedRoots);
           results.push(refused ? { filePath: target, error: refused.error } : { filePath: target });
         } catch (e) {
           results.push({ filePath: target, error: errorMessage(e) });
@@ -94,7 +106,7 @@ export async function PATCH(req: Request) {
     }
 
     if (!filePath) return NextResponse.json({ error: "filePath required" }, { status: 400 });
-    const refused = toggleSkillFile(filePath, disableModelInvocation, await getSkillEditRoots());
+    const refused = await toggleSkillFile(filePath, disableModelInvocation, await getSkillEditRoots());
     if (refused) return NextResponse.json({ error: refused.error }, { status: refused.status });
     return NextResponse.json({ success: true });
   } catch (e) {

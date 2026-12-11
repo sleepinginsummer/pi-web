@@ -20,7 +20,6 @@ import type { SessionEntry } from "@/lib/types";
 import { readSubagentRun, readSubagentSessionResources } from "@/lib/subagents";
 import { readSideRelation, sideOwnEntries } from "@/lib/side-session";
 import { readSessionToolSelection } from "@/lib/session-tool-selection";
-import { jsonResponse } from "@/lib/json-response";
 import { attachTranscriptNotices, hasAnyNoticeEnabled, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
 import { readIndexedSessionFullView } from "@/lib/session-content-index";
 import { sessionExternalWritePayload } from "@/lib/session-external-write";

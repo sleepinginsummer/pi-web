@@ -4,6 +4,7 @@ import { lazy, memo, Suspense, useEffect, useRef, useState, type ReactNode } fro
 import { useTheme } from "@/hooks/useTheme";
 import { useI18n } from "@/hooks/useI18n";
 import { copyText } from "@/lib/clipboard";
+import { renderMermaidDiagram } from "@/lib/mermaid-runtime";
 
 // 代码高亮按需加载（见 lib/prism-languages.ts）：主 bundle 不再包含
 // react-syntax-highlighter 的全量语言表，首次遇到代码块时才加载对应语言 chunk。
@@ -55,24 +56,11 @@ export function MermaidBlock({ code, isStreaming, defaultPreview = false }: Merm
     setRenderState({ key: currentKey, status: "loading" });
 
     const render = async () => {
-      const { default: mermaid } = await import("mermaid");
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "strict",
-        suppressErrorRendering: true,
-        theme: isDark ? "dark" : "default",
-      });
-
-      const parsed = await mermaid.parse(code, { suppressErrors: true });
-      if (!parsed) throw new Error("Invalid Mermaid diagram");
-
-      const id =
-        typeof crypto !== "undefined" && "randomUUID" in crypto
-          ? `mermaid-${crypto.randomUUID()}`
-          : `mermaid-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const result = await mermaid.render(id, code);
+      // 加载、主题初始化与渲染都在 lib/mermaid-runtime.ts 的单例队列里串行执行：
+      // mermaid 的配置和测量容器是全局的，多张图并发会互相覆盖。
+      const svg = await renderMermaidDiagram(code, isDark);
       if (!cancelled) {
-        setRenderState({ key: currentKey, status: "ready", svg: result.svg });
+        setRenderState({ key: currentKey, status: "ready", svg });
       }
     };
 

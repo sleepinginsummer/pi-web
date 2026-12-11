@@ -17,6 +17,8 @@ export class LatestContextLoader {
     key: string,
     task: (signal: AbortSignal) => Promise<T>,
     commit: (value: T) => R,
+    // 只为编译期约束：commit 允许异步时这个 rest 参数是必填项，调用方就传不进来。
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 编译期约束，运行时不读
     ...syncGuard: R extends PromiseLike<unknown> ? ["commit 回调必须同步"] : []
   ): Promise<LatestContextResult<R>> {
     this.controllers.get(key)?.abort();

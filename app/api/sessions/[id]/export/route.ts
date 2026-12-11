@@ -1,10 +1,12 @@
 import { randomUUID } from "crypto";
 import { execFile } from "child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { createReadStream, existsSync } from "fs";
+import { mkdtemp, rm, stat } from "fs/promises";
 import { tmpdir } from "os";
 import { basename, dirname, join } from "path";
 import { promisify } from "util";
 import { fileURLToPath, pathToFileURL } from "url";
+import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
 import { resolveSessionPath } from "@/lib/session-reader";
 import { contentDisposition } from "@/lib/content-disposition";
@@ -111,28 +113,51 @@ export async function GET(
     // Per-request private directory. A fixed /tmp/pi-web-export is created by
     // whichever OS user runs the first WebUI process; other users on the same
     // host then cannot write into it and history export fails.
-    const tempDir = mkdtempSync(join(tmpdir(), "pi-web-export-"));
+    const tempDir = await mkdtemp(join(tmpdir(), "pi-web-export-"));
     const sessionBase = basename(filePath, ".jsonl");
     const fileName = `pi-session-${sessionBase}.html`;
     const outputPath = join(tempDir, `${randomUUID()}.html`);
+    // 一份大会话的导出 HTML 可能几十 MB：整份读进堆内存既占峰值也卡住事件循环，
+    // 所以导出完直接流式返还，流结束（或被客户端取消）后再删临时目录。
+    // close 与 error 可能先后触发（取消时两者都会来），cleaned 守卫保证只删一次；
+    // 删除本身走异步 rm，不在响应路径上同步阻塞。
+    let tempDirRemoved = false;
+    const removeTempDir = () => {
+      if (tempDirRemoved) return;
+      tempDirRemoved = true;
+      void rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    };
 
     try {
       await exportSession(filePath, outputPath);
-
-      const html = readFileSync(outputPath, "utf8");
-      return new Response(html, {
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "Content-Disposition": contentDisposition(inline ? "inline" : "attachment", fileName, "session.html"),
-          "Cache-Control": "no-cache",
-          "Content-Security-Policy": "frame-ancestors 'none'",
-          "X-Content-Type-Options": "nosniff",
-          "X-Frame-Options": "DENY",
-        },
-      });
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true });
+    } catch (error) {
+      removeTempDir();
+      throw error;
     }
+
+    let size: number;
+    try {
+      size = (await stat(outputPath)).size;
+    } catch (error) {
+      removeTempDir();
+      throw error;
+    }
+    const fileStream = createReadStream(outputPath);
+    // 'close' 在正常读完与 destroy（客户端取消）时都会触发；和 error 一起都指向
+    // 同一个幂等清理。
+    fileStream.once("close", removeTempDir);
+    fileStream.once("error", removeTempDir);
+    return new Response(Readable.toWeb(fileStream) as ReadableStream<Uint8Array>, {
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": String(size),
+        "Content-Disposition": contentDisposition(inline ? "inline" : "attachment", fileName, "session.html"),
+        "Cache-Control": "no-cache",
+        "Content-Security-Policy": "frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+      },
+    });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

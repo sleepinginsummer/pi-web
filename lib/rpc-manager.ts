@@ -3,8 +3,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAgentSessionFromServices, createAgentSessionServices, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
-import { existsSync, realpathSync, statSync, writeFileSync } from "fs";
-import { resolve } from "path";
+import { existsSync, statSync, writeFileSync } from "fs";
 import type { AgentRuntimeSnapshot, AgentRuntimeState } from "./agent-state";
 import { isDeepStrictEqual } from "util";
 import { validateAgentImages } from "./image-attachments";
@@ -52,7 +51,7 @@ import {
   preferUserPowerShellExtension,
 } from "./project-command-env";
 import { llamaCppExtension } from "./pi-sdk-internals";
-import { invalidateSessionManagerCache, openSessionManager, readLatestSessionEntryId } from "./session-reader";
+import { openSessionManager } from "./session-reader";
 import { expandSessionReferences, resolveSessionReferenceForSend } from "./session-reference";
 import { computeLiveSessionTotalActiveMs } from "./session-timing";
 import { sinceCompactionThroughputFromEntries } from "./session-throughput";
@@ -403,21 +402,6 @@ const SESSION_SHUTDOWN_DEADLINE_MS = resolveSessionShutdownDeadlineMs();
 /** Bounds `set_model`'s offline provider refresh, as pi's model selector bounds its own. */
 const MODEL_REFRESH_TIMEOUT_MS = 15_000;
 
-const SESSION_REPLACEMENT_COMMAND_TYPES = new Set(["fork", "clone"]);
-// pi writes a session file at the first user message, so a session with no
-// conversation on disk has nothing to copy from yet.
-const UNSAVED_SESSION_FORK_ERROR =
-  "This session has not been saved yet. Send a message before forking it.";
-const COMMANDS_ALLOWED_DURING_SESSION_REPLACEMENT = new Set([
-  "get_state",
-  "get_session_stats",
-  "get_last_assistant_text",
-  "get_tools",
-  "get_commands",
-  "get_argument_completions",
-  "extension_ui_response",
-  "extension_ui_input",
-]);
 export interface RpcSessionStartOptions {
   toolNames?: string[];
   initialModel?: { provider: string; modelId: string };
@@ -556,12 +540,6 @@ export class StoppedBeforeDispatchError extends Error {
     super(message);
     this.name = "StoppedBeforeDispatchError";
   }
-}
-
-/** 跨 bundle 也能认：只按字段判断，不依赖 `instanceof`。 */
-function isStoppedBeforeDispatchError(error: unknown): boolean {
-  if (error instanceof StoppedBeforeDispatchError) return true;
-  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "stopped_before_dispatch";
 }
 
 export class SessionFileConflictError extends Error {

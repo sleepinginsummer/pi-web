@@ -3,6 +3,10 @@
 import { useState, useCallback, useMemo, useRef, useEffect } from "react";
 import type { BranchPreview, SessionEntry, SessionTreeNode } from "@/lib/types";
 import { useI18n } from "@/hooks/useI18n";
+import { hasSessionBranches } from "@/lib/session-branches";
+
+// 既有的导入路径（含测试）继续可用；顶栏改用 lib/session-branches，避免把本组件拉回首屏。
+export { hasSessionBranches };
 
 interface Props {
   tree: SessionTreeNode[];
@@ -102,20 +106,6 @@ function getLabel(entry: SessionEntry): string {
     if (msg.role === "assistant") return "[assistant]";
   }
   return entry.type;
-}
-
-// Does the tree have any branching at all? Iterative: a linear chain has no
-// branching but recursing over it would overflow the stack, so walk with a stack.
-export function hasSessionBranches(nodes: SessionTreeNode[]): boolean {
-  // Sessions branched from the very first message have multiple root nodes.
-  if (nodes.length > 1) return true;
-  const stack: SessionTreeNode[] = [...nodes];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (node.children.length > 1) return true;
-    for (const child of node.children) stack.push(child);
-  }
-  return false;
 }
 
 interface TreeNodeProps {

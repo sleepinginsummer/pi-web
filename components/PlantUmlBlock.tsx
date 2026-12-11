@@ -15,8 +15,18 @@ import { CodeBlock, DiagramZoomDialog, PreviewFrame, PreviewToggleButton } from 
  */
 const approvedSources = new Set<string>();
 
+/** 最多记住这么多份源码：更早的图不会再挂载回来，不设上限会随会话越攒越多。 */
+const APPROVED_SOURCES_MAX = 200;
+
 export function approvePlantUmlSource(code: string): void {
+  // 重新批准同一份源码时移到最新一端，淘汰最久没被批准的。
+  approvedSources.delete(code);
   approvedSources.add(code);
+  while (approvedSources.size > APPROVED_SOURCES_MAX) {
+    const oldest = approvedSources.values().next();
+    if (oldest.done) break;
+    approvedSources.delete(oldest.value);
+  }
 }
 
 export type PlantUmlResult =

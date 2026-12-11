@@ -705,7 +705,6 @@ test("PinnedSessionsSection 置顶分组与 worktree 子分组支持直接新建
 
 test("PinnedSessionsSection 按独立 projectOrder 稳定排序，删掉同项目靠前会话后组序不变且支持组头拖拽重排", () => {
   const test1 = { id: "t1", path: "/s/t1.jsonl", cwd: "/work/test", created: "", modified: "2026-04-01T00:00:00Z", messageCount: 1, firstMessage: "test-1" };
-  const test2 = { id: "t2", path: "/s/t2.jsonl", cwd: "/work/test", created: "", modified: "2026-04-04T00:00:00Z", messageCount: 1, firstMessage: "test-2" };
   const projA = { id: "a1", path: "/s/a1.jsonl", cwd: "/work/alpha", created: "", modified: "2026-04-02T00:00:00Z", messageCount: 1, firstMessage: "alpha-1" };
   const projB = { id: "b1", path: "/s/b1.jsonl", cwd: "/work/beta", created: "", modified: "2026-04-03T00:00:00Z", messageCount: 1, firstMessage: "beta-1" };
   const movedProjects = [];

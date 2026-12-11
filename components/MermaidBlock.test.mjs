@@ -13,7 +13,6 @@ const { MermaidBlock, CodeBlock, downloadMermaidSvg } = await jiti.import("./Mer
 const { I18nContext } = await jiti.import("@/hooks/useI18n");
 const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
 const I18nProvider = createEnglishTestProvider(I18nContext);
-const { loadPrismLanguages } = await jiti.import("@/lib/prism-languages");
 
 // Simple sequenceDiagram for testing
 const mermaidSrc = `sequenceDiagram

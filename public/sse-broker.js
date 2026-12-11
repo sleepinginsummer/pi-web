@@ -276,7 +276,7 @@ async function connectUpstream(state) {
     // 服务端正常结束了这条流（例如会话被回收）：通知并重连。
     eachSubscriber(state, { type: "error", url: state.url });
     scheduleRetry(state);
-  } catch (error) {
+  } catch {
     if (state.phase === "closed" || !isCurrent(state)) return;
     eachSubscriber(state, { type: "error", url: state.url });
     scheduleRetry(state);

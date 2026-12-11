@@ -15,7 +15,7 @@ import {
 import type { TeamRolePreset } from "@/lib/team-role-presets";
 import { THINKING_LEVELS, clampThinkingLevelToSupported, type ThinkingLevel } from "@/lib/thinking-levels";
 import type { SessionInfo } from "@/lib/types";
-import { DirectoryPicker } from "./DirectoryPicker";
+import { LazyDirectoryPicker } from "./lazy";
 import { lookupModelDisplayName, ModelBrandIcon, useResolvedModelBrandIcon } from "./ModelBrandIcon";
 import { AwaitingInputSessionIndicator, RunningSessionIndicator, UnreadSessionIndicator } from "./SessionItem";
 import { TeamDirectoryLabel } from "./TeamDirectoryLabel";
@@ -1310,7 +1310,7 @@ function CreateTeamModal({
         </form>
       </dialog>
       {dirPickerOpen && (
-        <DirectoryPicker
+        <LazyDirectoryPicker
           initialPath={cwd || undefined}
           onCancel={() => setDirPickerOpen(false)}
           onSelect={(path) => {
@@ -1562,7 +1562,7 @@ function MemberModal({
         </form>
       </div>
       {dirPickerOpen && (
-        <DirectoryPicker
+        <LazyDirectoryPicker
           initialPath={cwd || leaderCwd || undefined}
           onCancel={() => setDirPickerOpen(false)}
           onSelect={(path) => {

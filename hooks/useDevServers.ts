@@ -42,13 +42,16 @@ export function useDevServers(cwd: string | null | undefined) {
   );
 
   const run = useCallback(async (key: string, action: () => Promise<void>) => {
+    // 这次操作属于发起时的项目：收尾只按它自己的项目落地提示，
+    // 于是回调不必依赖 cwd，切换项目后也没有过期闭包可以读到。
+    const requestCwd = cwdRef.current;
     setPending((current) => new Set(current).add(key));
     try {
       await action();
       // 同上：旧项目的成功不能清掉新项目的读取错误。
-      if (cwdRef.current === cwd) setError(null);
+      if (cwdRef.current === requestCwd) setError(null);
     } catch (cause) {
-      if (cwdRef.current === cwd) setError(cause instanceof Error ? cause.message : String(cause));
+      if (cwdRef.current === requestCwd) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setPending((current) => {
         const next = new Set(current);

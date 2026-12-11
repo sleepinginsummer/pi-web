@@ -37,7 +37,10 @@ test("keeps notification delivery and floating queue behind neutral contracts", 
 
 test("keeps top bar responsibilities split into focused controls", () => {
   assert.match(topBar, /function SessionTopBarControls/);
-  assert.match(topBar, /<BranchNavigator/);
+  // 分支导航按需加载（components/lazy.tsx）：顶栏只判断有没有分支，组件进首屏的话
+  // 这次拆分就白做了。
+  assert.match(topBar, /<LazyBranchNavigator/);
+  assert.match(topBar, /import \{ hasSessionBranches \} from "@\/lib\/session-branches"/);
   assert.match(topBar, /<ShadowSessionToggle/);
   assert.match(topBar, /<SessionStatsButton/);
   assert.doesNotMatch(topBar, /AppearanceControls|supportedLocales|toggleTheme|common\.language/);

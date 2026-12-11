@@ -6,8 +6,8 @@ const source = await readFile(new URL("./ChatWindow.tsx", import.meta.url), "utf
 
 test("长会话渲染索引通过一次线性 memo 复用", () => {
   const indexSource = source.slice(
-    source.indexOf("  const messageRenderIndex = useMemo"),
-    source.indexOf("  const inputHistory = useMemo"),
+    source.indexOf("  const historicalRenderIndex = useMemo"),
+    source.indexOf("  const effectiveToolResults = useMemo"),
   );
   const renderSource = source.slice(
     source.indexOf("            {(() => {"),
@@ -18,11 +18,23 @@ test("长会话渲染索引通过一次线性 memo 复用", () => {
   assert.match(indexSource, /const visibleRefIndexByMessage = new Map/);
   assert.match(indexSource, /const writtenFilesByFinalAssistant = new Map/);
   assert.match(indexSource, /for \(let index = 0; index < messages\.length; index\+\+\)/);
-  assert.match(indexSource, /\}, \[activeToolResults, messageCwd, messages, turnAnchors\]\);/);
+  assert.match(indexSource, /\}, \[messageCwd, messages, turnAnchors\]\);/);
+  assert.doesNotMatch(indexSource, /activeToolResults/, "活动工具结果不进这一层");
   assert.doesNotMatch(indexSource, /buildMessageRenderGroups/);
-  assert.match(renderSource, /const \{ toolResults, visibleRefIndexByMessage, writtenFilesByFinalAssistant \} = messageRenderIndex/);
+  assert.match(renderSource, /const \{ visibleRefIndexByMessage, writtenFilesByFinalAssistant \} = messageRenderIndex/);
   assert.doesNotMatch(renderSource, /for \(let j = idx \+ 1; j < messages\.length; j\+\+\)/);
   assert.doesNotMatch(renderSource, /new Map<string, ToolResultMessage>/);
+});
+
+test("工具流式输出期间不重算全会话产物统计", () => {
+  // bash/codemode 每 150ms 更新一次 activeToolResults：产物列表与写入计数只认
+  // 已经结束的结果，流式中间态不能让它们重扫整个会话。
+  assert.match(source, /const completedActiveToolResults = useCompletedToolResults\(activeToolResults\)/);
+  assert.match(source, /const artifactToolResults = useMemo/);
+  assert.match(source, /collectSessionArtifacts\(messages, artifactToolResults, messageCwd\)/);
+  assert.match(source, /countSessionFileMutations\(messages, artifactToolResults\)/);
+  assert.doesNotMatch(source, /collectSessionArtifacts\(messages, messageRenderIndex\.toolResults/);
+  assert.doesNotMatch(source, /countSessionFileMutations\(messages, messageRenderIndex\.toolResults/);
 });
 
 test("助手消息显示时间，流式尾消息隐藏时间并允许分段覆盖", () => {
@@ -65,4 +77,15 @@ test("折叠的过程详情只在展开时构造，不在每次渲染时提前�
   // 计数、耗时和 ref 下标仍要先算出来（摘要行要用），只是不再构造节点。
   assert.match(source, /bucketToolCount \+= countToolCallBlocks\(sliceBlocks\);/);
   assert.match(source, /bucketRefIdx \?\?= visibleRefIndexByMessage\.get\(processIdx\);/);
+});
+
+test("只有当前回合拿活动工具结果，历史消息用稳定引用", () => {
+  // 工具流式输出每 150ms 换一个新的活动结果 Map：整条历史都跟着换引用的话，
+  // 每个 MessageView 的 props 每帧都变，memo 形同虚设。
+  assert.match(source, /const liveToolResults = messageRenderIndex\.toolResults;/);
+  assert.match(source, /const restingToolResults = artifactToolResults;/);
+  assert.match(source, /const toolResultsFor = \(idx: number\) => \(idx >= liveTurnStartIndex \? liveToolResults : restingToolResults\);/);
+  assert.match(source, /toolResults=\{toolResultsFor\(idx\)\}/);
+  assert.match(source, /toolResults=\{liveToolResults\}/);
+  assert.doesNotMatch(source, /toolResults=\{toolResults\}/);
 });

@@ -3,7 +3,6 @@
 import "@/app/settings.css";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
-import { setupPushSubscription } from "@/lib/push-client";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useTheme } from "@/hooks/useTheme";
 import { THEME_OPTIONS } from "@/lib/theme";
@@ -93,8 +92,6 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
   const [queueModes, setQueueModes] = useState<QueueModes | null>(null);
   const [queueModesSaving, setQueueModesSaving] = useState(false);
   const [queueModesError, setQueueModesError] = useState<string | null>(null);
-  const [pushRegistering, setPushRegistering] = useState(false);
-  const [pushStatus, setPushStatus] = useState<{ kind: "ok" | "error"; message: string } | null>(null);
   const [devServersEnabled, setDevServersEnabled] = useState<boolean | null>(null);
   const [devServersSaving, setDevServersSaving] = useState(false);
   const [devServersError, setDevServersError] = useState<string | null>(null);
@@ -400,27 +397,6 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
     }
   };
 
-  const registerPush = async () => {
-    if (pushRegistering) return;
-    setPushRegistering(true);
-    setPushStatus(null);
-    try {
-      if (typeof window === "undefined" || !("Notification" in window)) {
-        throw new Error("unsupported or not permitted");
-      }
-      const permission = Notification.permission === "default"
-        ? await Notification.requestPermission()
-        : Notification.permission;
-      if (permission !== "granted") throw new Error("unsupported or not permitted");
-      const ok = await setupPushSubscription(locale);
-      if (!ok) throw new Error("unsupported or not permitted");
-      setPushStatus({ kind: "ok", message: t("settings.pushRegistered") });
-    } catch (cause) {
-      setPushStatus({ kind: "error", message: `${t("settings.pushRegisterFailed")} ${errorMessage(cause)}` });
-    } finally {
-      setPushRegistering(false);
-    }
-  };
   return (
     <div className="settings-general">
       <section className="settings-general-section">

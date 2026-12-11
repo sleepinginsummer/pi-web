@@ -95,10 +95,6 @@ test("本地发送、外部启动和挂载恢复统一采用主运行入口", ()
     source.indexOf("const handleSend = useCallback"),
     source.indexOf("const executeBash = useCallback"),
   );
-  const mountSource = source.slice(
-    source.indexOf("// Load session on mount"),
-    source.indexOf("onSystemPromptChange?."),
-  );
   const restoreSource = source.slice(
     source.indexOf("const restoreRuntimeFromLoad = useCallback"),
     source.indexOf("const handleRetryBlockedLoad = useCallback"),
@@ -816,7 +812,7 @@ test("最新一次改档失败时，按服务端实际档位回填（并受版�
     mountedRef: { current: true },
     AbortController,
     isThinkingLevel: (value) => typeof value === "string",
-    fetchRuntimeState: (sid) => {
+    fetchRuntimeState: () => {
       const read = Promise.withResolvers();
       states.push({ resolve: read.resolve, reject: read.reject });
       return read.promise;

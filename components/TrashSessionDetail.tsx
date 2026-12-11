@@ -5,12 +5,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "@/hooks/useI18n";
 import { MessageView } from "./MessageView";
-import { ChatMinimap, useMessageRefs } from "./ChatMinimap";
+import { useMessageRefs } from "@/hooks/useMessageRefs";
+import { LazyChatMinimap } from "./lazy";
 import { TrashSessionActions, trashButtonStyle } from "./TrashSessionActions";
 import { ProcessDetailsGroup } from "./ProcessDetailsGroup";
 import { getTurnDurationMs } from "@/lib/turn-duration";
 import { buildMessageRenderGroups } from "@/lib/message-render-groups";
-import { countToolCallBlocks, getDisplayableAssistantBlocks, getTurnAnchors, hasTurnRef, isHiddenCustomMessage, isMessageGroupAnchor } from "@/lib/message-display";
+import { countToolCallBlocks, getDisplayableAssistantBlocks, getTurnAnchors, isHiddenCustomMessage, isMessageGroupAnchor } from "@/lib/message-display";
 import { getFinalAnswerViews } from "@/lib/turn-views";
 import type { AgentMessage, AssistantMessage, SessionContext, ToolResultMessage } from "@/lib/types";
 import type { TrashedSession } from "@/lib/trash";
@@ -158,7 +159,7 @@ export function TrashSessionDetail({ session, onClose, onRestored, onRenamed }: 
               })}
             </div>
           </div>
-          {showOutline && context && <ChatMinimap messages={messages} entryIds={context.entryIds} turnAnchors={getTurnAnchors(messages)}
+          {showOutline && context && <LazyChatMinimap messages={messages} entryIds={context.entryIds} turnAnchors={getTurnAnchors(messages)}
             getStreamingMessage={noStreamingMessage} isStreaming={false} scrollContainer={scrollContainer}
             messageRefs={messageRefs} onRevealHistory={noRevealHistory} turnsBefore={0} />}
         </div>

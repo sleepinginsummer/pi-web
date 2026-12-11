@@ -46,7 +46,7 @@ import type { ToolPreset } from "@/lib/tool-presets";
 import { AgentCommandError, EXTENSION_REPORTED_CODE, agentStatusUrl, isPromptRejectedError, sendAgentCommand } from "@/lib/agent-client";
 import { peekPageId } from "@/lib/page-debug";
 import { reportConnectionOutcome } from "@/lib/connection-diagnostics-client";
-import { commandNameOf, runStatePhase } from "@/lib/chat-phase-label";
+import { commandNameOf } from "@/lib/chat-phase-label";
 import { SESSION_LEASE_TIMEOUT_MS, type SessionLeaseReply } from "@/lib/agent-event-connection";
 import type { DebugClientLease, DebugClientSession } from "@/lib/debug-types";
 import type { TranslationParams } from "@/lib/i18n/types";
@@ -197,6 +197,9 @@ export interface DetachedSubagentStatus {
   state: "running" | "completed" | "failed";
   error?: string;
 }
+
+/** 会话里没有可推导的运行中 shadow 汇报：历史记录不代表当前正在跑。 */
+const NO_SHADOW_REPORT_STATUSES: ShadowReportStatus[] = [];
 
 export interface ShadowReportStatus {
   id: string;
@@ -416,10 +419,6 @@ function deriveDetachedSubagentStatuses(messages: AgentMessage[]): DetachedSubag
   return [...statuses.values()];
 }
 
-function deriveShadowReportStatus(_messages: AgentMessage[]): ShadowReportStatus[] {
-  // shadow-mind 事件属于历史记录，不能据此推导当前仍在运行；运行态由实时事件/运行状态负责。
-  return [];
-}
 
 
 function normalizeTodoItem(value: unknown): TodoItem | null {
@@ -907,7 +906,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setBlockedRecall(next.steering.length > 0 || next.followUp.length > 0 ? next : null);
   }, []);
   const detachedSubagentStatuses = useMemo(() => deriveDetachedSubagentStatuses(messages), [messages]);
-  const shadowReportStatuses = useMemo(() => deriveShadowReportStatus(messages), [messages]);
+  // shadow-mind 的汇报属于历史记录，不能据此推导当前仍在运行；运行态由实时事件/运行状态负责。
+  const shadowReportStatuses = NO_SHADOW_REPORT_STATUSES;
   const todos = useMemo(() => deriveTodos(messages), [messages]);
 
 
@@ -2784,15 +2784,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // /session 的摘要读运行时统计：它每次刷新都是新对象，读 ref 免得整个命令分发器跟着换代。
   const sessionStatsRef = useRef(sessionStats);
   sessionStatsRef.current = sessionStats;
-  // A steer or follow-up whose request failed without the server's refusal (the
-  // network dropped, a proxy answered) may still have been accepted. Its text
-  // goes back to the composer all the same (restoreSubmission merges it in front
-  // of anything typed since) and is never sent again on its own; this notice
-  // says the send is unconfirmed rather than failed.
-  const addUnconfirmedSendNotice = useCallback(() => {
-    addNotice({ type: "warning", message: translate("chat.sendUnconfirmed") });
-  }, [addNotice, translate]);
-
   // A normal send keeps its bubble while unconfirmed (#1432). Once the server is
   // idle, a session read started after that settles it: the prompt arrived only
   // if the read shows it, one more user message with its text past the view's
@@ -5492,6 +5483,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   // Load session on mount
   useEffect(() => {
+    // 卸载清理只该看这一次挂载拿到的管理器实例，不该在 cleanup 里再读 .current
+    // （那时它可能已经指向后续渲染换上的新实例，要清理的却是另一个）。
+    const mountedContextLoader = contextLoaderRef.current;
+    const mountedContextRefreshScheduler = contextRefreshSchedulerRef.current;
+    const mountedShadowLifecycle = shadowLifecycleRef.current;
+    const mountedNavigationChain = navigationChainRef.current;
+    const mountedNavigationGeneration = navigationGenerationRef.current;
     applyRuntimeState(undefined);
     contextUsageAppliedIdRef.current = contextUsageRequestIdRef.current;
     setActiveToolResults(new Map());
@@ -5578,6 +5576,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       const sid = sessionIdRef.current;
       if (sid) {
+        // viewSnapshotRef 是随会话推进的一份记录，清理时要的是它最新的值，
+        // 所以这里刻意不预先捕获（捕获到的会是挂载那一刻的空快照）。
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- 清理需要 ref 的最新值
         const { leafId, page, model, thinkingLevel, totalActiveMs } = viewSnapshotRef.current;
         if (!agentRunningRef.current && !bashRunningRef.current && contextVersionRef.current
           && page.sid === sid && messagesRef.current.length === entryIdsRef.current.length) {
@@ -5588,13 +5589,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
         if (agentRunningRef.current || bashRunningRef.current) deleteSessionViewSnapshot(sid);
         // After the snapshot above, so the bubble of a send given back leaves it.
+        // 这个 ref 每次渲染都换成最新的 releaseUnconfirmedSend（闭包里有当前草稿与会话状态），
+        // 所以清理时必须读 .current，不能捕获挂载那一刻的版本。
         releaseUnconfirmedSendRef.current();
-        contextLoaderRef.current.cancel(sid);
-        contextRefreshSchedulerRef.current.cancel(sid);
-        shadowLifecycleRef.current.reset();
+        mountedContextLoader.cancel(sid);
+        mountedContextRefreshScheduler.cancel(sid);
+        mountedShadowLifecycle.reset();
         navigationSequenceRef.current += 1;
-        navigationGenerationRef.current.set(sid, navigationSequenceRef.current);
-        if (!navigationChainRef.current.has(sid)) navigationGenerationRef.current.delete(sid);
+        mountedNavigationGeneration.set(sid, navigationSequenceRef.current);
+        if (!mountedNavigationChain.has(sid)) mountedNavigationGeneration.delete(sid);
       }
       backfillRequestRef.current.controller?.abort();
       backfillRequestRef.current.generation += 1;

@@ -107,7 +107,8 @@ test("项目列表只负责编排领域数据与 ProjectSection", () => {
 
 test("reopens the custom directory picker at the last successful path", () => {
   assert.match(source, /const handleCustomPathClick = useCallback\(\(\) => \{\s*setCustomPathValue\(loadLastCustomCwd\(\)\);/);
-  assert.match(source, /<DirectoryPicker[\s\S]*?initialPath=\{customPathValue \|\| undefined\}/);
+  // 目录选择器按需加载：只在打开时拉 chunk。
+  assert.match(source, /<LazyDirectoryPicker[\s\S]*?initialPath=\{customPathValue \|\| undefined\}/);
   assert.doesNotMatch(source, /setCustomPathValue\(""\)/);
 });
 

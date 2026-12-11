@@ -9,11 +9,10 @@ import { ChatWindow } from "./ChatWindow";
 import type { ChatReadingPosition } from "@/lib/chat-scroll-position";
 import { TabBar, type Tab } from "./TabBar";
 import { movePanelTab, orderPanelTabs } from "@/lib/panel-tab-order";
-import { dropDeletedFileTabs, openFileTab, retargetFileTabId, retargetFileTabs, saveFileViewerState, saveParkedFileViewerState, switchFileWorkspace, type ParkedFileWorkspace } from "./file-tab-state";
+import { retargetFileTabId } from "./file-tab-state";
 import dynamic from "next/dynamic";
 import { ProjectTrustDialog } from "./ProjectTrustDialog";
 import { AppTopBar } from "./AppTopBar";
-import { ToolSettingsDialog } from "./ToolSettingsDialog";
 import { SessionChatPanel } from "./SessionChatPanel";
 import { createSideChat, deleteSideChat } from "@/lib/side-chat-client";
 import { sideChatHit } from "@/lib/session-search-hit";
@@ -41,7 +40,6 @@ import { useSessionListRefreshCoordinator } from "@/hooks/useSessionListRefreshC
 import { FloatingSessionNotifications } from "./FloatingSessionNotifications";
 import { useGlobalAttentionNotifications } from "@/hooks/useGlobalAttentionNotifications";
 import { openNotificationTarget } from "@/lib/notification-navigation";
-import { sendAgentCommand } from "@/lib/agent-client";
 import { getFileName } from "@/lib/file-paths";
 import { buildAtMentionText, buildAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
 import { errorMessage } from "@/lib/errors";
@@ -65,13 +63,14 @@ import type { ChatInputHandle } from "./ChatInput";
 import { AppTopPanels } from "./AppTopPanels";
 import { AgentMiniStrip } from "./AgentMiniStrip";
 import { getLastSettingsSection, type SettingsSection } from "@/lib/settings-navigation";
-import { getAgentStripMembers, getAgentsBadge, getSessionFamily, isHiddenRelation, sideChatNameFrom, sideChatTitle } from "@/lib/session-family";
+import { getAgentStripMembers, getAgentsBadge, getSessionFamily, isHiddenRelation } from "@/lib/session-family";
 import { focusIfLost } from "@/lib/stacked-dialog";
 import { startPageVisibilityTracking } from "@/lib/page-debug";
 import type { DebugClientSession } from "@/lib/debug-types";
 import type { SessionInfo, WorktreeInfo } from "@/lib/types";
 import { PRESET_READ_ONLY, type ToolEntry } from "@/lib/tool-presets";
 import { loadAgentStripLocked, saveAgentStripLocked } from "@/lib/agent-strip-lock";
+import { LazyToolSettingsDialog } from "./lazy";
 
 // 这些面板只有打开后才挂载，避免把终端和设置表单放进首屏依赖。
 const TerminalPanel = dynamic(() => import("./TerminalPanel").then((module) => module.TerminalPanel), { ssr: false });
@@ -180,7 +179,6 @@ export function AppShell() {
     selectTab: selectFileTab,
     switchWorkspace: switchFileWorkspaceTabs,
     tabs: fileTabs,
-    toggle: toggleFilePanelState,
     workspaceGeneration: fileWorkspaceGeneration,
   } = useFilePanel({ isMobile, onMobileOpen: closeMobileSidebar });
   const handleOpenFile = useCallback((
@@ -483,19 +481,6 @@ export function AppShell() {
     setInitialNavigation(next);
   }, [initialNavigation, markInitialRestorePending]);
 
-  const handleAskInNewChat = useCallback(async (
-    prompt: string,
-    sourceSessionId: string,
-    sourceEntryId: string,
-  ) => {
-    const result = await sendAgentCommand<{ newSessionId?: string }>(sourceSessionId, {
-      type: "fork_branch",
-      entryId: sourceEntryId,
-    });
-    if (!result?.newSessionId) throw new Error(translate("chat.quoteForkFailed"));
-    setPendingQuotePrompt({ sessionId: result.newSessionId, text: prompt });
-    handleSessionForked(result.newSessionId);
-  }, [handleSessionForked, translate]);
   const sessionsWithSelection = useMemo(() => selectedSession
     ? [...sessionCatalog.filter((session) => session.id !== selectedSession.id), selectedSession]
     : sessionCatalog, [selectedSession, sessionCatalog]);
@@ -675,7 +660,7 @@ export function AppShell() {
       });
 
     return () => controller.abort();
-  }, [beginInitialCwd, initialNavigation]);
+  }, [beginInitialCwd, initialNavigation, router]);
   const worktreeCwd = selectedSession?.cwd ?? newSessionCwd ?? activeCwd;
   const { snapshot: worktreeState, create: createWorktree } = useWorktreeState(worktreeCwd);
 
@@ -870,7 +855,7 @@ export function AppShell() {
     () => new Set(rightPanelOpen ? overlayTabs.flatMap((tab) => tab.kind === "agent" ? [tab.sessionId] : []) : []),
     [overlayTabs, rightPanelOpen],
   );
-  const handleToggleSubagentTab = (sessionId: string, label: string, side?: boolean) => {
+  const handleToggleSubagentTab = (sessionId: string, label: string) => {
     if (openSubagentTabIds.has(sessionId)) {
       handleClosePanelTab(agentOverlayTabId(sessionId));
       return;
@@ -1725,7 +1710,7 @@ export function AppShell() {
       onNavigate={openNotificationTarget}
     />
     {toolSettingsOpen && (
-      <ToolSettingsDialog
+      <LazyToolSettingsDialog
         cwd={projectTrustCwd ?? null}
         onClose={() => setToolSettingsOpen(false)}
       />

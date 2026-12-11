@@ -1,5 +1,5 @@
 import { realpathSync } from "fs";
-import { dirname, join, normalize, parse, relative, resolve, sep } from "path";
+import { dirname, join, normalize, relative, resolve } from "path";
 import { samePortablePath } from "./path-equality";
 
 // ============================================================================

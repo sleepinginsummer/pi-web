@@ -277,22 +277,6 @@ export async function searchSessionContents(
   const uniqueTerms = [...new Set(terms.length ? terms : [needle])];
   const matchers = uniqueTerms
     .map((term) => new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"));
-  /*
-   * 粗筛：大块工具输出不该进 JSON.parse。
-   *
-   * 结构字段可以在原始行上判——每一轮都必须给出 user/assistant 的消息角色，
-   * `"role":"toolResult"` 这类大行直接跳过。关键词**只**用来排除：术语里不含
-   * JSON 会转义的字符（引号、反斜杠、控制字符）时，解码后的正文里出现它，原始行
-   * 里就一定有它；反过来不成立（`\u0068` 形式的转义），所以带 `\u` 的行照旧解析。
-   * 大小写不敏感和 matcher 一致，免得「排除」比「命中」更严。
-   */
-  const RAW_SAFE_TERM = /^[^"\\\u0000-\u001f]+$/;
-  const rawTermTests = uniqueTerms
-    .filter((term) => RAW_SAFE_TERM.test(term))
-    .map((term) => new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i"));
-  // 每个词都能在原始行上判，才敢按「一个都没有」排除；有词带引号/反斜杠时就整行解析。
-  const rawFilterable = rawTermTests.length > 0 && rawTermTests.length === uniqueTerms.length;
-  const MESSAGE_ROLE = /"role"\s*:\s*"(?:user|assistant)"/;
   const deadline = Date.now() + TIME_BUDGET_MS;
   const timeout = AbortSignal.timeout(TIME_BUDGET_MS);
   const signal = requestSignal ? AbortSignal.any([requestSignal, timeout]) : timeout;

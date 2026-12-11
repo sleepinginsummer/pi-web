@@ -1,9 +1,8 @@
 "use client";
 
-import { createContext, forwardRef, useContext, useState, useCallback, useEffect, useImperativeHandle, useMemo, useRef } from "react";
+import { createContext, forwardRef, useContext, useState, useCallback, useEffect, useImperativeHandle, useMemo, useRef, type Ref } from "react";
 import { getFileIcon, FolderIcon } from "./FileIcons";
 import { FileTreeNodeActions } from "./FileTreeNodeActions";
-import { DismissButton } from "./DismissButton";
 import { CheckIcon, CopyPathIcon, DownloadIcon, FolderOpenIcon, FolderPlusIcon, MentionIcon, MoreIcon, PencilIcon, TrashIcon } from "./SidebarIcons";
 import { SidebarMenu, SidebarMenuQuestion, type SidebarMenuAnchor, type SidebarMenuItem } from "./SidebarMenu";
 import {
@@ -74,6 +73,11 @@ interface FileNode {
 
 interface Props {
   cwd: string;
+  /**
+   * 实例句柄的第二个入口。`next/dynamic` 会把 `ref` 留在自己的包装层上（那是它的
+   * retry 句柄，组件拿不到），所以懒加载的挂载点用这个普通 prop 把 ref 交进来。
+   */
+  handleRef?: Ref<FileExplorerHandle>;
   onOpenFile: (filePath: string, fileName: string, options?: OpenFileOptions) => void;
   refreshKey?: number;
   onAtMention?: (relativePath: string, isDir: boolean) => void;
@@ -1118,6 +1122,7 @@ function ChangesViewToggleIcon({ mode }: { mode: ChangesViewMode }) {
 
 export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileExplorer({
   cwd,
+  handleRef,
   onOpenFile,
   refreshKey,
   onAtMention,
@@ -1425,7 +1430,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     void prepareUpload(async () => ({ items, empty, failed: [] }), cwd);
   }, [cwd, prepareUpload]);
 
-  useImperativeHandle(ref, () => ({
+  useImperativeHandle(handleRef ?? ref, () => ({
     openUploadPicker(kind) {
       if (uploadBusy) return;
       (kind === "folder" ? uploadFolderInputRef : uploadInputRef).current?.click();

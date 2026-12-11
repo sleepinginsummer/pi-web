@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { existsSync, readFileSync, statSync } from "fs";
+import { readFile, stat } from "fs/promises";
 import { basename, dirname, extname, join, relative, sep } from "node:path";
 import {
   DefaultPackageManager,
@@ -244,15 +244,21 @@ function getConfiguredVersion(source: string): string | undefined {
   return undefined;
 }
 
-function readPackageMetadata(installedPath?: string): { packageName?: string; version?: string; description?: string } {
+async function readPackageMetadata(installedPath?: string): Promise<{ packageName?: string; version?: string; description?: string }> {
   if (!installedPath) return {};
   try {
-    const stats = statSync(installedPath);
+    // 管理面板只在打开时读一次，同步 I/O 仍会占住正在推 SSE 的事件循环。
+    const stats = await stat(installedPath);
     const packageJsonPath = stats.isDirectory()
       ? join(installedPath, "package.json")
       : join(dirname(installedPath), "package.json");
-    if (!existsSync(packageJsonPath)) return {};
-    const parsed = JSON.parse(readFileSync(packageJsonPath, "utf8")) as {
+    let raw: string;
+    try {
+      raw = await readFile(packageJsonPath, "utf8");
+    } catch {
+      return {};
+    }
+    const parsed = JSON.parse(raw) as {
       name?: unknown;
       version?: unknown;
       description?: unknown;
@@ -355,14 +361,14 @@ async function readPlugins(cwd: string): Promise<PluginsResponse> {
     });
   }
 
-  const packages = packageManager.listConfiguredPackages().map((pkg) => {
+  const packages = await Promise.all(packageManager.listConfiguredPackages().map(async (pkg) => {
     const scope = toPluginScope(pkg.scope);
     const key = keyFor(pkg.source, scope);
     const disabled = disabledByPackage.get(key) ?? false;
     const counts = countsByPackage.get(key) ?? emptyCounts();
     const resources = resourcesByPackage.get(key) ?? [];
     const resourceCount = counts.extensions + counts.skills + counts.prompts + counts.themes;
-    const packageMetadata = readPackageMetadata(pkg.installedPath);
+    const packageMetadata = await readPackageMetadata(pkg.installedPath);
     if (!pkg.installedPath) {
       diagnostics.push({
         type: "warning",
@@ -385,7 +391,7 @@ async function readPlugins(cwd: string): Promise<PluginsResponse> {
       resources,
       status: disabled ? "disabled" : resourceCount > 0 ? "loaded" : pkg.installedPath ? "installed" : "missing",
     } satisfies PluginPackageInfo;
-  });
+  }));
 
   return {
     packages,

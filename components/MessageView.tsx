@@ -732,14 +732,19 @@ function AssistantMessageView({
   }, [messageDurationMs, message.timestamp, prevTimestamp]);
 
   // SDK 的已完成耗时仅作历史回退；实时进度不能拿部分输出的 timestamp 推算结束时间。
+  // 只查本消息自己的工具调用：全会话的 toolResults 可能上千条，而这里最多用几条。
   const toolCallDurations = useMemo<Map<string, number>>(() => {
     const map = new Map<string, number>();
-    for (const [callId, result] of toolResults ?? []) {
+    if (!toolResults || toolResults.size === 0) return map;
+    for (const block of allBlocks) {
+      if (block.type !== "toolCall") continue;
+      const result = toolResults.get(block.toolCallId);
+      if (!result) continue;
       const ms = recordedDurationMs(result.toolTiming?.durationMs) ?? recordedMs(result.durationMs);
-      if (ms !== undefined) map.set(callId, ms);
+      if (ms !== undefined) map.set(block.toolCallId, ms);
     }
     return map;
-  }, [toolResults]);
+  }, [allBlocks, toolResults]);
 
   const textContent = allBlocks
     .filter((b): b is TextContent => b.type === "text")
@@ -2114,23 +2119,6 @@ function ToolFieldRows({ fields }: { fields: ToolField[] }) {
   );
 }
 
-function getToolPreview(block: ToolCallContent, resultPatchPath: string | null): string {
-  const input = block.input;
-  if (!input || typeof input !== "object") return "";
-  const keys = Object.keys(input);
-  if (keys.length === 0) return "";
-
-  // Common tool input patterns
-  if ("command" in input) return String(input.command).slice(0, 120);
-  if ("path" in input) return String(input.path).slice(0, 120);
-  if ("file_path" in input) return String(input.file_path).slice(0, 120);
-  if (resultPatchPath) return resultPatchPath.slice(0, 120);
-  if ("pattern" in input) return String(input.pattern).slice(0, 120);
-  if ("query" in input) return String(input.query).slice(0, 120);
-
-  const first = input[keys[0]];
-  return String(first).slice(0, 120);
-}
 function formatUsage(usage: {
   input: number;
   output: number;

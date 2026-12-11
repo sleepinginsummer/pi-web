@@ -31,7 +31,7 @@ import {
   buildEntriesFromFiles, buildAtInsertText, extractAtQuery, filterFileEntries,
   type AtQueryMatch, type FileIndexEntry,
 } from "@/lib/file-fuzzy";
-import { FileMentionPalette, HistoryPalette, SlashPalette } from "./InputPalettes";
+import { LazyFileMentionPalette, LazyHistoryPalette, LazyMessageStash, LazySlashPalette } from "./lazy";
 import { buildSlashCommandLayout, getSlashDescription, SLASH_SOURCE_ORDER, type SlashCommandPaletteItem } from "@/lib/slash-command-palette";
 import { extractHashQuery, filterSessionEntries, HASH_RESULT_LIMIT, type HashQueryMatch } from "@/lib/session-fuzzy";
 import {
@@ -57,7 +57,6 @@ import { ComposerContextPill } from "./ComposerContextPill";
 import { ContextUsageIndicator, type ContextUsageSnapshot } from "./ContextUsageIndicator";
 import { formatCompactCount } from "@/lib/session-stats-format";
 import type { SessionStatsInfo } from "@/lib/pi-types";
-import { MessageStash } from "./MessageStash";
 import type { StashedContent } from "@/lib/message-stash-protocol";
 import { ImagePreview } from "./ImagePreview";
 import { useChatAppearance } from "@/hooks/useChatAppearance";
@@ -394,12 +393,6 @@ function subscribeUpwardMenuMaxHeight(
     window.removeEventListener("scroll", scheduleUpdate, true);
     if (frameId !== null) cancelAnimationFrame(frameId);
   };
-}
-
-function formatTokenCount(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
-  return tokens.toLocaleString();
 }
 
 const BUILTIN_SLASH_COMMANDS: SlashCommandPaletteItem[] = [
@@ -2426,7 +2419,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
 
   const messageStashElement = !compact && cwd && !missingCwd && !extensionUiOpen ? (
-    <MessageStash
+    <LazyMessageStash
       key={draftKey ?? cwd}
       cwd={cwd}
       mobile={isMobile}
@@ -3000,7 +2993,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
         {/* Main input */}
         <div style={{ position: "relative", minWidth: 0 }}>
-          <HistoryPalette
+          <LazyHistoryPalette
             open={activeInputPalette === "history"}
             items={inputHistory}
             activeIndex={historyActiveIndex}
@@ -3010,7 +3003,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             onDraftMaxHeightChange={handlePaletteDraftMaxHeight}
           />
           {activeInputPalette === "slash" && (
-            <SlashPalette
+            <LazySlashPalette
               open
               loading={slashCommandsLoading}
               matchCount={filteredSlashCommands.length}
@@ -3025,7 +3018,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
             />
           )}
           {activeInputPalette === "file" && (
-            <FileMentionPalette
+            <LazyFileMentionPalette
               open
               query={atQuery}
               cwd={cwd}

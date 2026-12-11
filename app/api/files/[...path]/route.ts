@@ -13,6 +13,7 @@ import {
 import { checkLinkedDirectoryApproval, withOutsideLinkTargets } from "@/lib/linked-directory";
 import {
   DOCX_PREVIEW_MAX_BYTES,
+  HTML_PREVIEW_MAX_BYTES,
   IMAGE_PREVIEW_MAX_BYTES,
   documentPreviewKind,
   getAudioMime,
@@ -414,7 +415,7 @@ function createFileBodyStream(filePath: string, range?: { start: number; end: nu
   });
 }
 
-function streamFile(filePath: string, stat: fs.Stats, contentType: string, rangeHeader: string | null, asDownload = false): Response {
+async function streamFile(filePath: string, stat: fs.Stats, contentType: string, rangeHeader: string | null, asDownload = false): Promise<Response> {
   const headers: Record<string, string> = {
     "Content-Type": contentType,
     // no-transform: Next gzips compressible route responses (SVG among them), a 206 included,
@@ -442,8 +443,10 @@ function streamFile(filePath: string, stat: fs.Stats, contentType: string, range
   }
 
   // 沙箱文档访问 localStorage/sessionStorage 会抛 SecurityError：预览时注入内存实现（#1494），不改磁盘文件。
-  if (!rangeHeader && contentType.startsWith("text/html")) {
-    const html = injectSandboxedHtmlPolyfill(fs.readFileSync(filePath, "utf8"));
+  // 注入需要把整份文档读进内存再拼接，几千万字节的页面会同步卡住事件循环并抬高堆峰值，
+  // 所以超过 HTML_PREVIEW_MAX_BYTES 的文件退回流式原样返回（CSP 沙箱照旧，只是没有 polyfill）。
+  if (!rangeHeader && contentType.startsWith("text/html") && stat.size <= HTML_PREVIEW_MAX_BYTES) {
+    const html = injectSandboxedHtmlPolyfill(await fs.promises.readFile(filePath, "utf8"));
     return new Response(html, {
       status: 200,
       headers: { ...headers, "Content-Length": String(Buffer.byteLength(html)) },
@@ -597,7 +600,7 @@ export async function GET(
 
     let stat: fs.Stats | undefined;
     try {
-      stat = fs.statSync(filePath);
+      stat = await fs.promises.stat(filePath);
     } catch {
       if (type !== "watch") {
         return NextResponse.json({ error: "Not found" }, { status: 404 });
@@ -623,7 +626,7 @@ export async function GET(
       // Served inline with the file's own content type, so a previewed page is
       // a real document and reaches its sibling assets through the same route.
       // streamFile keeps HTML in a sandboxed opaque origin.
-      return streamFile(filePath, stat, getInlineFileMime(filePath), request.headers.get("range"));
+      return await streamFile(filePath, stat, getInlineFileMime(filePath), request.headers.get("range"));
     }
 
     if (type === "read") {
@@ -635,19 +638,19 @@ export async function GET(
         if (stat.size > IMAGE_PREVIEW_MAX_BYTES) {
           return NextResponse.json({ error: "Image too large (>10MB)" }, { status: 413 });
         }
-        return streamFile(filePath, stat, imageMime, request.headers.get("range"));
+        return await streamFile(filePath, stat, imageMime, request.headers.get("range"));
       }
       const audioMime = getAudioMime(filePath);
       if (audioMime) {
-        return streamFile(filePath, stat, audioMime, request.headers.get("range"));
+        return await streamFile(filePath, stat, audioMime, request.headers.get("range"));
       }
       const videoMime = getVideoMime(filePath);
       if (videoMime) {
-        return streamFile(filePath, stat, videoMime, request.headers.get("range"));
+        return await streamFile(filePath, stat, videoMime, request.headers.get("range"));
       }
       const documentMime = getDocumentMime(filePath);
       if (documentMime) {
-        return streamFile(filePath, stat, documentMime, request.headers.get("range"));
+        return await streamFile(filePath, stat, documentMime, request.headers.get("range"));
       }
       const rawOffset = request.nextUrl.searchParams.get("offset");
       if (rawOffset !== null && !/^\d+$/.test(rawOffset)) {
@@ -667,7 +670,7 @@ export async function GET(
         return NextResponse.json({ error: "Not a file" }, { status: 400 });
       }
       const mime = getImageMime(filePath) || getAudioMime(filePath) || getVideoMime(filePath) || getDocumentMime(filePath) || "application/octet-stream";
-      return streamFile(filePath, stat, mime, request.headers.get("range"), true);
+      return await streamFile(filePath, stat, mime, request.headers.get("range"), true);
     }
 
     if (type === "meta") {
@@ -746,33 +749,57 @@ export async function GET(
           };
           try {
             const watchedDirectory = path.dirname(filePath);
+            // 事件回调里不能同步 stat：目录高频变动时会把主线程排满。
+            // 上一个 stat 还没回来就只记一笔待办，回来后再跑一次（合并成一次读取）。
+            let checking = false;
+            let checkAgain = false;
+            const checkFile = async () => {
+              if (checking) {
+                checkAgain = true;
+                return;
+              }
+              checking = true;
+              try {
+                do {
+                  checkAgain = false;
+                  let current: fs.Stats | null = null;
+                  try {
+                    current = await fs.promises.stat(filePath);
+                  } catch {
+                    current = null;
+                  }
+                  if (current) {
+                    // Some platforms emit watch events for file reads/attribute
+                    // access. Ignore those or the client's refresh read loops.
+                    if (
+                      lastExists
+                      && current.mtimeMs === lastMtimeMs
+                      && current.ctimeMs === lastCtimeMs
+                      && current.ino === lastIno
+                      && current.size === lastSize
+                    ) continue;
+                    lastExists = true;
+                    lastMtimeMs = current.mtimeMs;
+                    lastCtimeMs = current.ctimeMs;
+                    lastIno = current.ino;
+                    lastSize = current.size;
+                    send("change", { mtime: current.mtime.toISOString(), size: current.size, version: getFileWatchVersion(current) });
+                  } else {
+                    if (!lastExists) continue;
+                    lastExists = false;
+                    send("change", { mtime: new Date().toISOString(), size: 0, version: null });
+                  }
+                } while (checkAgain);
+              } finally {
+                checking = false;
+              }
+            };
             watcher = fs.watch(watchedDirectory, (_eventType, changedName) => {
               if (
                 changedName != null
                 && !samePath(path.join(watchedDirectory, changedName.toString()), filePath)
               ) return;
-              try {
-                const s = fs.statSync(filePath);
-                // Some platforms emit watch events for file reads/attribute
-                // access. Ignore those or the client's refresh read loops.
-                if (
-                  lastExists
-                  && s.mtimeMs === lastMtimeMs
-                  && s.ctimeMs === lastCtimeMs
-                  && s.ino === lastIno
-                  && s.size === lastSize
-                ) return;
-                lastExists = true;
-                lastMtimeMs = s.mtimeMs;
-                lastCtimeMs = s.ctimeMs;
-                lastIno = s.ino;
-                lastSize = s.size;
-                send("change", { mtime: s.mtime.toISOString(), size: s.size, version: getFileWatchVersion(s) });
-              } catch {
-                if (!lastExists) return;
-                lastExists = false;
-                send("change", { mtime: new Date().toISOString(), size: 0, version: null });
-              }
+              void checkFile();
             });
             watcher.on("error", () => {
               clearInterval(heartbeat);
@@ -838,7 +865,7 @@ export async function GET(
     const showHidden = request.nextUrl.searchParams.get("hidden") === "1";
     // Avoid per-entry stat calls for normal files and directories. Symlinks and
     // filesystems without directory type information use the stat fallback.
-    const dirents = fs.readdirSync(filePath, { withFileTypes: true });
+    const dirents = await fs.promises.readdir(filePath, { withFileTypes: true });
     const hiddenReason = await getFileTreeHiddenReasons(filePath, dirents.map((d) => d.name));
     const entries = dirents
       .flatMap((d) => {

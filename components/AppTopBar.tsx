@@ -6,7 +6,8 @@ import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionTreeNode } from "@/lib/types";
 import type { TopPanel } from "@/hooks/useTopPanel";
 import type { ShadowSessionControl } from "@/lib/shadow-session-control";
-import { BranchNavigator, hasSessionBranches } from "./BranchNavigator";
+import { hasSessionBranches } from "@/lib/session-branches";
+import { LazyBranchNavigator } from "./lazy";
 import { ShadowSessionToggle } from "./ShadowSessionToggle";
 import { SYSTEM_PROMPT_ADDON_EDITOR_ATTR, SystemPromptAddonToggle } from "./SystemPromptAddonToggle";
 import { SessionStatsButton } from "./SessionInfoControls";
@@ -198,7 +199,7 @@ function SessionTopBarControls({ activePanel, hideStats = false, stacked = false
             <GitBranch size={16} aria-hidden="true" />{translate("i18n.branches")}
           </button>
         ) : (
-          <BranchNavigator
+          <LazyBranchNavigator
             tree={navigation.branchTree}
             activeLeafId={navigation.activeLeafId}
             onLeafChange={navigation.onLeafChange}
@@ -421,7 +422,7 @@ export function AppTopBar(props: AppTopBarProps) {
       </div>
       {navigation.isMobile && projectTrustWarning}
       {navigation.isMobile && activePanel === "branches" && hasSessionBranches(navigation.branchTree) && (
-        <BranchNavigator
+        <LazyBranchNavigator
           tree={navigation.branchTree}
           activeLeafId={navigation.activeLeafId}
           onLeafChange={navigation.onLeafChange}

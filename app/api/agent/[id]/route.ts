@@ -204,6 +204,8 @@ export async function GET(
     const includeSystemPrompt = new URL(req.url).searchParams.get("systemPrompt") !== "0";
     const snapshot = await getRpcSessionSnapshot(id, { includeSystemPrompt });
     if (snapshot.state && !includeSystemPrompt) {
+      // 只为把 systemPrompt 从响应里去掉，`_omitted` 本身不用。
+      // eslint-disable-next-line @typescript-eslint/no-unused-vars -- 解构取其余键
       const { systemPrompt: _omitted, ...state } = snapshot.state;
       return NextResponse.json({ ...snapshot, state });
     }

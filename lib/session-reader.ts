@@ -4,7 +4,7 @@ import {
   buildContextEntries as piBuildContextEntries,
   getAgentDir,
 } from "@earendil-works/pi-coding-agent";
-import { closeSync, type Dirent, fstatSync, openSync, readSync, statSync } from "fs";
+import { closeSync, type Dirent, existsSync, fstatSync, openSync, readSync, statSync } from "fs";
 import { open, readdir } from "fs/promises";
 import { isAbsolute, join, normalize as normalizePath, relative, resolve as resolvePath, sep } from "path";
 import type { AgentMessage, ImageContent, SessionEntry, SessionHeader, SessionInfo, SessionContext } from "./types";
@@ -298,7 +298,9 @@ function mapScannedSession(
 async function buildSessionList(scanned: ScannedSessionInfo[]): Promise<SessionInfo[]> {
   const pathToId = new Map<string, string>();
   for (const session of scanned) pathToId.set(sessionPathKey(session.path), session.id);
-  return attachSessionProjectInfo(scanned.map((session) => mapScannedSession(session, pathToId)));
+  const list = await attachSessionProjectInfo(scanned.map((session) => mapScannedSession(session, pathToId)));
+  pruneSessionPathCache(new Set(pathToId.keys()));
+  return list;
 }
 
 async function loadAllSessions(): Promise<SessionInfo[]> {
@@ -525,6 +527,73 @@ function getPathToIdCache(): Map<string, string> {
   return globalThis.__piPathToSessionIdCache;
 }
 
+/**
+ * 两个方向各自有上限：长期运行时外部 CLI 会不断产生并删除临时会话，
+ * 没有上限的映射会把已删除的路径一直留在内存里。淘汰一对映射时要同时
+ * 删掉另一侧的对应条目，否则留下的那一半指向一个已经查不到的会话。
+ */
+const SESSION_PATH_CACHE_MAX_ENTRIES = 4096;
+
+function setPathCacheEntry(sessionId: string, filePath: string): void {
+  const pathCache = getPathCache();
+  pathCache.delete(sessionId);
+  pathCache.set(sessionId, filePath);
+  evictPathCacheOverflow();
+}
+
+function setPathToIdEntry(pathKey: string, sessionId: string): void {
+  const reverseCache = getPathToIdCache();
+  reverseCache.delete(pathKey);
+  reverseCache.set(pathKey, sessionId);
+  evictPathCacheOverflow();
+}
+
+function evictPathCacheOverflow(): void {
+  const pathCache = getPathCache();
+  const reverseCache = getPathToIdCache();
+  while (pathCache.size > SESSION_PATH_CACHE_MAX_ENTRIES) {
+    const oldest = pathCache.keys().next();
+    if (oldest.done) break;
+    const sessionId = oldest.value;
+    const filePath = pathCache.get(sessionId);
+    pathCache.delete(sessionId);
+    const pathKey = filePath ? sessionPathKey(filePath) : undefined;
+    if (pathKey && reverseCache.get(pathKey) === sessionId) reverseCache.delete(pathKey);
+  }
+  while (reverseCache.size > SESSION_PATH_CACHE_MAX_ENTRIES) {
+    const oldest = reverseCache.keys().next();
+    if (oldest.done) break;
+    const pathKey = oldest.value;
+    const sessionId = reverseCache.get(pathKey);
+    reverseCache.delete(pathKey);
+    const filePath = sessionId ? pathCache.get(sessionId) : undefined;
+    if (sessionId && filePath && sessionPathKey(filePath) === pathKey) pathCache.delete(sessionId);
+  }
+}
+
+/** 命中即刷新，让它排到最新一端（真 LRU）。 */
+function touchPathCacheEntry(sessionId: string, filePath: string): void {
+  const pathCache = getPathCache();
+  if (pathCache.get(sessionId) !== filePath) return;
+  pathCache.delete(sessionId);
+  pathCache.set(sessionId, filePath);
+}
+
+/**
+ * 完整扫描之后丢掉磁盘上已经不存在的路径缓存条目。不在这次扫描里、
+ * 但文件还在的（别的 agent 目录、刚创建还没落盘的会话）保留。
+ */
+function pruneSessionPathCache(scannedPaths: ReadonlySet<string>): void {
+  const pathCache = getPathCache();
+  const reverseCache = getPathToIdCache();
+  for (const [sessionId, filePath] of pathCache) {
+    const pathKey = sessionPathKey(filePath);
+    if (scannedPaths.has(pathKey) || existsSync(filePath)) continue;
+    pathCache.delete(sessionId);
+    if (reverseCache.get(pathKey) === sessionId) reverseCache.delete(pathKey);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Read-only SessionManager cache.
 //
@@ -647,7 +716,10 @@ export function openSessionManager(
 
 export async function resolveSessionPath(sessionId: string): Promise<string | null> {
   const cached = getPathCache().get(sessionId);
-  if (cached) return cached;
+  if (cached) {
+    touchPathCacheEntry(sessionId, cached);
+    return cached;
+  }
 
   const targetedPath = await findSessionPathById(sessionId);
   if (targetedPath) {
@@ -664,7 +736,12 @@ export async function resolveSessionPath(sessionId: string): Promise<string | nu
 export async function resolveSessionIdByPath(filePath: string): Promise<string | undefined> {
   const pathKey = sessionPathKey(filePath);
   const cached = getPathToIdCache().get(pathKey);
-  if (cached) return cached;
+  if (cached) {
+    const reverseCache = getPathToIdCache();
+    reverseCache.delete(pathKey);
+    reverseCache.set(pathKey, cached);
+    return cached;
+  }
 
   const targetedId = findSessionIdByPath(filePath);
   if (targetedId) return targetedId;
@@ -693,8 +770,8 @@ export function cacheSessionPath(sessionId: string, filePath: string): void {
   ) {
     pathCache.delete(previousSessionId);
   }
-  pathCache.set(sessionId, normalizedPath);
-  reverseCache.set(pathKey, sessionId);
+  setPathCacheEntry(sessionId, normalizedPath);
+  setPathToIdEntry(pathKey, sessionId);
 }
 
 export function invalidateSessionPathCache(sessionId: string): void {

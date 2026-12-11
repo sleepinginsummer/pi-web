@@ -26,6 +26,9 @@ export function useBackgroundCommands(cwd: string | null | undefined) {
   }, [cwd]);
 
   const act = useCallback(async (id: string, action: "stop" | "dismiss") => {
+    // 这次操作属于发起时的项目：收尾只按它自己的项目落地提示，
+    // 于是回调不必依赖 cwd，切换项目后也没有过期闭包可以读到。
+    const requestCwd = cwdRef.current;
     setPending((current) => new Set(current).add(id));
     try {
       const response = await fetch(`/api/background-commands/${encodeURIComponent(id)}`, {
@@ -38,9 +41,9 @@ export function useBackgroundCommands(cwd: string | null | undefined) {
         throw new Error(body?.error ?? `HTTP ${response.status}`);
       }
       // 成功也只清自己项目的提示：A 的删除成功不能抹掉 B 刚出现的失败。
-      if (cwdRef.current === cwd) setActionError(null);
+      if (cwdRef.current === requestCwd) setActionError(null);
     } catch (cause) {
-      if (cwdRef.current === cwd) setActionError(cause instanceof Error ? cause.message : String(cause));
+      if (cwdRef.current === requestCwd) setActionError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setPending((current) => {
         const next = new Set(current);

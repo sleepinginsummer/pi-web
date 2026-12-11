@@ -24,12 +24,20 @@ const MAX_WALK_DEPTH = 8;
 const MAX_QUERY_LENGTH = 500;
 const CACHE_TTL_MS = 10_000;
 const CACHE_MAX_ENTRIES = 20;
+/** Directories read in parallel by the non-git fallback. */
+const WALK_CONCURRENCY = 8;
 
 interface FileListing {
   /** Full listing up to the hard cap (not the client cap) */
   files: string[];
   /** True when even the hard cap was exceeded */
   hardTruncated: boolean;
+}
+
+interface WalkEntry {
+  abs: string;
+  rel: string;
+  depth: number;
 }
 
 interface CacheEntry {
@@ -44,11 +52,31 @@ interface CacheEntry {
 // not be recomputed within a short window.
 declare global {
   var __piFileIndexCache: Map<string, CacheEntry> | undefined;
+  var __piFileIndexInFlight: Map<string, Promise<FileListing>> | undefined;
 }
 
 function getIndexCache(): Map<string, CacheEntry> {
   if (!globalThis.__piFileIndexCache) globalThis.__piFileIndexCache = new Map();
   return globalThis.__piFileIndexCache;
+}
+
+function getInFlightLoads(): Map<string, Promise<FileListing>> {
+  if (!globalThis.__piFileIndexInFlight) globalThis.__piFileIndexInFlight = new Map();
+  return globalThis.__piFileIndexInFlight;
+}
+
+/**
+ * 真正的 LRU：命中或写入都把它移到末尾，超限只淘汰最久未用的那几条。
+ * 以前的 `cache.clear()` 会在第 21 个目录上把全部缓存一起丢掉。
+ */
+function storeCacheEntry(cache: Map<string, CacheEntry>, cwd: string, entry: CacheEntry): void {
+  cache.delete(cwd);
+  cache.set(cwd, entry);
+  while (cache.size > CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    cache.delete(oldest.value);
+  }
 }
 
 async function listWithGit(cwd: string): Promise<FileListing | null> {
@@ -71,36 +99,61 @@ async function listWithGit(cwd: string): Promise<FileListing | null> {
   }
 }
 
-function listWithWalk(cwd: string): FileListing {
+async function listWithWalk(cwd: string): Promise<FileListing> {
   const files: string[] = [];
-  // BFS so shallow files win when the cap truncates the listing.
-  const queue: Array<{ abs: string; rel: string; depth: number }> = [{ abs: cwd, rel: "", depth: 0 }];
-  while (queue.length > 0) {
-    const { abs, rel, depth } = queue.shift()!;
-    let dirents: fs.Dirent[];
-    try {
-      dirents = fs.readdirSync(abs, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const d of dirents) {
-      // The file tree's name list, only for this non-git fallback. Git repos
-      // rely on .gitignore instead (matches the TUI's fd behavior).
-      if (isHiddenOutsideGit(d.name)) continue;
-      const childRel = rel ? `${rel}/${d.name}` : d.name;
-      if (d.isDirectory()) {
-        if (depth + 1 <= MAX_WALK_DEPTH) {
-          queue.push({ abs: path.join(abs, d.name), rel: childRel, depth: depth + 1 });
+  // BFS so shallow files win when the cap truncates the listing. One level at a
+  // time keeps that order deterministic while the reads run asynchronously: a
+  // synchronous readdir walk of a 50,000-file directory froze the event loop
+  // (and every SSE stream with it) for the whole traversal.
+  let level: WalkEntry[] = [{ abs: cwd, rel: "", depth: 0 }];
+  while (level.length > 0) {
+    const nextLevel: WalkEntry[] = [];
+    for (let start = 0; start < level.length; start += WALK_CONCURRENCY) {
+      const batch = level.slice(start, start + WALK_CONCURRENCY);
+      const listings = await Promise.all(batch.map(async (entry) => {
+        try {
+          return await fs.promises.readdir(entry.abs, { withFileTypes: true });
+        } catch {
+          return [];
         }
-      } else if (d.isFile()) {
-        if (files.length >= WALK_HARD_CAP) {
-          return { files, hardTruncated: true };
+      }));
+      for (const [batchIndex, dirents] of listings.entries()) {
+        const entry = batch[batchIndex];
+        for (const d of dirents) {
+          // The file tree's name list, only for this non-git fallback. Git repos
+          // rely on .gitignore instead (matches the TUI's fd behavior).
+          if (isHiddenOutsideGit(d.name)) continue;
+          const childRel = entry.rel ? `${entry.rel}/${d.name}` : d.name;
+          if (d.isDirectory()) {
+            if (entry.depth + 1 <= MAX_WALK_DEPTH) {
+              nextLevel.push({ abs: path.join(entry.abs, d.name), rel: childRel, depth: entry.depth + 1 });
+            }
+          } else if (d.isFile()) {
+            if (files.length >= WALK_HARD_CAP) {
+              return { files, hardTruncated: true };
+            }
+            files.push(childRel);
+          }
         }
-        files.push(childRel);
       }
     }
+    level = nextLevel;
   }
   return { files, hardTruncated: false };
+}
+
+async function listFiles(cwd: string): Promise<FileListing> {
+  const inFlight = getInFlightLoads();
+  const pending = inFlight.get(cwd);
+  // 缓存刚过期时前端连击会同时触发多次 git ls-files / 目录遍历：并发的同一 cwd 共享一次。
+  if (pending) return pending;
+  const task = (async () => (await listWithGit(cwd)) ?? listWithWalk(cwd))();
+  inFlight.set(cwd, task);
+  try {
+    return await task;
+  } finally {
+    inFlight.delete(cwd);
+  }
 }
 
 // GET /api/file-index?cwd=/abs/path[&q=query]
@@ -125,7 +178,7 @@ export async function GET(req: NextRequest) {
 
     let stat: fs.Stats;
     try {
-      stat = fs.statSync(cwd);
+      stat = await fs.promises.stat(cwd);
     } catch {
       return NextResponse.json({ error: "Directory not found" }, { status: 404 });
     }
@@ -139,14 +192,14 @@ export async function GET(req: NextRequest) {
     const cache = getIndexCache();
     const now = Date.now();
     let cached = cache.get(cwd);
-    if (!cached || cached.expiresAt <= now) {
-      const listing = (await listWithGit(cwd)) ?? listWithWalk(cwd);
+    if (cached && cached.expiresAt > now) {
+      storeCacheEntry(cache, cwd, cached);
+    } else {
       for (const [key, entry] of cache) {
         if (entry.expiresAt <= now) cache.delete(key);
       }
-      if (cache.size >= CACHE_MAX_ENTRIES) cache.clear();
-      cached = { listing, expiresAt: now + CACHE_TTL_MS };
-      cache.set(cwd, cached);
+      cached = { listing: await listFiles(cwd), expiresAt: now + CACHE_TTL_MS };
+      storeCacheEntry(cache, cwd, cached);
     }
 
     if (query) {
