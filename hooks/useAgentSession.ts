@@ -3167,6 +3167,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (snapshot.busy) {
       agentRunningRef.current = true;
       setAgentRunning(true);
+      // 后续扩展命令在 agent_end 清掉阶段后才派发，而且不会发出 agent_start。
+      // 对账拿到命令名时也要恢复执行提示；模型仍在流式输出时保留它自己的阶段。
+      if (!snapshot.state?.isStreaming && (snapshot.state?.runningCommands?.length ?? 0) > 0) {
+        setAgentPhase({ kind: "running_command" });
+      }
       return;
     }
     // 扩展 UI 等待用户输入时 wrapper 可能暂时 idle，不能提前结束交互。

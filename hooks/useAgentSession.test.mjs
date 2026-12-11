@@ -169,6 +169,47 @@ test("settles main-agent UI only from the authoritative busy snapshot", () => {
   assert.match(eventSource, /case "agent_settled":\s*case "prompt_done":[\s\S]*?reconcileAgentState\(sessionIdRef\.current, promptRunIdRef\.current\)/);
 });
 
+test("后续 review 开始执行后恢复命令提示，结束后收起且不覆盖流式阶段", async () => {
+  const ts = (await import("typescript")).default;
+  const { Script, createContext } = await import("node:vm");
+  const ast = ts.createSourceFile("useAgentSession.ts", source, ts.ScriptTarget.Latest, true);
+  function findCallback(node) {
+    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === "applyAgentSnapshot") return node.initializer.arguments[0];
+    return ts.forEachChild(node, findCallback);
+  }
+  const compiled = new Script(ts.transpileModule(`(${findCallback(ast).getText(ast)})`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2020 },
+  }).outputText);
+  const sandbox = {
+    sessionHookMountedRef: { current: true }, sessionIdRef: { current: "s1" },
+    promptRunIdRef: { current: 1 }, agentRunningRef: { current: true },
+    extensionDialogRef: { current: null }, askQuestionnaireRef: { current: null },
+    phase: null, commands: [], finished: 0,
+    applyRuntimeSnapshot: (_read, state) => { sandbox.commands = state?.runningCommands ?? []; },
+    setAgentRunning() {},
+    setAgentPhase: (phase) => { sandbox.phase = phase; },
+    finishPromptWithoutStream: () => { sandbox.finished += 1; sandbox.phase = null; sandbox.commands = []; },
+  };
+  const apply = compiled.runInContext(createContext(sandbox));
+  // agent_end 已清掉阶段；后续命令没有 agent_start，只能由运行态对账恢复提示。
+  await apply("s1", 1, { busy: true, state: { isStreaming: false, runningCommands: ["/review"] } }, 1, {});
+  assert.equal(sandbox.phase?.kind, "running_command");
+  assert.deepEqual(sandbox.commands, ["/review"]);
+  assert.equal(sandbox.finished, 0);
+
+  sandbox.phase = { kind: "running_tools" };
+  await apply("s1", 1, { busy: true, state: { isStreaming: true, runningCommands: ["/review"] } }, 2, {});
+  assert.equal(sandbox.phase.kind, "running_tools", "命令和模型同时运行时保留模型阶段");
+  await apply("s1", 1, { busy: true, state: { isStreaming: false, runningCommands: [] } }, 3, {});
+  assert.equal(sandbox.phase.kind, "running_tools", "其他忙碌状态不能冒充扩展命令");
+
+  await apply("s1", 1, { busy: false, state: { isStreaming: false, runningCommands: [] } }, 4, {});
+  assert.equal(sandbox.phase, null);
+  assert.equal(sandbox.finished, 1);
+  await apply("s1", 0, { busy: true, state: { runningCommands: ["/review"] } }, 5, {});
+  assert.equal(sandbox.phase, null, "旧轮次不能重新显示命令提示");
+});
+
 test("uses one snapshot reconciliation path for SSE, polling, and mount recovery", () => {
   const reconcileSource = source.slice(
     source.indexOf("const readAgentSnapshot"),
