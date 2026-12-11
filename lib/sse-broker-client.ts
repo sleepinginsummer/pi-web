@@ -9,7 +9,8 @@
  */
 
 /** worker 脚本入口；public/ 下的静态资源，与页面同源。 */
-const BROKER_SCRIPT_URL = "/sse-broker.js";
+// 协议新增面板级定向回放；新页面不能继续复用升级前不识别 subscriberId 的 worker。
+const BROKER_SCRIPT_URL = "/sse-broker.js?v=2";
 
 /**
  * 订阅优先级：0 = 会话流/全局 attention（必须有），1 = 文件监听/终端（额度不足可等待）。
@@ -44,7 +45,7 @@ export interface StreamEventSource {
   close(): void;
 }
 
-type BrokerMessage =
+type BrokerMessage = (
   | { type: "ping"; url: "" }
   | { type: "paused"; url: string }
   | { type: "attached"; url: string; needsReplay?: boolean }
@@ -52,7 +53,8 @@ type BrokerMessage =
   | { type: "event"; url: string; name: string | null; data: string }
   | { type: "error"; url: string }
   | { type: "closed"; url: string }
-  | { type: "failed"; url: string };
+  | { type: "failed"; url: string }
+) & { subscriberId?: string };
 
 /** 校验 worker 消息，非法负载直接丢弃（跨上下文边界不可信）。 */
 export function parseBrokerMessage(value: unknown): BrokerMessage | null {
@@ -70,8 +72,9 @@ export function parseBrokerMessage(value: unknown): BrokerMessage | null {
   if (typeof message.url !== "string") return null;
   if (message.type === "paused") return { type: "paused", url: message.url };
 
+  const target = typeof message.subscriberId === "string" ? { subscriberId: message.subscriberId } : {};
   if (message.type === "attached") {
-    return { type: "attached", url: message.url, needsReplay: message.needsReplay === true };
+    return { type: "attached", url: message.url, needsReplay: message.needsReplay === true, ...target };
   }
   if (message.type === "failed") return { type: "failed", url: message.url };
   if (message.type === "error" || message.type === "closed") {
@@ -80,21 +83,25 @@ export function parseBrokerMessage(value: unknown): BrokerMessage | null {
   if (message.type !== "event") return null;
   if (message.name !== null && typeof message.name !== "string") return null;
   if (typeof message.data !== "string") return null;
-  return { type: "event", url: message.url, name: message.name, data: message.data };
+  return { type: "event", url: message.url, name: message.name, data: message.data, ...target };
 }
 
 type Subscriber = {
+  readonly id: string;
   readonly url: string;
   priority: StreamPriority;
   dispatch(message: BrokerMessage): void;
 };
 
 const subscribersByUrl = new Map<string, Set<Subscriber>>();
+let subscriberSequence = 0;
 let worker: SharedWorker | null = null;
 let workerUnavailable = false;
 
 function dispatchToUrl(url: string, message: BrokerMessage): void {
-  for (const subscriber of [...(subscribersByUrl.get(url) ?? [])]) subscriber.dispatch(message);
+  for (const subscriber of [...(subscribersByUrl.get(url) ?? [])]) {
+    if (!message.subscriberId || message.subscriberId === subscriber.id) subscriber.dispatch(message);
+  }
 }
 
 function handleWorkerFailure(): void {
@@ -223,6 +230,7 @@ export function requestDirectStreamSlots(slots: number, onGrant: (granted: numbe
 /** 仅供测试：隔离 worker、订阅表与生命周期监听。 */
 export function resetSseBrokerForTests(): void {
   subscribersByUrl.clear();
+  subscriberSequence = 0;
   worker = null;
   workerUnavailable = false;
   lifecycleRegistered = false;
@@ -285,6 +293,7 @@ function buildStreamSource(url: string, priority: StreamPriority): { source: Str
   };
 
   const subscriber: Subscriber = {
+    id: `subscriber-${++subscriberSequence}`,
     url,
     priority,
     dispatch(message) {
@@ -371,12 +380,15 @@ function buildStreamSource(url: string, priority: StreamPriority): { source: Str
     if (closed || subscribed) return;
     subscribed = true;
     const existing = subscribersByUrl.get(url) ?? new Set<Subscriber>();
+    const hasLocalSubscriber = existing.size > 0;
     existing.add(subscriber);
     subscribersByUrl.set(url, existing);
     const active = getWorker();
-    // 已有其他订阅者时上游已经建立：这里仍然发送 subscribe，worker 按 URL 去重。
-    if (active) active.port.postMessage({ type: "subscribe", url, priority });
-    else fallbackToDirect();
+    // worker 按页面端口去重；同页的新面板需要单独握手，不能被当成心跳重申。
+    if (active) {
+      active.port.postMessage({ type: "subscribe", url, priority,
+        ...(hasLocalSubscriber ? { subscriberId: subscriber.id } : {}) });
+    } else fallbackToDirect();
   };
 
   return { source, subscribe, close: () => source.close() };

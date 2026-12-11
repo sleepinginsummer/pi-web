@@ -2887,11 +2887,27 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     askQuestionnaireRef.current = markSubmitting;
     setAskQuestionnaire(markSubmitting);
 
-    // 漏了一题的请求时先请服务端按连接重放一次待处理交互，再等一轮：事件流静默、订阅丢失、
-    // 页面没在监听都会让那一题的请求没送达（刷新后能立刻答上就是这个原因）。
+    // 缺少逐题请求时立即恢复订阅并补取，不先空等 15 秒；请求齐全时照常直接回送答案。
     const nextRequest = async (): Promise<ExtensionUiDialogRequest> => {
+      const missingRequest = askQuestionnaireRequestQueueRef.current.length === 0;
+      const pending = takeAskQuestionnaireRequest();
+      if (missingRequest) {
+        const sid = sessionIdRef.current;
+        const waiter = askQuestionnaireRequestWaiterRef.current;
+        if (sid) {
+          void ensureConnectedRef.current(sid).then(async () => {
+            // 建连期间请求可能已经送达、问卷被取消，或用户已切走；迟到补取不能串到下一题。
+            if (sessionIdRef.current !== sid
+              || askQuestionnaireRef.current?.toolCallId !== questionnaire.toolCallId
+              || askQuestionnaireRequestWaiterRef.current !== waiter) return;
+            await sendAgentCommand(sid, { type: "replay_pending_ui" });
+          }).catch((failed: unknown) => {
+            console.error("立即补取 ask 逐题请求失败:", failed);
+          });
+        }
+      }
       try {
-        return await takeAskQuestionnaireRequest();
+        return await pending;
       } catch (error) {
         const sid = sessionIdRef.current;
         if (!sid || askQuestionnaireRef.current?.toolCallId !== questionnaire.toolCallId) throw error;

@@ -339,20 +339,22 @@ function pauseUpstream(state) {
 }
 
 /** 附着到已有上游；只有当前真的 open 才补发就绪，且只补一次。 */
-function attachSubscriber(state, port) {
+function attachSubscriber(state, port, subscriberId) {
   state.subscribers.add(port);
   const attached = subscriptions.get(port) ?? new Set();
   attached.add(state.url);
   subscriptions.set(port, attached);
   if (state.phase !== "open") return;
+  const target = typeof subscriberId === "string" ? { subscriberId } : {};
   post(port, {
     type: "attached",
     url: state.url,
     // 服务端的待处理状态重放是按连接做的：这条连接已经重放过，之后接入的窗口要自己补。
     needsReplay: state.replayed,
+    ...target,
   });
   if (state.connectedFrame) {
-    post(port, { type: "event", url: state.url, name: state.connectedFrame.name, data: state.connectedFrame.data });
+    post(port, { type: "event", url: state.url, name: state.connectedFrame.name, data: state.connectedFrame.data, ...target });
   }
 }
 
@@ -426,10 +428,14 @@ function sweepSilentUpstreams() {
 
 setInterval(sweepSilentUpstreams, UPSTREAM_SILENT_CHECK_MS);
 
-function subscribe(port, url, priority) {
+function subscribe(port, url, priority, subscriberId) {
   portLeases.set(port, portLeases.get(port) ?? { awaitingPong: false });
-  // 幂等：已附着的重申不再排队、不重复发就绪（冻结被回收后 subscriptions 已清理，会重新走流程）。
-  if (subscriptions.get(port)?.has(url)) return;
+  // 心跳重申仍然幂等；同页新增面板只向该订阅补发握手，不清掉旧面板的弹窗。
+  if (subscriptions.get(port)?.has(url)) {
+    const existing = upstreams.get(url);
+    if (existing && typeof subscriberId === "string") attachSubscriber(existing, port, subscriberId);
+    return;
+  }
   if (pendingSubscriptions.some((entry) => entry.port === port && entry.url === url)) return;
 
   const state = upstreams.get(url);
@@ -522,7 +528,7 @@ function handleMessage(port, message) {
     return;
   }
   if (message.type === "subscribe" && typeof message.url === "string") {
-    subscribe(port, message.url, message.priority === PRIORITY_CRITICAL ? PRIORITY_CRITICAL : 1);
+    subscribe(port, message.url, message.priority === PRIORITY_CRITICAL ? PRIORITY_CRITICAL : 1, message.subscriberId);
   }
   else if (message.type === "unsubscribe" && typeof message.url === "string") unsubscribe(port, message.url);
   else if (message.type === "goodbye") releasePort(port);
