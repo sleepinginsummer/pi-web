@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assertPassingCI, assertReleasePack, assertUploadedAsset, githubRepoFromRemote, releaseEnvironment, releaseVersion, withSuspendedWorkflows } from "./release-local.mjs";
+import { assertPassingCI, assertReleasePack, assertUploadedAsset, githubRepoFromRemote, releaseApiPath, releaseEnvironment, releaseVersion, withSuspendedWorkflows } from "./release-local.mjs";
 
 const sha = "1".repeat(40);
 const version = "0.20.0-merge.26";
@@ -96,4 +96,13 @@ test("上传资源必须完成且哈希相同，缺失、上传中或不匹配�
   assert.throws(() => assertUploadedAsset({ assets: [] }, filename, digest), /未完成上传/);
   assert.throws(() => assertUploadedAsset({ assets: [{ ...asset, state: "new" }] }, filename, digest), /未完成上传/);
   assert.throws(() => assertUploadedAsset({ assets: [asset] }, filename, "b".repeat(64)), /哈希/);
+});
+
+test("草稿核验使用 Release API 的稳定 ID，不从 tag 或 untagged 网页地址推导接口", () => {
+  const repo = "sleepinginsummer/pi-web";
+  const draft = { isDraft: true, url: "https://github.com/sleepinginsummer/pi-web/releases/tag/untagged-example", apiUrl: "https://api.github.com/repos/sleepinginsummer/pi-web/releases/477791812" };
+  assert.equal(releaseApiPath(draft, repo), "repos/sleepinginsummer/pi-web/releases/477791812");
+  assert.throws(() => releaseApiPath({ apiUrl: "https://api.github.com/repos/another/repo/releases/1" }, repo), /仓库不一致/);
+  assert.throws(() => releaseApiPath({ apiUrl: "https://api.github.com/repos/sleepinginsummer/pi-web/releases/tags/v0.20.0-merge.26" }, repo), /稳定 ID/);
+  assert.throws(() => releaseApiPath({ apiUrl: draft.apiUrl + "?unexpected=1" }, repo), /稳定 ID/);
 });

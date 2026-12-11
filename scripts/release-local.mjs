@@ -67,6 +67,15 @@ export function assertUploadedAsset(release, filename, digest) {
   assert.equal(asset.digest, `sha256:${digest}`, "GitHub 上的包哈希与本机不一致，保留草稿并停止发布");
 }
 
+/** 草稿的网页地址可能是 untagged，按标签 REST 查询也可能 404；必须使用稳定的 Release ID。 */
+export function releaseApiPath(release, repo) {
+  const prefix = `https://api.github.com/repos/${repo}/releases/`;
+  assert.ok(typeof release.apiUrl === "string" && release.apiUrl.startsWith(prefix), "Release API 地址与仓库不一致");
+  const id = release.apiUrl.slice(prefix.length);
+  assert.match(id, /^\d+$/, "Release API 地址缺少稳定 ID");
+  return `repos/${repo}/releases/${id}`;
+}
+
 /** 仅临时停用原本开启的发布工作流，成功、失败或部分禁用后都恢复原状态。 */
 export async function withSuspendedWorkflows(workflows, { disable, enable }, publish) {
   const restore = [];
@@ -214,10 +223,9 @@ export async function main(argv = process.argv.slice(2)) {
     await writeFile(join(artifacts, "release.json"), JSON.stringify(result, null, 2) + "\n");
 
     if (opts.publish) {
-      const existing = await run("gh", ["api", `repos/${repo}/releases/tags/${tag}`], { capture: true, allowFailure: true });
-      assert.notEqual(existing.code, 0, "该 Release 已存在，拒绝覆盖既有发布包");
-      // 只有明确的 404 才表示不存在；网络或鉴权失败不能被当成“可以发布”。
-      assert.equal(String(JSON.parse(existing.stdout.toString("utf8")).status), "404", "无法确认 Release 是否存在，停止发布");
+      // 列表接口包含有权限查看的草稿；按标签的 REST 404 不能证明没有同名草稿。
+      const existingIds = await text("gh", ["api", "--paginate", `repos/${repo}/releases?per_page=100`, "--jq", `.[] | select(.tag_name == "${tag}") | .id`]);
+      assert.equal(existingIds, "", "该 Release 或草稿已存在，拒绝覆盖既有发布包");
       const localTag = await run("git", ["rev-parse", "--verify", `refs/tags/${tag}^{commit}`], { cwd: source, capture: true, allowFailure: true });
       if (localTag.code === 0) assert.equal(localTag.stdout.toString("utf8").trim(), sha, "本地版本标签指向另一提交");
       else await run("git", ["tag", "-a", tag, sha, "-m", `Release ${tag}`], { cwd: source });
@@ -229,7 +237,8 @@ export async function main(argv = process.argv.slice(2)) {
       }, async () => {
         await run("git", ["push", opts.remote, `refs/tags/${tag}`], { cwd: source });
         await run("gh", ["release", "create", tag, tarball, "--repo", repo, "--verify-tag", "--title", tag, "--notes-file", notes, "--draft", "--prerelease"]);
-        const uploaded = await json("gh", ["api", `repos/${repo}/releases/tags/${tag}`]);
+        const draft = await json("gh", ["release", "view", tag, "--repo", repo, "--json", "apiUrl"]);
+        const uploaded = await json("gh", ["api", releaseApiPath(draft, repo)]);
         assertUploadedAsset(uploaded, pack.filename, digest);
         await run("gh", ["release", "edit", tag, "--repo", repo, "--draft=false"]);
         result.published = true;
