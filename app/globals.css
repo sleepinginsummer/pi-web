@@ -3576,6 +3576,8 @@ span.token.table {
 }
 
 .mobile-top-bar-menu-rows button {
+  display: flex;
+  align-items: center;
   justify-content: flex-start !important;
   gap: 9px !important;
   padding-inline: 12px !important;
