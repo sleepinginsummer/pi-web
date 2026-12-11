@@ -270,6 +270,7 @@ interface Props {
   /** 本轮最终回答：给顶层标题打标记，右侧大纲跳转靠它定位到正确的那一段。 */
   markAnswerHeadings?: boolean;
   /** 任务返回的消息由外部控制展开（ChatWindow 折叠任务触发的那一轮）；不传时组件自己管。 */
+  taskReturnInfo?: import("@/lib/task-return").TaskReturnInfo;
   taskReturnExpanded?: boolean;
   onToggleTaskReturn?: () => void;
   /** 独立任务行也接收定位信号，不依赖所在回合能否整轮折叠。 */
@@ -300,7 +301,7 @@ function haveSameRelevantToolEntries<T>(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings, taskReturnExpanded, onToggleTaskReturn, taskReturnRevealToken, showModelLine, showFooter, tightGap, hideStatus }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings, taskReturnInfo, taskReturnExpanded, onToggleTaskReturn, taskReturnRevealToken, showModelLine, showFooter, tightGap, hideStatus }: Props) {
   // display:false 的自定义消息只给模型看，pi TUI 不渲染（#1043）。
   if (isHiddenCustomMessage(message)) return null;
   if (message.role === "user") {
@@ -318,7 +319,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
       return <CompactionMessageView message={message as CustomMessage} />;
     }
     const taskReturn = taskReturnExpanded === undefined || !onToggleTaskReturn ? undefined : { expanded: taskReturnExpanded, onToggle: onToggleTaskReturn };
-    return <CustomMessageView message={message as CustomMessage} cwd={cwd} onOpenFile={onOpenFile} taskReturn={taskReturn} revealToken={taskReturnRevealToken} />;
+    return <CustomMessageView message={message as CustomMessage} cwd={cwd} onOpenFile={onOpenFile} taskReturn={taskReturn} resolvedTaskReturnInfo={taskReturnInfo} revealToken={taskReturnRevealToken} />;
   }
   if (message.role === "bashExecution") {
     return <BashExecutionView message={message as BashExecutionMessage} sessionId={sessionId} />;
@@ -353,6 +354,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.isCompacting === next.isCompacting
     && prev.compactError === next.compactError
     && prev.markAnswerHeadings === next.markAnswerHeadings
+    && prev.taskReturnInfo === next.taskReturnInfo
     && prev.taskReturnExpanded === next.taskReturnExpanded
     && prev.onToggleTaskReturn === next.onToggleTaskReturn
     && prev.taskReturnRevealToken === next.taskReturnRevealToken

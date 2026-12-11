@@ -1765,6 +1765,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   <MessageView
                     key={`${keyPrefix}-view-${messageKey}`}
                     message={msg}
+                    taskReturnInfo={taskSources.displayInfos[idx] ?? undefined}
                     toolResults={toolResultsFor(idx)}
                     toolClocks={toolClocks}
                     modelNames={modelState.names}

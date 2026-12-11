@@ -100,7 +100,7 @@ test("任务事件条显示具体类型、耗时与时间，失败标记放在�
   assert.doesNotMatch(screen.getByRole("button").textContent, /✓|Other/);
 });
 
-test("任务条和工具卡同一套外观：成功绿框、失败红框、进行中中性框", () => {
+test("任务条：成功绿色、失败红色、运行中黄色，停止和中断也标红", () => {
   const end = Date.now();
   const toneOf = (info) => {
     const view = render(h(Provider, null, h(TaskReturnRow, { info, expanded: false, onToggle() {} })));
@@ -118,8 +118,11 @@ test("任务条和工具卡同一套外观：成功绿框、失败红框、进�
   assert.match(failed.style, /border: 1px solid rgba\(248, ?113, ?113, ?0\.45\)/);
   assert.match(failed.dot, /#f87171|rgb\(248, 113, 113\)/);
   const running = toneOf({ kind: "command", state: "running", name: "e2e", endedAt: end });
-  assert.match(running.style, /border: 1px solid var\(--border\)/);
-  assert.doesNotMatch(running.style, /rgba\(34, ?197, ?94/);
+  assert.match(running.style, /border: 1px solid rgba\(245, ?158, ?11, ?0\.45\)/);
+  assert.match(running.dot, /#f59e0b|rgb\(245, 158, 11\)/);
+  for (const state of ["stopped", "interrupted"]) {
+    assert.match(toneOf({ kind: "command", state }).dot, /#f87171|rgb\(248, 113, 113\)/);
+  }
 });
 
 test("阅读恢复请求挂载较早任务串中的回复，恢复结束后允许手动收起", () => {
@@ -151,4 +154,17 @@ test("不整轮折叠的任务正文收到定位 token 后展开，MessageView m
   assert.equal(screen.queryByText("steered review output"), null);
   view.rerender(draw({ entryId: "review-entry" }));
   assert.ok(screen.getByText("steered review output"), "同一消息的新一次搜索仍可重新展开");
+});
+
+
+test("同一条历史进度提醒收到最终结果时，MessageView 更新状态且保留原文", () => {
+  const message = { role: "custom", customType: "pi-web:background-command", display: true, content: '⏳ Background command [ci] "CI" running for 5m00s', details: { commandId: "ci", status: "running" } };
+  const draw = (taskReturnInfo) => h(Provider, null, h(MessageView, { message, taskReturnInfo }));
+  const view = render(draw());
+  assert.equal(document.querySelector(".task-return-row").dataset.taskReturnState, "running");
+  view.rerender(draw({ kind: "command", name: "CI", state: "failed", exitCode: 1, durationMs: 424_372 }));
+  assert.equal(document.querySelector(".task-return-row").dataset.taskReturnState, "failed");
+  assert.match(document.querySelector(".task-return-outcome").textContent, /failed.*exit code 1.*7m 4s/);
+  fireEvent.click(document.querySelector(".task-return-row"));
+  assert.ok(screen.getByText(message.content), "展开仍保留当时的原始进度提醒");
 });

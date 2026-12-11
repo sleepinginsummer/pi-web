@@ -94,7 +94,7 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
           </span>
         )}
       </button>
-      {toolSteps && toolSteps.length > 0 && <ProcessTimeline steps={toolSteps} onSelect={selectStep} t={t} />}
+      {toolSteps && toolSteps.length > 1 && <ProcessTimeline steps={toolSteps} onSelect={selectStep} t={t} />}
       {/* 折叠时也可以先亮出最新几条（当前轮用），点开才是全部。 */}
       {contentVisible ? (
         <div className={expanded ? "collapse-rail-layout" : undefined} style={{ marginTop: 8 }}>

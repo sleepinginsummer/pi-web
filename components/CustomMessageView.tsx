@@ -12,6 +12,7 @@ import { TaskReturnRow } from "./TaskReturnRow";
 import { useTaskDisclosure } from "./useTaskDisclosure";
 interface Props {
   message: CustomMessage;
+  resolvedTaskReturnInfo?: import("@/lib/task-return").TaskReturnInfo;
   cwd?: string;
   onOpenFile?: (filePath: string) => void;
   /**
@@ -23,11 +24,11 @@ interface Props {
   revealToken?: unknown;
 }
 /** 渲染扩展自定义消息，并在该边界内适配扩展专属展示协议。 */
-export function CustomMessageView({ message, cwd, onOpenFile, taskReturn, revealToken }: Props) {
+export function CustomMessageView({ message, cwd, onOpenFile, taskReturn, revealToken, resolvedTaskReturnInfo }: Props) {
   const { t } = useI18n();
   // 任务返回的消息（后台命令、定时任务、review、子代理回报）收成一行事件条：这一行管展开，
   // 展开后下面才是原来的卡片。回合折叠时由 ChatWindow 控制，否则本组件自己管。
-  const taskReturnInfo = useMemo(() => readTaskReturn(message), [message]);
+  const taskReturnInfo = useMemo(() => resolvedTaskReturnInfo ?? readTaskReturn(message), [message, resolvedTaskReturnInfo]);
   const disclosure = useTaskDisclosure(revealToken);
   const rowOpen = taskReturn?.expanded ?? disclosure.expanded;
   const toggleRow = taskReturn?.onToggle ?? disclosure.toggle;

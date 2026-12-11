@@ -201,6 +201,12 @@ export function isTaskReturnFailure(info: TaskReturnInfo): boolean {
   return info.state === "failed" || info.state === "stopped" || info.state === "interrupted";
 }
 
+/** 只用同一命令的结束回报更新进度条；名称相同的不同命令不能互相覆盖。 */
+function commandIdentity(message: TaskReturnMessage): string | undefined {
+  if (message.customType !== BACKGROUND_COMMAND_MESSAGE_TYPE) return undefined;
+  return nonEmptyString(asRecord(message.details)?.commandId)
+    ?? /Background command \[([^\]]+)\]/.exec(messageText(message.content).split("\n", 1)[0])?.[1];
+}
 /**
  * 展示层的任务边界。连续多条任务回报可以没有助手回答；review 也可能只落一份报告。
  * 这里只补展示边界，不改 getTurnAnchors() 的持久化回合计数和大纲语义。
@@ -222,7 +228,20 @@ export function taskReturnSources(messages: readonly (TaskReturnMessage & { stop
       betweenRuns = false;
     }
   }
-  return { infos, ownAnchors };
+  // 折叠仍按事件当时的状态判断，避免把每次进度提醒重复计入成功/失败。
+  const terminals = new Map<string, TaskReturnInfo>();
+  for (let index = 0; index < messages.length; index++) {
+    const info = infos[index];
+    const id = commandIdentity(messages[index]);
+    if (id && info?.kind === "command" && info.state !== "running") terminals.set(id, info);
+  }
+  const displayInfos = infos.map((info, index) => {
+    if (info?.kind !== "command" || info.state !== "running") return info;
+    const id = commandIdentity(messages[index]);
+    const terminal = id ? terminals.get(id) : undefined;
+    return terminal ? { ...terminal, name: info.name ?? terminal.name } : info;
+  });
+  return { infos, ownAnchors, displayInfos };
 }
 
 export interface TaskReturnRun {

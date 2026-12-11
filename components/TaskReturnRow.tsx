@@ -19,11 +19,11 @@ const DEFAULT_NAME_KEYS: Record<TaskReturnKind, string> = {
   subagent: "chat.taskReturn.defaultName.subagent",
 };
 
-/** 任务回报的卡片外观跟着状态走：成功绿框、失败红框、进行中/已停止/已中断用中性框（与工具卡一致）。 */
+/** 任务状态配色：运行中黄色、成功绿色、失败/停止/中断红色。 */
 const CARD_TONES = {
   ok: { border: "1px solid rgba(34,197,94,0.25)", background: "rgba(34,197,94,0.04)", dot: "#16a34a" },
   failed: { border: "1px solid rgba(248,113,113,0.45)", background: "rgba(248,113,113,0.05)", dot: "#f87171" },
-  neutral: { border: "1px solid var(--border)", background: undefined, dot: "var(--text-dim)" },
+  running: { border: "1px solid rgba(245,158,11,0.45)", background: "rgba(245,158,11,0.05)", dot: "#f59e0b" },
 } as const;
 
 /**
@@ -39,11 +39,9 @@ export function TaskReturnRow({ info, expanded, onToggle }: {
   const { t } = useI18n();
   const kindLabel = t(KIND_LABEL_KEYS[info.kind]);
   const name = info.name ?? t(DEFAULT_NAME_KEYS[info.kind]);
-  const failed = info.state === "failed";
-  // 只有「跑完了且没出错」才算成功；停止、中断、还在跑都用中性框，和工具卡的 running 一致。
-  const neutral = info.state !== "failed" && (info.state === "running" || info.state === "stopped" || info.state === "interrupted");
-  const tone = failed ? CARD_TONES.failed : neutral ? CARD_TONES.neutral : CARD_TONES.ok;
-  const mark = failed ? "✗" : info.state === "stopped" ? "⏹" : info.state === "interrupted" ? "⚠" : null;
+  const failed = info.state === "failed" || info.state === "stopped" || info.state === "interrupted";
+  const tone = failed ? CARD_TONES.failed : info.state === "running" ? CARD_TONES.running : CARD_TONES.ok;
+  const mark = info.state === "failed" ? "✗" : info.state === "stopped" ? "⏹" : info.state === "interrupted" ? "⚠" : null;
   const stateWord = info.state === "running"
     ? t("chat.taskReturn.running")
     : info.state === "failed"
@@ -65,7 +63,7 @@ export function TaskReturnRow({ info, expanded, onToggle }: {
   const outcome = [stateWord, exitCode, duration, endedAt].filter((part): part is string => part !== null).join(" · ");
 
   return (
-    // 和工具卡同一套外观：状态点 + 名称 + 预览 + 右侧耗时，成功绿框、失败红框、进行中中性框。
+    // 状态点、边框与底色统一表达任务的当前结果。
     // 任务回报不是工具调用，但它在信息流里的位置和一张工具卡一样，用同一种卡片更好认。
     <button
       type="button"
