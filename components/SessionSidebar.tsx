@@ -727,6 +727,20 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     () => collectTopPinnedSessionIds(visibleSessions, visibleTopPinnedSessionIdSet),
     [visibleTopPinnedSessionIdSet, visibleSessions],
   );
+  // 自动置顶要等会话建好之后才写进侧栏偏好，而「定位到新会话」的请求和它在同一帧到达：
+  // 按还没更新的置顶集合算，这个会话会被当成普通项目会话，侧栏于是从置顶跳到项目页并
+  // 停在那儿（定位请求只处理一次）。所以归属判定、导轨角标和定位都把「这次注定要置顶、
+  // 偏好还没写完的会话」当作已经置顶。
+  const pendingTopPinSessionIds = useMemo(
+    () => new Set(autoTopPinSessionIds ?? []),
+    [autoTopPinSessionIds],
+  );
+  const topPinnedIds = useMemo(
+    () => (pendingTopPinSessionIds.size === 0
+      ? topPinnedSectionIds
+      : new Set([...topPinnedSectionIds, ...pendingTopPinSessionIds])),
+    [pendingTopPinSessionIds, topPinnedSectionIds],
+  );
   const topPinnedSessions = useMemo(
     () => (topPinnedSectionIds.size > 0 ? visibleSessions.filter((session) => topPinnedSectionIds.has(session.id)) : []),
     [topPinnedSectionIds, visibleSessions],
@@ -736,8 +750,15 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     worktrees: worktreeState?.worktrees,
   });
   const projectActivity = useMemo(
-    () => getProjectActivity(visibleSessions, runningSessionIds, unreadSessionIds),
-    [runningSessionIds, unreadSessionIds, visibleSessions],
+    // 项目行只列未置顶、非团队的会话，活动计数用同一口径：置顶会话的未读只点亮「置顶」，
+    // 否则项目行上会多出一个点开找不到对应会话的号。
+    () => getProjectActivity(
+      visibleSessions,
+      runningSessionIds,
+      unreadSessionIds,
+      (sessionId) => !topPinnedIds.has(sessionId) && !teamMemberSessionIds.has(sessionId),
+    ),
+    [runningSessionIds, unreadSessionIds, visibleSessions, topPinnedIds, teamMemberSessionIds],
   );
   const hasOtherWorkspaceActivity = useMemo(
     () => projectActivity.hasActivityOutside(selectedProject),
@@ -758,9 +779,9 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   // 置顶是用户显式的归类，同一个会话不该再在原分组里重复计数。
   const sessionBucketInput = useMemo(() => ({
     pinnedSessionIds: pinnedIds,
-    topPinnedSessionIds: topPinnedSectionIds,
+    topPinnedSessionIds: topPinnedIds,
     teamSessionIds: teamMemberSessionIds,
-  }), [pinnedIds, topPinnedSectionIds, teamMemberSessionIds]);
+  }), [pinnedIds, topPinnedIds, teamMemberSessionIds]);
   const resolveMessageBucket = useCallback((sessionId: string): SidebarMessageBucket => (
     resolveSessionBucket(sessionId, sessionBucketInput)
   ), [sessionBucketInput]);
@@ -770,6 +791,16 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     project: session ? projectName(sidebarProjectPath(session)) : "",
   }), []);
 
+  // 消息记录里的会话名与项目名是建记录那一刻的快照：新会话当时还叫不出名字，项目也可能是空的。
+  // 会话还在就按当前数据展示，快照只留给已归档/删除的历史行。
+  const messageSessionsById = useMemo(
+    () => new Map(visibleSessions.map((session) => [session.id, session])),
+    [visibleSessions],
+  );
+  const describeLiveMessageSession = useCallback((sessionId: string) => {
+    const session = messageSessionsById.get(sessionId);
+    return session ? describeMessageSession(session) : null;
+  }, [describeMessageSession, messageSessionsById]);
   // 会话归档/删除后消息记录还在：这些行只当历史留着，灰掉并且不响应点击。
   // 列表还没读完（首次加载或出错）时不判存档，否则所有行会先灰一下。
   const knownSessionIds = useMemo(() => new Set(visibleSessions.map((session) => session.id)), [visibleSessions]);
@@ -798,11 +829,11 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   const railCounts = useMemo<SidebarRailCounts>(() => buildRailCounts({
     messages: sidebarMessages.messages,
     pinnedSessionIds: pinnedIds,
-    topPinnedSessionIds: topPinnedSectionIds,
+    topPinnedSessionIds: topPinnedIds,
     teamSessionIds: teamMemberSessionIds,
     awaitingInputSessionIds,
     runningSessionIds,
-  }), [sidebarMessages.messages, pinnedIds, topPinnedSectionIds, teamMemberSessionIds, awaitingInputSessionIds, runningSessionIds]);
+  }), [sidebarMessages.messages, pinnedIds, topPinnedIds, teamMemberSessionIds, awaitingInputSessionIds, runningSessionIds]);
 
   const railTitle = railView === "messages"
     ? t("sidebar.messages")
@@ -858,7 +889,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     // 视图是互斥挂载的：先把侧栏切到目标所属视图，否则目标会话树根本没渲染，滚动定位无从执行。
     const targetView: SidebarRailView = teamMemberSessionIds.has(targetSession.id)
       ? "teams"
-      : topPinnedSectionIds.has(targetSession.id)
+      : topPinnedIds.has(targetSession.id)
         ? "pinned"
         : "projects";
     if (targetView !== railView) setRailView(targetView);
@@ -872,7 +903,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     if (!projectVisible) return;
     handledProjectLocateRevisionRef.current = locateSessionRequest.revision;
     openProject(targetProject);
-  }, [locateSessionRequest, openProject, projectGroups, topPinnedSectionIds, teamMemberSessionIds, railView, visibleSessions]);
+  }, [locateSessionRequest, openProject, projectGroups, topPinnedIds, teamMemberSessionIds, railView, visibleSessions]);
 
   // 双击导轨红点：在该视图的未读会话里依次打开下一个，到底回到第一个。
   // 游标按视图分开记，切换视图不会串到别人的序列上。
@@ -916,7 +947,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
         row?.scrollIntoView({ block: "center", behavior: "auto" });
       });
     }
-  }, [selectedSessionId, visibleSessions, teamMemberSessionIds, topPinnedSectionIds, railView, openProject]);
+  }, [selectedSessionId, visibleSessions, resolveMessageBucket, railView, openProject]);
 
   const handleRemoveProject = useCallback(async () => {
     if (!projectPendingRemoval || projectRemovalBusy) return;
@@ -1334,6 +1365,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                 <SidebarMessages
                   messages={sidebarMessages.messages}
                   sessionAvailable={sessionAvailableForMessages}
+                  describeLive={describeLiveMessageSession}
                   onOpen={(message) => {
                     sidebarMessages.markRead([message.id]);
                     const target = visibleSessions.find((session) => session.id === message.sessionId);

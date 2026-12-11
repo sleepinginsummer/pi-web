@@ -24,6 +24,15 @@ test("会话已归档或删除的消息行灰掉、不渲染成按钮", () => {
   assert.match(source, /is-unavailable/);
 });
 
+test("会话名与项目名用当前数据，记录里的只是兜底快照", () => {
+  // 新会话建记录那一刻还叫不出名字、项目也可能是空的：行上要按现在的会话表显示，
+  // 否则列表里只剩一个点和时间，看起来像「没有这条消息」。
+  assert.match(source, /describeLive\?: \(sessionId: string\) => \{ title: string; project: string \} \| null/);
+  assert.match(source, /const title = message\.text \|\| live\?\.title \|\| message\.title \|\| t\("sidebar\.untitledSession"\)/);
+  assert.match(source, /const project = live\?\.project \|\| message\.project/);
+  assert.match(source, /live=\{describeLive\?\.\(message\.sessionId\) \?\? null\}/);
+});
+
 test("已经打开过的会话不必逐条点：页面被看着时它的消息自动算已读", () => {
   assert.match(hookSource, /subscribePageAttention/);
   assert.match(hookSource, /if \(!pageAttended \|\| !selectedSessionId\) return;/);

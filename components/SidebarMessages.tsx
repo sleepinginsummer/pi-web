@@ -40,6 +40,7 @@ function MessageRow({
   timeLabel,
   available,
   unavailableHint,
+  live,
 }: {
   message: SidebarMessage;
   onOpen: (message: SidebarMessage) => void;
@@ -49,18 +50,26 @@ function MessageRow({
   unavailableHint: string;
   removeLabel: string;
   timeLabel: string;
+  /**
+   * 会话当前的会话名与项目名。记录里的这两项是建记录那一刻的快照，新会话当时可能还没有
+   * 名字、项目也是空的，行上就会只剩时间、看不出是哪一个会话。
+   */
+  live: { title: string; project: string } | null;
 }) {
   const { t } = useI18n();
+  // 记录里的会话名/项目名是快照，会话还在就按当前数据展示（新会话建记录时还叫不出名字）。
+  const title = message.text || live?.title || message.title || t("sidebar.untitledSession");
+  const project = live?.project || message.project;
   // 不可用的行不渲染成按钮：点了打不开任何东西，灰掉比留一个死按钮更老实。
   const body = (
     <>
       <span className="sidebar-msg-dot" style={{ background: KIND_DOT[message.kind] }} aria-hidden="true" />
       <span className="sidebar-msg-body">
-        <span className="sidebar-msg-title">{message.text || message.title}</span>
+        <span className="sidebar-msg-title">{title}</span>
         <span className="sidebar-msg-meta">
           <span>{t(KIND_LABEL_KEYS[message.kind])}</span>
           <span>·</span>
-          <span>{message.project}</span>
+          <span>{project}</span>
           <span>·</span>
           <span>{timeLabel}</span>
           {!available && (
@@ -106,6 +115,7 @@ export function SidebarMessages({
   onClearAll,
   onRemove,
   sessionAvailable,
+  describeLive,
 }: {
   messages: readonly SidebarMessage[];
   onOpen: (message: SidebarMessage) => void;
@@ -114,6 +124,8 @@ export function SidebarMessages({
   onRemove: (message: SidebarMessage) => void;
   /** 会话是否还存在于侧栏列表里；归档或删除后消息只作历史留着，点了也打不开。 */
   sessionAvailable: (sessionId: string) => boolean;
+  /** 会话当前的会话名与项目名；会话归档/删除后返回 null，行上沿用记录里的快照。 */
+  describeLive?: (sessionId: string) => { title: string; project: string } | null;
 }) {
   const { t } = useI18n();
   const [showRead, setShowRead] = useState(false);
@@ -147,6 +159,7 @@ export function SidebarMessages({
           unavailableHint={unavailableHint}
           removeLabel={removeLabel}
           timeLabel={relativeTime(message.createdAt, t)}
+          live={describeLive?.(message.sessionId) ?? null}
         />
       ))}
       {read.length > 0 && (
@@ -167,6 +180,7 @@ export function SidebarMessages({
               unavailableHint={unavailableHint}
               removeLabel={removeLabel}
               timeLabel={relativeTime(message.createdAt, t)}
+              live={describeLive?.(message.sessionId) ?? null}
             />
           ))}
         </>

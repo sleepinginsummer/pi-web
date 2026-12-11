@@ -703,6 +703,7 @@ export const zhCNLocale: LocalePlugin = {
     "sidebar.readMessages": "已读",
     "sidebar.removeMessage": "移除这条消息",
     "sidebar.sessionGone": "已归档或删除",
+    "sidebar.untitledSession": "未命名会话",
     "sidebar.projectFiles": "文件",
     "sidebar.justNow": "刚刚",
     "sidebar.minutesAgo": "{count} 分钟前",

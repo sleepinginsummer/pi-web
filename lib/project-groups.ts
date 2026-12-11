@@ -59,9 +59,15 @@ export function getProjectActivity(
   sessions: readonly SessionInfo[],
   runningSessionIds: ReadonlySet<string>,
   unreadSessionIds: ReadonlySet<string>,
+  /**
+   * 只统计真正挂在项目行下的会话。置顶/团队的会话在自己的分组里，它的未读不该再让
+   * 原项目那一行亮起来——否则项目行上有号，点开却找不到是哪个会话。
+   */
+  isListedInProject?: (sessionId: string) => boolean,
 ): ProjectActivityIndex {
   const counts = new Map<string, ProjectActivity>();
   for (const session of sessions) {
+    if (isListedInProject && !isListedInProject(session.id)) continue;
     const identity = portablePathIdentity(sidebarProjectPath(session));
     const entry = counts.get(identity) ?? { running: 0, unread: 0 };
     if (runningSessionIds.has(session.id)) entry.running += 1;

@@ -158,12 +158,27 @@ test("通知定位同样先切视图（视图互斥挂载）", () => {
   assert.match(source, /if \(targetView !== railView\) setRailView\(targetView\);/);
 });
 
+test("从置顶区新建会话时侧栏留在置顶：自动置顶在定位前就生效", () => {
+  // 自动置顶要等会话建好后写进偏好，定位请求却和它在同一帧到达。按旧的置顶集合算会把
+  // 新会话判成「项目」，侧栏于是从置顶跳到项目页（定位只处理一次，跳过去就停在那儿）。
+  assert.match(source, /const pendingTopPinSessionIds = useMemo\([\s\S]*?new Set\(autoTopPinSessionIds \?\? \[\]\)/);
+  assert.match(source, /const topPinnedIds = useMemo\([\s\S]*?\? topPinnedSectionIds[\s\S]*?: new Set\(\[\.\.\.topPinnedSectionIds, \.\.\.pendingTopPinSessionIds\]\)/);
+  // 定位、会话归属和导轨角标共用这份置顶集合，避免角标亮到「项目」上却没有可点开的会话。
+  assert.match(source, /: topPinnedIds\.has\(targetSession\.id\)/);
+  assert.equal((source.match(/topPinnedSessionIds: topPinnedIds,/g) ?? []).length, 2);
+});
+
 test("侧栏红点与消息列表共用同一份消息记录", async () => {
   const railCountsSource = await readFile(new URL("../lib/sidebar-rail-counts.ts", import.meta.url), "utf8");
   assert.match(source, /const sidebarMessages = useSidebarMessages\(\{/);
   // 角标统计收在 lib/sidebar-rail-counts，数据仍来自同一份消息记录。
   assert.match(source, /buildRailCounts\(\{\s*messages: sidebarMessages\.messages,/);
   assert.match(railCountsSource, /counts\.messages\.unread = unreadMessages\.length;/);
+});
+
+test("消息行用会话当前的名字与项目，别停在建记录时的空快照", () => {
+  assert.match(source, /describeLive=\{describeLiveMessageSession\}/);
+  assert.match(source, /const describeLiveMessageSession = useCallback\(\(sessionId: string\) => \{/);
 });
 
 test("文件浏览器是浮出的底栏：展开不改变列表高度", () => {
