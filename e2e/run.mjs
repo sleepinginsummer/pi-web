@@ -563,17 +563,18 @@ try {
 
       // 展开的文件浏览器是覆盖列表的浮层（不把列表顶上去），底部的会话行会被它盖住、
       // 点击遭拦截：这些用例只关心会话切换与阅读位置，先收起它再点。
-      const clickSidebarRow = async (title) => {
+      const clickSidebarRow = async (sessionId) => {
         const openExplorer = page.locator(".sidebar-explorer-section.is-open");
         const wasOpen = await openExplorer.count() > 0;
         if (wasOpen) await openExplorer.locator(".sidebar-explorer-toggle").click();
-        await page.locator(`[title="${title}"]`).click();
+        // 会话悬停提示包含时间、条数等元信息，不能再用整段 title 精确定位。
+        await page.locator(`[data-session-row][data-session-id="${sessionId}"]`).click();
         // 文件浏览器是全局偏好（localStorage）：收起只是为了点到底部行，点完恢复原状态，
         // 后面的文件面板用例才不会拿到一个被收起的文件树。
         if (wasOpen) await page.locator(".sidebar-explorer-toggle").click();
       };
-      const selectSession = async (title, entryId) => {
-        await clickSidebarRow(title);
+      const selectSession = async (sessionId, entryId) => {
+        await clickSidebarRow(sessionId);
         await page.locator(`[data-entry-id="${entryId}"]:not([data-message-role])`).waitFor({ state: "visible" });
       };
       const readingOffset = async (target) => {
@@ -610,22 +611,22 @@ try {
         await chatScroll.evaluate((element, delta) => { element.scrollTop += delta; }, offset - 120);
         return readingOffset(target);
       };
-      await selectSession(text(0), "e4999");
+      await selectSession(LONG, "e4999");
       const olderMessage = page.locator('[data-entry-id="e4949"]:not([data-message-role])');
       // 旧页可能已从这次页面内的历史快照恢复，按目标消息是否已挂载来决定要不要再分页。
       if (await olderMessage.count() === 0) await triggerOlderPage(new Set());
       await olderMessage.waitFor({ state: "visible" });
       await positionForReading(olderMessage);
-      await selectSession("Render **E2E markdown**", "user");
+      await selectSession(RICH, "user");
       // 一轮的过程详情按正文段落分成多组，这里只关心「折叠状态在重新挂载后回到默认」。
       const process = page.getByRole("button", { name: /process details/i }).first();
       await process.click();
       const answerHeading = page.getByRole("heading", { name: "E2E reading position", exact: true });
       await positionForReading(answerHeading);
-      await clickSidebarRow(text(0));
+      await clickSidebarRow(LONG);
       const restoredOlderAnchor = await captureReadingAnchor();
       assert.ok(restoredOlderAnchor.entryId, "Returning to older history must keep rendered entries available");
-      await selectSession("Render **E2E markdown**", "user");
+      await selectSession(RICH, "user");
       assert.equal(await process.getAttribute("aria-expanded"), "false");
       const restoredAnswerOffset = await readingOffset(answerHeading);
       const restoredScrollBox = await chatScroll.boundingBox();
@@ -647,7 +648,7 @@ try {
         // 此分支专测未缓存窗口的分页取消；先清掉刚才验证过的历史快照。
         await page.evaluate((id) => globalThis.__piSessionViewCache?.delete(id), LONG);
         const pendingHistory = page.waitForRequest((request) => request.url().includes(`/api/sessions/${LONG}/context?`) && new URL(request.url()).searchParams.has("before"));
-        await clickSidebarRow(text(0));
+        await clickSidebarRow(LONG);
         // 前面的阅读位置测试可能留下末尾锚点；显式滚到顶部，确保本用例确实发起被闸住的旧页请求。
         await page.locator('[data-entry-id="e4999"]:not([data-message-role])').waitFor({ state: "attached" });
         await chatScroll.evaluate((element) => { element.scrollTop = 0; });

@@ -132,15 +132,15 @@ export async function checkTaskReturnRegressions(page, { base, sessionId, otherS
   await paragraph.evaluate((node) => node.scrollIntoView({ block: "start", behavior: "instant" }));
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const top = await paragraph.evaluate((node) => node.getBoundingClientRect().top);
-  const switchTo = async (title, id) => {
+  const switchTo = async (id) => {
     const sidebar = page.getByRole("button", { name: /^(Show sidebar|显示侧栏|展开侧栏)$/ });
     if (await sidebar.isVisible()) await sidebar.click();
-    await page.locator(`[title="${title}"]`).first().click();
+    await page.locator(`[data-session-row][data-session-id="${id}"]`).first().click();
     await page.waitForURL((url) => url.searchParams.get("session") === id);
   };
-  await switchTo("E2E task return question", otherSessionId);
+  await switchTo(otherSessionId);
   await page.getByText("E2E task return question", { exact: true }).last().waitFor({ state: "visible" });
-  await switchTo("E2E task restoration and manual command", sessionId);
+  await switchTo(sessionId);
   await paragraph.waitFor({ state: "visible" });
   const restoredTop = await paragraph.evaluate((node) => node.getBoundingClientRect().top);
   assert.ok(Math.abs(restoredTop - top) <= 8, `任务回复阅读位置未恢复：${top} -> ${restoredTop}`);
