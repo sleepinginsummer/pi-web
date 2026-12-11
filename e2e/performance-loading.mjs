@@ -224,14 +224,15 @@ try {
   const errors = [];
   const resources = [];
   const scriptBodies = new Map();
-  page.on("response", (response) => {
+  const captureScriptBody = (response) => {
     // 重定向及 304 没有正文，保留已有快照，仅统计最终脚本响应。
     if (response.status() >= 300 && response.status() < 400) return;
     if (response.request().resourceType() === "script") scriptBodies.set(response.url(), response.text().catch((error) => {
       errors.push("读取脚本响应失败：" + error.message);
       return "";
     }));
-  });
+  };
+  page.on("response", captureScriptBody);
   const polls = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("request", (request) => {
@@ -245,6 +246,8 @@ try {
     assert.deepEqual(resources.filter((url) => /(?:node_modules_.*(?:katex|xterm)|components_(?:TerminalPanel|SettingsPanel|DebugPanel|FileViewer|TeamBoardViewer|SubagentViewer|DevServerViewer)_|messages_en_)/i.test(url)), [], "普通首屏不请求可选功能模块");
   }
   await delay(1_000);
+  // 只采首屏响应；先解绑，再等待当前批次，避免后续 reload 使悬空的 CDP 响应体失效。
+  page.off("response", captureScriptBody);
   const initialScriptBodies = await Promise.all(scriptBodies.values());
   const initialScripts = initialScriptBodies.join("\n");
   console.log("首屏实际请求的 JS gzip 合计（重压估算）:", initialScriptBodies.reduce((bytes, source) => bytes + gzipSync(source).length, 0), "bytes");
