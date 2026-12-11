@@ -5,7 +5,6 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 
 const tarball = process.argv[2];
@@ -37,21 +36,30 @@ async function availablePort() {
   return port;
 }
 
-async function checkPty(requirePackage) {
-  const { spawn: spawnPty } = requirePackage("node-pty");
-  const terminal = spawnPty(process.execPath, ["-e", 'process.stdout.write("pi-web-pty-ready")'], { cwd: directory, env: process.env });
-  let output = "";
-  let timer;
-  try {
-    await new Promise((resolve, reject) => {
-      terminal.onData(data => { output += data; });
-      terminal.onExit(({ exitCode }) => exitCode === 0 ? resolve() : reject(new Error(`PTY 退出码 ${exitCode}`)));
-      timer = setTimeout(() => { terminal.kill(); reject(new Error("PTY 验证超时")); }, 10_000);
+async function checkPty(packageRoot) {
+  // Windows 的 ConPTY 模块会保留原生句柄并锁住 DLL；限定在子进程内，断言后退出以释放资源。
+  const script = `
+    const assert = require("node:assert/strict");
+    const requirePackage = require("node:module").createRequire(process.argv[1]);
+    const terminal = requirePackage("node-pty").spawn(process.execPath, ["-e", 'process.stdout.write("pi-web-pty-ready")'], { cwd: process.argv[2], env: process.env });
+    let output = "";
+    const timer = setTimeout(() => { terminal.kill(); console.error("PTY 验证超时"); process.exit(1); }, 10000);
+    terminal.onData((data) => { output += data; });
+    terminal.onExit(({ exitCode }) => {
+      clearTimeout(timer);
+      try {
+        assert.equal(exitCode, 0);
+        assert.match(output, /pi-web-pty-ready/);
+        process.exit(0);
+      } catch (error) {
+        console.error(error);
+        process.exit(1);
+      }
     });
-    assert.match(output, /pi-web-pty-ready/);
-  } finally {
-    clearTimeout(timer);
-  }
+  `;
+  const child = spawn(process.execPath, ["--input-type=commonjs", "-e", script, path.join(packageRoot, "package.json"), directory], { cwd: directory, env: process.env, stdio: "inherit" });
+  const [code, signal] = await once(child, "exit");
+  assert.equal(code, 0, `PTY 子进程验证失败：${signal ?? code}`);
 }
 
 async function checkServer(packageRoot) {
@@ -122,7 +130,7 @@ try {
   const packageRoot = path.join(directory, "node_modules", "@agegr", "pi-web");
   const metadata = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
   assert.ok((await readFile(path.join(packageRoot, ".next", "BUILD_ID"), "utf8")).trim());
-  await checkPty(createRequire(path.join(packageRoot, "package.json")));
+  await checkPty(packageRoot);
   await checkServer(packageRoot);
   console.log(`发布包 ${metadata.version} 验证通过：独立安装、原生 PTY、登录、页面与 SDK API`);
 } finally {

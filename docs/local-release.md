@@ -22,7 +22,9 @@ node scripts/release-local.mjs \
 
 `--remote` 默认 `fork`，仓库从 remote 的 GitHub 地址解析；指定 `--repo owner/repo` 时必须与该 remote 一致，避免把 fork 的包推到上游。`--commit` 可以是完整提交号，脚本一开始就把它解析为固定 SHA，后续分支前进不影响这次构建。它不替用户提交工作区或推送 main。
 
-双平台发布时，使用不带 `--publish` 的本地脚本构建并验证 macOS 包，并在 Windows x64 的独立目录对同一个 SHA 执行 `npm ci`、生产构建、`npm pack` 和 `scripts/verify-release.mjs`。Windows 校验通过当前 Node 执行 `npm-cli.js`，避免直接启动 `npm.cmd` 的 `EINVAL`。两个包都完成后，沿用下文的 CI 校验、临时暂停标签发布工作流、草稿上传与 SHA-256 核对，最后统一公开 Release 并恢复工作流；macOS 包保留既有文件名，Windows 包使用 `agegr-pi-web-<版本>-win32-x64.tgz`。
+双平台发布时，使用不带 `--publish` 的本地脚本构建并验证 macOS 包，并在 Windows x64 上选择与用户主目录同盘的独立目录（默认用户临时目录即可）对同一个 SHA 执行 `npm ci`、生产构建、`npm pack` 和 `scripts/verify-release.mjs`。Windows 校验通过当前 Node 执行 `npm-cli.js`，避免直接启动 `npm.cmd` 的 `EINVAL`。两个包都完成后，沿用下文的 CI 校验、临时暂停标签发布工作流、草稿上传与 SHA-256 核对，最后统一公开 Release 并恢复工作流；macOS 包保留既有文件名，Windows 包使用 `agegr-pi-web-<版本>-win32-x64.tgz`。
+
+Windows 的 Next 文件追踪器遇到跨盘路径时可能把用户目录当作待遍历资源，导致构建 OOM；本次通过同盘构建规避，未修改 Next 依赖或应用构建配置。PTY 校验在独立子进程中执行，断言后退出，确保 Windows 原生句柄及 DLL 锁释放，再由父进程清理验证目录。
 
 本机只更新、不重启时，安装到新的 `releases/<版本>`，验证后原子切换 `current`，不调用服务的 `start`、`stop` 或 `restart`。既有 `run.sh` 固定的是启动时的真实包路径，当前进程继续运行原版本；下一次明确重启时需用新安装包的服务脚本重新注册入口。
 
