@@ -521,7 +521,7 @@ function SessionRowContent({ session, view, actions }: {
           {project && (
             <span data-session-project title={project.path} style={{ color: "var(--text-muted)", fontWeight: 500, minWidth: "2.5ch", overflow: "hidden", textOverflow: "ellipsis" }}>{project.name}</span>
           )}
-          <span title={session.modified} style={{ flexShrink: 0 }}>{formatShortRelativeTime(session.modified, locale)}</span>
+          <span title={session.modified} style={{ flexShrink: 0, fontSize: isPinned ? 10 : undefined }}>{formatShortRelativeTime(session.modified, locale)}</span>
         </div>
         {!isMobile && (
           <div
