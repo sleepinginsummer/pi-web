@@ -9,7 +9,7 @@ import type { FileLinkTarget } from "@/lib/file-links";
 import { normalizeCustomPanelLines, parseAnsiLine, stripAnsi } from "@/lib/ansi";
 import { asBracketedPaste, toTerminalKeyData } from "@/lib/terminal-input";
 import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
-import { collapsesProcessDetails, countToolCallBlocks, hasAssistantAnswer, hasAssistantFinalAnswer, getDisplayableAssistantBlocks, isAssistantBodyBlock, isHiddenCustomMessage, getTurnAnchors, hasTurnRef, LIVE_OUTPUT_PREVIEW_LINES, liveOutputPreview } from "@/lib/message-display";
+import { collapsesProcessDetails, countToolCallBlocks, hasAssistantAnswer, getAssistantErrorMessage, isAssistantAborted, isAssistantTruncated, hasAssistantFinalAnswer, getDisplayableAssistantBlocks, isAssistantBodyBlock, isHiddenCustomMessage, getTurnAnchors, hasTurnRef, LIVE_OUTPUT_PREVIEW_LINES, liveOutputPreview } from "@/lib/message-display";
 import { canFoldTaskReturnGroup, isTaskReturnFailure, taskReturnSources, taskReturnRuns, taskReturnRevealToken, taskTurnTrailingReplyIndex, type TaskReturnInfo } from "@/lib/task-return";
 import { windowOffsetForGroup } from "@/lib/render-window-offset";
 import { getTurnDurationMs } from "@/lib/turn-duration";
@@ -65,7 +65,8 @@ import { getTranscriptNotices, summarizeCacheMisses } from "@/lib/transcript-not
 import type { TranscriptNotice } from "@/lib/transcript-notices";
 import { TranscriptNoticeLines } from "@/components/TranscriptNotices";
 import { ProcessDetailsGroup } from "./ProcessDetailsGroup";
-import { collectProcessToolSteps, type ProcessToolStep } from "@/lib/process-tool-summary";
+import { AssistantMessageStatus } from "./AssistantMessageStatus";
+import { collectProcessTimelineSteps, type ProcessToolStep } from "@/lib/process-tool-summary";
 import {
   captureScrollDistance,
   getNextVisibleCount,
@@ -1746,7 +1747,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 pendingScrollRestore ? { entryId: pendingScrollRestore.anchorEntryId, token: pendingScrollRestore } : null,
               ];
               const revealTaskRange = (start: number, end: number) => taskReturnRevealToken(entryIds, start, end, taskRevealTargets);
-              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; visibleBlockOffset?: number; visibleBlockLimit?: number; hiddenProcessBlockCount?: number; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean; finalAnswer?: boolean; taskReturnExpanded?: boolean; onToggleTaskReturn?: () => void; showModelLine?: boolean; showFooter?: boolean; tightGap?: boolean } = {}): ReactNode => {
+              const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; visibleBlockOffset?: number; visibleBlockLimit?: number; hiddenProcessBlockCount?: number; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean; finalAnswer?: boolean; taskReturnExpanded?: boolean; onToggleTaskReturn?: () => void; showModelLine?: boolean; showFooter?: boolean; tightGap?: boolean; hideStatus?: boolean } = {}): ReactNode => {
                 const msg = options.messageOverride ?? messages[idx];
                 if (msg.role === "custom" && msg.customType === SIDE_BOUNDARY_MESSAGE_TYPE) return <SideChatDivider key="side-chat-divider" />;
                 if (isHiddenCustomMessage(msg)) return null;
@@ -1802,6 +1803,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     onToggleTaskReturn={options.onToggleTaskReturn}
                     showModelLine={options.showModelLine}
                     showFooter={options.showFooter}
+                    hideStatus={options.hideStatus}
                     tightGap={options.tightGap}
                   />
                 );
@@ -1958,6 +1960,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   ? null
                   : getFinalAnswerViews(finalAnswerViewCache, messages[finalAssistantIdx] as AssistantMessage);
                 const finalAnswerMessage = finalViews?.answer ?? null;
+                const finalHasStatus = finalAnswerMessage !== null && (isAssistantAborted(finalAnswerMessage) || isAssistantTruncated(finalAnswerMessage) || getAssistantErrorMessage(finalAnswerMessage) !== null);
+                const statusOnlyFinal = finalAnswerMessage !== null && finalHasStatus && !hasAssistantAnswer(finalAnswerMessage);
 
                 /*
                  * 过程详情默认折叠：这里只收集轻量描述，真正的 JSX 等展开时再构造
@@ -2103,7 +2107,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                       bucketRangeEnd = processIdx;
                       bucketRefIdx ??= visibleRefIndexByMessage.get(processIdx);
                       bucketToolCount += countToolCallBlocks(sliceBlocks);
-                      bucketToolSteps.push(...collectProcessToolSteps(sliceBlocks, toolResults));
+                      bucketToolSteps.push(...collectProcessTimelineSteps(sliceBlocks, toolResults, message, entryIds[processIdx]));
                       bucketMessageCount += 1;
                       bucketReveal ||= Boolean(
                         pendingSearchScroll
@@ -2155,9 +2159,15 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     // 最终回答是本轮唯一的「带模型行 + 页脚」的消息：模型名、时间和用量只在这里出现一次。
                     showModelLine: true,
                     showFooter: true,
+                    hideStatus: finalHasStatus && !statusOnlyFinal,
                   }));
                 };
 
+                // 空回复的状态卡与元数据一起提前；有正文时只提状态，正文保持原时间顺序。
+                if (statusOnlyFinal) renderFinalAnswer();
+                else if (finalHasStatus && finalAnswerMessage) {
+                  nodes.push(<AssistantMessageStatus key={`status-${messageKeys[finalAssistantIdx] ?? finalAssistantIdx}`} message={finalAnswerMessage} />);
+                }
                 for (let segIdx = 0; segIdx < segments.length; segIdx++) {
                   const seg = segments[segIdx];
                   // 段按消息顺序排列：跨过最终回答所在位置时先插入答复，保持原始阅读顺序。

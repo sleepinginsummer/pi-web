@@ -3,6 +3,7 @@
 import { Fragment, memo, useState, useRef, useEffect, useMemo, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import { MarkdownBody } from "./MarkdownBody";
+import { AssistantMessageStatus } from "./AssistantMessageStatus";
 import { SessionReferenceBlock } from "./SessionReferenceBlock";
 import { EXPANDABLE_TITLE_STYLE, ExpandableBlock } from "./ExpandableBlock";
 import { mapOutsideSessionReferences, splitSessionReferences } from "@/lib/session-reference-block";
@@ -18,11 +19,12 @@ import { useMessageActionsReveal } from "./useMessageActionsReveal";
 import { useMessageLongPress } from "./useMessageLongPress";
 import { SidebarMenu } from "./SidebarMenu";
 import { formatMessageTime as formatTime, getMessageImages, getMessageText, MessageImage } from "./MessageContentPrimitives";
-import { getAssistantErrorMessage, getThinkingPreview, hasAssistantAnswer, isAssistantAborted, isAssistantBodyBlock, isAssistantTruncated, isDisplayableAssistantBlock, isHiddenCustomMessage, splitThinkingPieces } from "@/lib/message-display";
+import { getAssistantErrorMessage, getThinkingPreview, isAssistantAborted, isAssistantBodyBlock, isAssistantTruncated, isDisplayableAssistantBlock, isHiddenCustomMessage, splitThinkingPieces } from "@/lib/message-display";
 import { stripAnsi } from "@/lib/ansi";
 import { formatTurnDuration, recordedMs } from "@/lib/turn-duration";
 import { type ToolClock, type ToolClocks } from "@/lib/tool-clock";
 import { ToolTiming } from "./ToolTiming";
+import { useProcessStepTarget } from "./ProcessStepNavigation";
 import type { ToolTimingInfo } from "@/lib/tool-timing";
 export { formatToolDuration } from "@/lib/tool-timing";
 import { editPreviewFile } from "@/lib/edit-preview";
@@ -281,6 +283,8 @@ interface Props {
   showFooter?: boolean;
   /** 同轮相邻消息用 8px 间距，和消息内的块间距一致；回合末尾仍是 16px。 */
   tightGap?: boolean;
+  /** 状态已由回合顶端渲染，正文副本不再重复显示。 */
+  hideStatus?: boolean;
 }
 function haveSameRelevantToolEntries<T>(
   message: AgentMessage,
@@ -296,14 +300,14 @@ function haveSameRelevantToolEntries<T>(
   return true;
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings, taskReturnExpanded, onToggleTaskReturn, taskReturnRevealToken, showModelLine, showFooter, tightGap }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, toolClocks, modelNames, cwd, onOpenFile, onOpenSubagent, entryId, searchBlockIndex, onFork, forkEntryId, forking, onEditContent, onCancelEdit, isEditing, showTimestamp, prevTimestamp, sessionId, writtenFiles, visibleBlockOffset, visibleBlockLimit, hiddenProcessBlockCount, turnDurationMs, onCompact, isCompacting, compactError, markAnswerHeadings, taskReturnExpanded, onToggleTaskReturn, taskReturnRevealToken, showModelLine, showFooter, tightGap, hideStatus }: Props) {
   // display:false 的自定义消息只给模型看，pi TUI 不渲染（#1043）。
   if (isHiddenCustomMessage(message)) return null;
   if (message.role === "user") {
     return <UserMessageView message={message as UserMessage} cwd={cwd} onOpenFile={onOpenFile} entryId={entryId} onFork={onFork} forkEntryId={entryId ?? forkEntryId} forking={forking} onEditContent={onEditContent} onCancelEdit={onCancelEdit} isEditing={isEditing} />;
   }
   if (message.role === "assistant") {
-    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} searchBlockIndex={searchBlockIndex} onFork={onFork} forking={forking} writtenFiles={writtenFiles} visibleBlockOffset={visibleBlockOffset} visibleBlockLimit={visibleBlockLimit} hiddenProcessBlockCount={hiddenProcessBlockCount} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} markAnswerHeadings={markAnswerHeadings} showModelLine={showModelLine} showFooter={showFooter} tightGap={tightGap} />;
+    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} searchBlockIndex={searchBlockIndex} onFork={onFork} forking={forking} writtenFiles={writtenFiles} visibleBlockOffset={visibleBlockOffset} visibleBlockLimit={visibleBlockLimit} hiddenProcessBlockCount={hiddenProcessBlockCount} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} markAnswerHeadings={markAnswerHeadings} showModelLine={showModelLine} showFooter={showFooter} tightGap={tightGap} hideStatus={hideStatus} />;
   }
   if (message.role === "toolResult") {
     // Rendered inline under its toolCall — skip standalone rendering if paired
@@ -354,6 +358,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     && prev.taskReturnRevealToken === next.taskReturnRevealToken
     && prev.showModelLine === next.showModelLine
     && prev.showFooter === next.showFooter
+    && prev.hideStatus === next.hideStatus
     && prev.tightGap === next.tightGap;
 });
 
@@ -626,6 +631,7 @@ function AssistantMessageView({
   showModelLine = true,
   showFooter = true,
   tightGap = false,
+  hideStatus = false,
 }: {
   message: AssistantMessage;
   isStreaming?: boolean;
@@ -654,6 +660,7 @@ function AssistantMessageView({
   showModelLine?: boolean;
   showFooter?: boolean;
   tightGap?: boolean;
+  hideStatus?: boolean;
 }) {
   const { t } = useI18n();
   const time = showTimestamp && !isStreaming ? formatTime(message.timestamp) : null;
@@ -677,7 +684,6 @@ function AssistantMessageView({
   const providerError = getAssistantErrorMessage(message, { isStreaming });
   const aborted = isAssistantAborted(message, { isStreaming });
   const truncated = isAssistantTruncated(message, { isStreaming });
-  const unansweredTruncation = truncated && !hasAssistantAnswer(message);
   const [hovered, setHovered] = useState(false);
   // 触屏没有 hover：按一下这条消息也要能把动作栏叫出来。
   const reveal = useMessageActionsReveal(hovered, setHovered);
@@ -740,9 +746,8 @@ function AssistantMessageView({
     .map((b) => b.text)
     .join("\n");
 
-  // 时间和中止标记常驻；用量、费用与本轮耗时在悬停或聚焦时出现，保持原位置不跳动。
+  // 用量只包含统计信息；结束状态单独成卡，始终放在内容之前。
   const usageStats = message.usage ? formatUsage(message.usage) : [];
-  const statusStats: StatPart[] = aborted ? [{ text: t("chat.operationAborted"), color: "#ef4444" }] : [];
   if (turnDurationMs !== undefined) {
     if (usageStats.length > 0) usageStats.push({ text: "·" });
     const time = formatTurnDuration(turnDurationMs);
@@ -837,7 +842,7 @@ function AssistantMessageView({
 
   // 输出期间模型名与实时速度一起常驻；结束后恢复悬停显示。
   const modelLabel = message.provider ? getModelDisplayName(message.provider, message.model, modelNames) : undefined;
-  const usageText = [...statusStats, ...usageStats].map((part) => `${part.before ?? ""}${part.text}${part.after ?? ""}`).join(" ").trim();
+  const usageText = usageStats.map((part) => `${part.before ?? ""}${part.text}${part.after ?? ""}`).join(" ").trim();
   return (
     <div
       ref={reveal.ref}
@@ -875,6 +880,7 @@ function AssistantMessageView({
           onClose={() => setActionSheetOpen(false)}
         />
       )}
+      {!hideStatus && <AssistantMessageStatus message={message} isStreaming={isStreaming} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} />}
       {/* 模型名不再单独占一行：它跟着页脚走，悬停或聚焦这条回答时才出现（见下面的 showModelLine）。 */}
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         {/* Not keyed by the entry id: a message of this run gets one when the file is
@@ -884,70 +890,6 @@ function AssistantMessageView({
         ))}
       </div>
 
-      {providerError && (
-        <div
-          role="alert"
-          style={{
-            marginTop: blocks.length > 0 ? 8 : 0,
-            padding: "7px 10px",
-            border: "1px solid rgba(239,68,68,0.3)",
-            borderRadius: 6,
-            background: "rgba(239,68,68,0.07)",
-            color: "#ef4444",
-            fontFamily: "var(--font-mono)",
-            fontSize: 12,
-            lineHeight: 1.5,
-            whiteSpace: "pre-wrap",
-            overflowWrap: "anywhere",
-          }}
-        >
-          Error: {providerError}
-        </div>
-      )}
-
-      {truncated && (
-        <div
-          role="alert"
-          style={{
-            marginTop: blocks.length > 0 || providerError ? 8 : 0,
-            padding: "7px 10px",
-            border: "1px solid rgba(234,179,8,0.3)",
-            borderRadius: 6,
-            background: "rgba(234,179,8,0.07)",
-            color: "#ca8a04",
-            fontFamily: "var(--font-mono)",
-            fontSize: 12,
-            lineHeight: 1.5,
-            whiteSpace: "pre-wrap",
-            overflowWrap: "anywhere",
-          }}
-        >
-          {t(unansweredTruncation ? "chat.truncatedWithoutAnswer" : "chat.truncatedByOutputLimit")}
-          {unansweredTruncation && onCompact && (
-            <button
-              type="button"
-              onClick={onCompact}
-              disabled={isCompacting}
-              style={{
-                display: "block",
-                marginTop: 8,
-                padding: "3px 8px",
-                border: "1px solid currentColor",
-                borderRadius: 5,
-                background: "transparent",
-                color: "inherit",
-                cursor: isCompacting ? "default" : "pointer",
-                font: "inherit",
-              }}
-            >
-              {t(isCompacting ? "chat.compacting" : "chat.compactContext")}
-            </button>
-          )}
-          {unansweredTruncation && compactError && (
-            <div style={{ marginTop: 8, color: "#ef4444", whiteSpace: "pre-wrap" }}>{compactError}</div>
-          )}
-        </div>
-      )}
 
       {writtenFiles && writtenFiles.length > 0 && (
         <TurnWrittenFiles files={writtenFiles} onOpenFile={onOpenFile} />
@@ -966,13 +908,10 @@ function AssistantMessageView({
             </span>
           )}
           {isStreaming && estimatedTokens > 0 && <StreamingMetrics estimatedTokens={estimatedTokens} tps={tps} />}
-          {(statusStats.length > 0 || usageStats.length > 0) && !isStreaming && (
+          {usageStats.length > 0 && !isStreaming && (
             // One item per count: a single space at 11px ran them together. The
             // spaces stay in the text for copying; the flex gap draws the room.
             <div style={{ display: "flex", flexWrap: "wrap", columnGap: 7, minWidth: 0, fontSize: 11, color: "var(--text-dim)", fontVariantNumeric: "tabular-nums" }}>
-              {statusStats.map((part, index) => (
-                <Fragment key={`status-${index}`}>{index > 0 && " "}<UsagePart part={part} /></Fragment>
-              ))}
               {usageStats.length > 0 && (
                 <span className="usage-numbers" style={{ display: "flex", flexWrap: "wrap", columnGap: 7, minWidth: 0 }}>
                   {usageStats.map((part, index) => (
@@ -1072,6 +1011,8 @@ export function ThinkingBlock({ block, duration, streaming = false, sessionId, e
 }) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(isThinkingExpandedByDefault);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const timelineSelected = useProcessStepTarget(cardRef, entryId ? `thinking:${entryId}:${blockIndex}` : undefined, () => setExpanded(true));
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1161,6 +1102,8 @@ export function ThinkingBlock({ block, duration, streaming = false, sessionId, e
 
   return (
     <div
+      ref={cardRef}
+      data-process-selected={timelineSelected || undefined}
       data-thinking-block=""
       data-streaming={streaming ? "true" : undefined}
       onMouseDown={handleMouseDown}
@@ -1259,6 +1202,10 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(() => isToolCallExpanded(block.toolCallId));
   const cardRef = useRef<HTMLDivElement>(null);
+  const timelineSelected = useProcessStepTarget(cardRef, `tool:${block.toolCallId}`, () => {
+    setToolCallExpanded(block.toolCallId, true);
+    setExpanded(true);
+  });
   const [deferredInput, setDeferredInput] = useState<unknown>(null);
   const [deferredError, setDeferredError] = useState<string | null>(null);
   const toggleExpanded = () => {
@@ -1349,6 +1296,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
 
   return (
     <div ref={cardRef}
+      data-process-selected={timelineSelected || undefined}
       className={expanded ? undefined : "tool-call-row"}
       data-tool-status={isError ? "error" : notRun ? "not-run" : result && !result.isPartial ? "completed" : "running"}
       style={{
@@ -2210,7 +2158,7 @@ interface StatPart {
   icon?: "up" | "down" | "clock";
   before?: string;
   after?: string;
-  /** 覆盖这一项的颜色（例如红色的中止标记）；不设时跟随统计行的 dim 色。 */
+  /** 覆盖这一项的颜色；不设时跟随统计行的 dim 色。 */
   color?: string;
 }
 

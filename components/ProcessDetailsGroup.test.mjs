@@ -50,11 +50,11 @@ test("步骤多时时间条改紧凑画法，每一步都映射进容器，末�
   assert.doesNotMatch(renderSteps(PROCESS_TIMELINE_DENSE_STEPS), /is-dense/);
   const dense = renderSteps(120);
   assert.match(dense, /class="process-tool-timeline is-dense"/);
-  assert.equal(dense.match(/<span title="bash/g).length, 120);
-  assert.match(dense, /background:#ef4444"><\/span><\/div>/, "最后一步（失败）仍在条里");
+  assert.equal(dense.match(/class="process-timeline-node"/g).length, 120);
+  assert.match(dense, /background:#ef4444/, "最后一步（失败）仍在条里");
   // 紧凑画法去掉间距和最小宽度，否则 120 段至少 359px，超出 300px 宽的条。
   assert.match(css, /\.process-tool-timeline\.is-dense \{\s*gap: 0;\s*\}/);
-  assert.match(css, /\.process-tool-timeline\.is-dense > span \{\s*min-width: 0;\s*\}/);
+  assert.match(css, /\.process-tool-timeline\.is-dense > \.process-timeline-node \{\s*min-width: 0;\s*\}/);
   // 不紧凑时最坏情况也放得下：60 段 × 2px + 59 × 1px < 300px。
   assert.ok(PROCESS_TIMELINE_DENSE_STEPS * 2 + (PROCESS_TIMELINE_DENSE_STEPS - 1) < 300);
 });

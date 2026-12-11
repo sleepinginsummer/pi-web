@@ -239,6 +239,32 @@ test("执行 ! 时侧聊分隔线留在原位且不占过程预览名额", { tim
   assert.doesNotMatch(view.container.textContent, /较早的.*条处理记录|隐藏的扩展消息/);
 });
 
+test("中止、报错与输出截断在过程区之前显示一次状态卡，空回复不会留下中间的状态行", { timeout: 10_000 }, async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const view = renderChatWindow();
+  const probe = globalThis.__streamRenderProbe;
+  await act(async () => { completeMountResponses(); await probe.mountLoad; });
+  for (const stopReason of ["aborted", "error", "length"]) {
+    for (const text of ["", "Partial terminal answer"]) {
+      await act(async () => {
+        probe.result.setMessages([
+          { role: "user", content: [{ type: "text", text: "Run a command" }], timestamp: 1 },
+          { ...assistant(""), content: [{ type: "toolCall", toolCallId: "status-command", toolName: "bash", input: { command: "sleep 25" } }], stopReason: "toolUse" },
+          { role: "toolResult", toolCallId: "status-command", toolName: "bash", content: [{ type: "text", text: "done" }], durationMs: 25000 },
+          { ...assistant(text), stopReason, errorMessage: "Terminal error" },
+        ]);
+      });
+      const cards = view.container.querySelectorAll("[data-assistant-status]");
+      assert.equal(cards.length, 1, `${stopReason}: 状态只显示一次`);
+      const summary = view.container.querySelector(".process-details-summary");
+      assert.ok(summary, "已完成的工具过程仍可展开");
+      assert.ok(cards[0].compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING, `${stopReason}: 状态应在过程摘要之前`);
+      assert.equal(cards[0].dataset.assistantStatus, stopReason === "length" ? "truncated" : stopReason);
+      if (text) assert.match(view.container.textContent, /Partial terminal answer/);
+    }
+  }
+});
+
 test("按帧增量保持顺序，message_end 前同步 flush，切换会话丢弃旧帧", async () => {
   const store = createStreamingStore();
   let controls;

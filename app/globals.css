@@ -6259,13 +6259,20 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   max-width: 640px;
   height: 4px;
   margin: 4px 0 0 20px;
-  overflow: hidden;
+  position: relative;
+  overflow: visible;
   border-radius: 2px;
 }
 
-.process-tool-timeline > span {
+.process-tool-timeline > .process-timeline-node {
   flex-basis: 0;
   min-width: 2px;
+  height: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  position: relative;
+  cursor: pointer;
   opacity: 0.85;
 }
 
@@ -6275,8 +6282,50 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   gap: 0;
 }
 
-.process-tool-timeline.is-dense > span {
+.process-tool-timeline.is-dense > .process-timeline-node {
   min-width: 0;
+}
+.process-timeline-node::before {
+  content: "";
+  position: absolute;
+  inset: -8px 0;
+}
+.process-timeline-node:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; z-index: 2; }
+.process-timeline-lift {
+  position: absolute;
+  pointer-events: none;
+  left: var(--step-left);
+  width: var(--step-width);
+  top: -2px;
+  height: 8px;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px var(--bg), 0 3px 7px #0003;
+  z-index: 3;
+}
+.process-timeline-tooltip {
+  position: absolute;
+  bottom: 15px;
+  transform: translateX(-50%);
+  max-width: 100%;
+  width: max-content;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text);
+  box-shadow: 0 3px 12px #0002;
+  font: 11px var(--font-mono);
+  border-left: 3px solid var(--step-color);
+  pointer-events: none;
+  z-index: 4;
+}
+[data-process-selected="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  scroll-margin-block: 32px;
 }
 
 @media (max-width: 640px) {
@@ -6285,6 +6334,42 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
     padding-left: 20px;
   }
 }
+
+.assistant-status-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 8px;
+  padding: 6px 9px;
+  border: 1px solid rgba(239,68,68,0.3);
+  border-radius: 6px;
+  background: rgba(239,68,68,0.07);
+  color: #ef4444;
+  font: 12px/1.5 var(--font-ui);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.assistant-status-card.is-truncated {
+  border-color: rgba(234,179,8,0.3);
+  background: rgba(234,179,8,0.07);
+  color: #ca8a04;
+}
+.assistant-status-icon { flex-shrink: 0; margin-top: 2px; }
+.assistant-status-action {
+  display: block;
+  margin-top: 8px;
+  padding: 3px 8px;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.assistant-status-action:disabled { cursor: default; }
+.assistant-status-error { margin-top: 8px; color: #ef4444; }
 
 /* 折叠工具行的开始时刻（08:48:24）只在悬停/聚焦时出现，耗时常驻，给命令预览多留字符。
  * 触屏没有悬停：时刻在展开卡片里看。 */

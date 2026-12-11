@@ -481,7 +481,7 @@ test("offers compaction on an unanswered truncation and keeps its error with the
   assert.equal(compacted, 0);
 });
 
-test("renders partial assistant content before the provider error", () => {
+test("renders the provider error card before partial assistant content", () => {
   const html = renderMessage({
     role: "assistant",
     provider: "openai",
@@ -493,6 +493,7 @@ test("renders partial assistant content before the provider error", () => {
 
   assert.match(html, /Partial response/);
   assert.match(html, /Error: Connection closed/);
+  assert.ok(html.indexOf("data-assistant-status") < html.indexOf("Partial response"));
 });
 
 test("a stopped reply says Stopped, never the abort error its provider's client threw", () => {
@@ -523,10 +524,11 @@ test("a stopped reply says Stopped, never the abort error its provider's client 
     stopReason: "aborted",
     errorMessage: "This operation was aborted",
   }, { toolResults: new Map() });
-  assert.ok(html.indexOf(">Stopped<") > html.indexOf("a.txt"));
+  assert.ok(html.indexOf(">Stopped<") < html.indexOf("a.txt"));
+  assert.match(html, /data-assistant-status="aborted"/);
 });
 
-test("a stopped reply's mark leads its usage line instead of a line of its own", () => {
+test("中止状态单独成卡放在正文前，用量数字不再包含状态文字", () => {
   const html = renderMessage({
     role: "assistant",
     provider: "anthropic",
@@ -536,8 +538,9 @@ test("a stopped reply's mark leads its usage line instead of a line of its own",
     errorMessage: "This operation was aborted",
     usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
   }, { turnDurationMs: 12_000 });
-  // 中止标记是红色的，后面的用量数字仍走 dim 色。
-  assert.ok(html.includes('<span style="color:#ef4444">Stopped</span><span class="usage-numbers"'), "中止标记在数字容器之外，隐藏数字时仍然可见");
+  assert.match(html, /class="assistant-status-card is-aborted"/);
+  assert.ok(html.indexOf(">Stopped<") < html.indexOf("Partial response"));
+  assert.ok(html.indexOf(">Stopped<") < html.indexOf('class="usage-numbers"'));
   assert.equal(html.split(">Stopped<").length, 2);
 });
 
@@ -551,6 +554,17 @@ test("工具运行期间点 Stop 后，空正文的中止消息仍显示标记",
   const stopped = renderMessage({ ...message, stopReason: "aborted" });
   assert.equal(stopped.split(">Stopped<").length, 2);
   assert.equal(renderMessage({ ...message, stopReason: "stop" }), "");
+});
+
+
+test("回合顶端已有状态卡时，正文副本隐藏提示但保留内容与用量", () => {
+  for (const stopReason of ["aborted", "error", "length"]) {
+    const html = renderMessage({ role: "assistant", content: [{ type: "text", text: "Partial response" }], stopReason, errorMessage: "Connection closed",
+      usage: { input: 1200, output: 34, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } } }, { hideStatus: true });
+    assert.doesNotMatch(html, /data-assistant-status/);
+    assert.match(html, /Partial response/);
+    assert.match(html, /class="usage-numbers"/);
+  }
 });
 
 test("marks persisted assistant messages with their source entry", () => {

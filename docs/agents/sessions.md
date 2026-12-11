@@ -133,7 +133,7 @@ Both ends of the subtraction must be pi's times, and the browser's clock can dif
 
 ## A reply's usage line (`formatUsage()`, `components/MessageView.tsx`)
 The line under a response is pi's TUI footer for that one response: `↑1.2k ↓567 R8.9k W12 $0.0036`, zero counts left out, counts through `formatNoticeTokens()` (the footer's `formatTokens()`, pinned by `lib/transcript-notices.test.mjs`), then the turn's time after ` · `. The arrows and letters are the TUI's, so there is nothing to translate; no click-through details or output speed: the TUI has neither.
-时间始终显示；桌面只将用量、费用及回合耗时放在 `.usage-numbers` 中，默认透明但保留位置，悬停或聚焦 `.assistant-message` 时出现。中止标记不随数字隐藏。没有 hover 的设备直接显示数字。
+时间始终显示；桌面只将用量、费用及回合耗时放在 `.usage-numbers` 中，默认透明但保留位置，悬停或聚焦 `.assistant-message` 时出现。没有 hover 的设备直接显示数字。中止、模型报错和输出截断统一由 `AssistantMessageStatus` 显示紧凑状态卡：独立消息放在正文前；完整回合放在过程摘要前，正文副本通过 `hideStatus` 避免重复。空的结束回复连同原有时间、用量与操作一起提前，不再在过程区之后留一行悬空的状态文字。截断恢复按钮及其失败提示保留在状态卡内，工具内部的执行失败、未执行和输出截断仍留在各自卡片里。
 
 ## Compaction summary card (`CompactionMessageView`, `components/MessageView.tsx`)
 Collapsed by default, as pi's TUI `CompactionSummaryMessageComponent` (#1026): the header, "Conversation compacted" and pi's "Compacted from N tokens" (`details.tokensBefore`, set by the reader). The title is the toggle (a button with `aria-expanded`); the description, the summary Markdown and the file lists mount only when expanded. Session search indexes user and assistant `message` entries first (`lib/session-search.ts`), then falls back to the displayed catalogue title (`name`, including manual/auto-generated `session_info`, else `firstMessage`) only when no message matched. A message hit keeps its entry navigation even if the title also matches; a title hit has no entry to reveal. No hit lands inside a summary and the card needs no `reveal` like Process details.
@@ -312,7 +312,7 @@ New sessions and the files tab ("the files tab" here is the files section below 
 - 思考块用正文字体（`--font-ui`）灰字，折叠预览前标「思考」；工具行保持等宽字体和状态边框（成功绿 / 失败红 / 运行中中性），两类一眼分开。
 - 折叠工具行的预览经 `stripProjectDir()`（`lib/tool-fields.ts`）去掉会话自己的项目目录：开头的 `cd <cwd> &&` / `;` 整段去掉，`<cwd>/x` 写成 `x`。只改单行预览，悬停 title 与展开卡片仍是原文；兄弟目录（`<cwd>-worktrees`）与根目录不处理。
 - `ToolTiming` 把开始时刻包进 `[data-tool-clock]`：折叠工具行里只在悬停/聚焦时出现，耗时常驻；触屏没有悬停，时刻在展开卡片里看。
-- 过程折叠行按 `lib/process-tool-summary.ts` 列出工具分布（`bash ×4 · read ×1 · 失败 1`，MCP 只留工具名）和一条按耗时着色的时间条。数据在 `ChatWindow` 分桶时随 `countToolCallBlocks` 一起收集（`toolSteps`），只读调用块与已到达的结果；回收站不传，只有文字摘要。窄屏 chips 换到第二行。
+- 过程折叠行按 `lib/process-tool-summary.ts` 列出工具分布和耗时时间条；`ChatWindow` 分桶时收集思考与工具步骤，思考不计入工具调用数。`ProcessTimeline` 的节点悬浮/聚焦时立即加粗浮起并显示名称与耗时，短节点保留纵向命中区，密集时间条保持完整比例。点击或键盘激活后，`ProcessDetailsGroup` 先展开，通过局部 `ProcessStepNavigation` 请求让对应工具/思考卡片打开、获取焦点、滚动定位并高亮；复用原有工具展开记忆和思考正文延迟加载，不查找其他会话的 DOM。历史没有独立思考计时：仅当消息只有一个思考块且记录了生成耗时时按“约”展示，其余显示耗时未知；不按文本长度分摊，也不从相邻消息时间猜测。回收站不传步骤，保留文字摘要。窄屏 chips 换到第二行。
 - 桌面输入框上方的浮动工具条下垫一层渐隐遮罩（`.composer-top-row--floating::before`，不接收指针），胶囊去掉描边。
 
 ## 移动端聊天（`ChatInput` 的 `mobileCollapsibleControls`、`WorkspaceHud` 的 `sessionTitle`）

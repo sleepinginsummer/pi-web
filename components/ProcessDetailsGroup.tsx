@@ -3,22 +3,29 @@
 import { useRef, useState, type ReactNode } from "react";
 import { formatTurnDuration } from "@/lib/turn-duration";
 import { formatToolDuration } from "@/lib/tool-timing";
-import { countProcessTools, processToolColor, processToolWeights, type ProcessToolStep } from "@/lib/process-tool-summary";
+import { countProcessTools, processToolColor, type ProcessToolStep } from "@/lib/process-tool-summary";
+import { ProcessTimeline } from "./ProcessTimeline";
+import { ProcessStepNavigation, type ProcessStepRequest } from "./ProcessStepNavigation";
+export { PROCESS_TIMELINE_DENSE_STEPS } from "./ProcessTimeline";
 import type { CacheMissSummary } from "@/lib/transcript-notices";
 import { cacheMissSummaryText, TRANSCRIPT_NOTICE_WARNING_COLOR } from "./TranscriptNotices";
 
 // 主会话与回收站共用过程折叠样式和交互。
-// 超过这么多步，时间条按 2px 最小宽度 + 1px 间距会超出最窄的容器（约 300px），改成紧凑画法。
-export const PROCESS_TIMELINE_DENSE_STEPS = 60;
 
 // `toolSteps`：这一段的工具调用（按发生顺序），折叠行据此列出工具分布和耗时条；不传时只有文字摘要（回收站）。
 export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, cacheMisses, toolSteps, defaultExpanded = false, reveal = false, renderRecent, renderChildren, t }: { messageCount: number; toolCallCount: number; durationMs?: number; cacheMisses?: CacheMissSummary; toolSteps?: ProcessToolStep[]; defaultExpanded?: boolean; reveal?: boolean; renderRecent?: () => ReactNode; renderChildren: () => ReactNode; t: (key: string, params?: Record<string, string | number>) => string }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
+  const [stepRequest, setStepRequest] = useState<ProcessStepRequest | null>(null);
+  const selectStep = (id: string) => {
+    setExpanded(true);
+    setStepRequest((previous) => ({ id, revision: (previous?.revision ?? 0) + 1 }));
+  };
   const containerRef = useRef<HTMLDivElement>(null);
   const contentVisible = expanded || reveal;
   const collapseFromRail = () => {
     const top = containerRef.current?.getBoundingClientRect().top;
     setExpanded(false);
+    setStepRequest(null);
     if (top !== undefined && top < 64) {
       requestAnimationFrame(() => containerRef.current?.scrollIntoView({ block: "nearest" }));
     }
@@ -37,16 +44,19 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
       ...(toolCounts.failed > 0 ? [t("chat.processToolsFailed", { count: toolCounts.failed })] : []),
     ]
     : [];
-  const weights = toolSteps && toolSteps.length >= 2 ? processToolWeights(toolSteps) : null;
+  const thinkingSteps = toolSteps?.filter((step) => step.kind === "thinking") ?? [];
+  const thinkingDuration = thinkingSteps.length > 0 && thinkingSteps.every((step) => step.durationMs !== undefined)
+    ? thinkingSteps.reduce((sum, step) => sum + step.durationMs!, 0) : undefined;
 
   return (
+    <ProcessStepNavigation.Provider value={stepRequest}>
     <div ref={containerRef} style={{ marginBottom: 14 }}>
       <button
         type="button"
         aria-expanded={contentVisible}
         className="process-details-summary"
         aria-label={[t("chat.processDetails"), ...parts, ...toolCountText, ...(cacheMissText ? [cacheMissText] : [])].join(" · ")}
-        onClick={() => setExpanded((v) => !v)}
+        onClick={() => { setExpanded((v) => !v); setStepRequest(null); }}
         style={{
           display: "flex",
           alignItems: "center",
@@ -73,6 +83,7 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
         </span>
         {toolCounts && (
           <span className="process-tool-chips" aria-hidden="true">
+            {thinkingSteps.length > 0 && <span className="process-tool-chip"><b style={{ color: processToolColor("thinking") }}>{t("i18n.thinking")}</b>{thinkingDuration === undefined ? `×${thinkingSteps.length}` : ` ${t("chat.processDurationEstimate")}${formatToolDuration(thinkingDuration)}`}</span>}
             {toolCounts.chips.map((chip) => (
               <span key={chip.name} className="process-tool-chip">
                 <b style={{ color: processToolColor(chip.name) }}>{chip.name}</b>×{chip.count}
@@ -83,17 +94,7 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
           </span>
         )}
       </button>
-      {weights && toolSteps && (
-        <div className={toolSteps.length > PROCESS_TIMELINE_DENSE_STEPS ? "process-tool-timeline is-dense" : "process-tool-timeline"} aria-hidden="true">
-          {toolSteps.map((step, index) => (
-            <span
-              key={index}
-              title={`${step.name}${step.durationMs === undefined ? "" : ` ${formatToolDuration(step.durationMs)}`}`}
-              style={{ flexGrow: weights[index], background: processToolColor(step.name, step.failed) }}
-            />
-          ))}
-        </div>
-      )}
+      {toolSteps && toolSteps.length > 0 && <ProcessTimeline steps={toolSteps} onSelect={selectStep} t={t} />}
       {/* 折叠时也可以先亮出最新几条（当前轮用），点开才是全部。 */}
       {contentVisible ? (
         <div className={expanded ? "collapse-rail-layout" : undefined} style={{ marginTop: 8 }}>
@@ -116,5 +117,6 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
         </div>
       ) : null}
     </div>
+    </ProcessStepNavigation.Provider>
   );
 }

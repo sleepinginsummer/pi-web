@@ -15,6 +15,10 @@ export interface ProcessToolStep {
   failed: boolean;
   /** pi 记录的执行耗时；还在运行或旧结果没有计时时为 undefined。 */
   durationMs?: number;
+  /** 思考步骤不参与工具调用次数统计。 */
+  kind?: "thinking";
+  targetId?: string;
+  estimated?: boolean;
 }
 
 export interface ProcessToolChip {
@@ -47,6 +51,7 @@ export function collectProcessToolSteps(blocks: readonly AssistantContentBlock[]
     const duration = result?.toolTiming?.durationMs ?? result?.durationMs;
     steps.push({
       name: toolChipName(call.toolName),
+      targetId: `tool:${call.toolCallId}`,
       // 与工具卡片（MessageView 的 ToolCallBlock）同一判定：apply_patch 的逐文件失败
       // 写在 details.result.failures 里，不设 isError。
       failed: result?.isError === true || (isApplyPatchToolName(call.toolName) && applyPatchResultHasFailures(result?.details)),
@@ -55,11 +60,24 @@ export function collectProcessToolSteps(blocks: readonly AssistantContentBlock[]
   }
   return steps;
 }
+/** 思考和工具共用时间条；历史只有整次生成耗时，单个思考块只能作估算。 */
+export function collectProcessTimelineSteps(blocks: readonly AssistantContentBlock[], toolResults: ReadonlyMap<string, ToolResultMessage> | undefined, message: { content: AssistantContentBlock[]; durationMs?: number }, entryId?: string): ProcessToolStep[] {
+  const thinkingCount = message.content.filter((block) => block.type === "thinking").length;
+  return blocks.flatMap((block): ProcessToolStep[] => {
+    if (block.type !== "thinking") return collectProcessToolSteps([block], toolResults);
+    if (!block.deferred && !block.thinking.trim()) return [];
+    const duration = message.durationMs;
+    const durationMs = thinkingCount === 1 && typeof duration === "number" && Number.isFinite(duration) && duration >= 0 ? duration : undefined;
+    return [{ name: "thinking", kind: "thinking", failed: false, durationMs, estimated: durationMs !== undefined,
+      targetId: entryId ? `thinking:${entryId}:${message.content.indexOf(block)}` : undefined }];
+  });
+}
 
 export function countProcessTools(steps: readonly ProcessToolStep[], limit = 5): ProcessToolCounts {
   const counts = new Map<string, number>();
   let failed = 0;
   for (const step of steps) {
+    if (step.kind === "thinking") continue;
     counts.set(step.name, (counts.get(step.name) ?? 0) + 1);
     if (step.failed) failed += 1;
   }
@@ -77,6 +95,7 @@ export function processToolWeights(steps: readonly ProcessToolStep[]): number[] 
 }
 
 const TOOL_COLORS: Record<string, string> = {
+  thinking: "#a078db",
   bash: "#16a34a",
   powershell: "#16a34a",
   bash_background: "#16a34a",
