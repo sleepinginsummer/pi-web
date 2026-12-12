@@ -16,8 +16,6 @@ import { parseCompactionSummary } from "@/lib/compaction-summary";
 import { CustomMessageView } from "./CustomMessageView";
 import { CopyActionIcon, MessageActions, createForkAction, type MessageAction } from "./MessageActions";
 import { useMessageActionsReveal } from "./useMessageActionsReveal";
-import { useMessageLongPress } from "./useMessageLongPress";
-import { SidebarMenu } from "./SidebarMenu";
 import { formatMessageTime as formatTime, getMessageImages, getMessageText, MessageImage } from "./MessageContentPrimitives";
 import { getAssistantErrorMessage, getThinkingPreview, isAssistantAborted, isAssistantBodyBlock, isAssistantTruncated, isDisplayableAssistantBlock, isHiddenCustomMessage, splitThinkingPieces } from "@/lib/message-display";
 import { stripAnsi } from "@/lib/ansi";
@@ -842,14 +840,10 @@ function AssistantMessageView({
       onClick: () => onFork!(entryId!),
     })] : []),
   ];
-  // 触屏长按这条回答：底部操作表（模型、用量与复制/新会话），页脚在触屏上只留时间。
-  const [actionSheetOpen, setActionSheetOpen] = useState(false);
-  const longPress = useMessageLongPress(!isStreaming && actions.length > 0, () => setActionSheetOpen(true));
   if (blocks.length === 0 && !isStreaming && !providerError && !truncated && !aborted) return null;
 
   // 输出期间模型名与实时速度一起常驻；结束后恢复悬停显示。
   const modelLabel = message.provider ? getModelDisplayName(message.provider, message.model, modelNames) : undefined;
-  const usageText = usageStats.map((part) => `${part.before ?? ""}${part.text}${part.after ?? ""}`).join(" ").trim();
   return (
     <div
       ref={reveal.ref}
@@ -859,34 +853,8 @@ function AssistantMessageView({
       style={{ marginBottom: tightGap ? 8 : 16 }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      onPointerDown={(event) => {
-        reveal.onPointerDown(event);
-        longPress.onPointerDown(event);
-      }}
-      onContextMenu={longPress.onContextMenu}
+      onPointerDown={reveal.onPointerDown}
     >
-      {actionSheetOpen && (
-        <SidebarMenu
-          open
-          anchor={null}
-          sheet
-          ariaLabel={t("chat.messageActionsSheet")}
-          title={[modelLabel, time].filter(Boolean).join(" · ") || t("chat.messageActionsSheet")}
-          items={[
-            ...(usageText ? [{ type: "header" as const, id: "usage", label: usageText }] : []),
-            ...actions.map((action) => ({
-              type: "item" as const,
-              id: action.key,
-              label: action.key === "copy" ? t("i18n.copyMessage") : action.label,
-              icon: action.icon,
-              disabled: action.disabled,
-              onSelect: action.onClick,
-            })),
-          ]}
-          cancelLabel={t("sidebar.cancel")}
-          onClose={() => setActionSheetOpen(false)}
-        />
-      )}
       {!hideStatus && <AssistantMessageStatus message={message} isStreaming={isStreaming} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError} />}
       {/* 模型名不再单独占一行：它跟着页脚走，悬停或聚焦这条回答时才出现（见下面的 showModelLine）。 */}
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>

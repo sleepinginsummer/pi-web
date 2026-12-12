@@ -314,14 +314,14 @@ New sessions and the files tab ("the files tab" here is the files section below 
 - 思考块用正文字体（`--font-ui`）灰字，折叠预览前标「思考」；工具行保持等宽字体和状态边框（成功绿 / 失败红 / 运行中中性），两类一眼分开。
 - 折叠工具行的预览经 `stripProjectDir()`（`lib/tool-fields.ts`）去掉会话自己的项目目录：开头的 `cd <cwd> &&` / `;` 整段去掉，`<cwd>/x` 写成 `x`。只改单行预览，悬停 title 与展开卡片仍是原文；兄弟目录（`<cwd>-worktrees`）与根目录不处理。
 - `ToolTiming` 把开始时刻包进 `[data-tool-clock]`：折叠工具行里只在悬停/聚焦时出现，耗时常驻；触屏没有悬停，时刻在展开卡片里看。
-- 过程折叠行按 `lib/process-tool-summary.ts` 列出工具分布，仅在思考与工具步骤合计超过一条时显示耗时时间条；`ChatWindow` 分桶时收集思考与工具步骤，思考不计入工具调用数。`ProcessTimeline` 的节点悬浮/聚焦时立即加粗浮起并显示名称与耗时，短节点保留纵向命中区，密集时间条保持完整比例。点击或键盘激活后，`ProcessDetailsGroup` 先展开，通过局部 `ProcessStepNavigation` 请求让对应工具/思考卡片打开、获取焦点、滚动定位并高亮；复用原有工具展开记忆和思考正文延迟加载，不查找其他会话的 DOM。历史没有独立思考计时：消息只有一个思考块且记录了生成耗时时，标为“生成（含思考）约”；其他思考节点标“思考未单独计时”。不按文本长度分摊，也不从相邻消息时间猜测。回收站不传步骤，保留文字摘要。窄屏 chips 换到第二行。运行中的那一轮不改画法：照常按段折叠，只在最后一段折叠行下面用同一行数据预览最新的三条思考/工具（`livePreview`，`hiddenProcessBlockCount`），末尾的流式回复自己画；窗口补页读到这一轮的用户消息时不会再从逐段折叠整体变成纯正文。
-- 整轮耗时仅显示在最终答复页脚；没有最终答复时在整轮末尾补一行，不能挂到最后一个局部过程段上。每段 `buildProcessTimeline()` 从自身步骤的真实起止时刻求时间范围，摘要显示“本段”，区间空档显示灰色“其他／未记录的时间”。并行步骤按同一时间比例分轨显示，不累计为墙钟耗时；指针按横纵坐标定位。只要任一步骤缺少起点或时长，整条退回等宽的“步骤顺序”，不借用其他步骤的中位数或最小宽度伪造耗时比例。
+- 过程折叠行按 `lib/process-tool-summary.ts` 列出工具分布，仅在思考与工具步骤合计超过一条时显示步骤顺序条；`ChatWindow` 分桶时收集思考与工具步骤，思考不计入工具调用数。`ProcessTimeline` 的节点悬浮/聚焦时立即加粗浮起并显示名称与耗时，短节点保留纵向命中区，密集步骤条去掉最小宽度与间距，确保所有节点都能显示。点击或键盘激活后，`ProcessDetailsGroup` 先展开，通过局部 `ProcessStepNavigation` 请求让对应工具/思考卡片打开、获取焦点、滚动定位并高亮；复用原有工具展开记忆和思考正文延迟加载，不查找其他会话的 DOM。历史没有独立思考计时：消息只有一个思考块且记录了生成耗时时，标为“生成（含思考）约”；其他思考节点标“思考未单独计时”。不按文本长度分摊，也不从相邻消息时间猜测。回收站不传步骤，保留文字摘要。窄屏 chips 换到第二行。运行中的那一轮不改画法：照常按段折叠，只在最后一段折叠行下面用同一行数据预览最新的三条思考/工具（`livePreview`，`hiddenProcessBlockCount`），末尾的流式回复自己画；窗口补页读到这一轮的用户消息时不会再从逐段折叠整体变成纯正文。
+- 整轮耗时仅显示在最终答复页脚；没有最终答复时在整轮末尾补一行，不能挂到最后一个局部过程段上。彩条固定单行，按步骤输入顺序等宽排列，不显示时间比例、并行轨道或空档节点；缺失计时、计时补齐与新增步骤都不切换布局。每段 `buildProcessTimeline()` 仅在计时完整时从自身步骤的起止范围求“本段”耗时，不累计并行调用；节点提示保留具体耗时和估算标记，点击与键盘定位仍然可用。
 - 桌面输入框上方的浮动工具条下垫一层渐隐遮罩（`.composer-top-row--floating::before`，不接收指针），胶囊去掉描边。
 
 ## 移动端聊天（`ChatInput` 的 `mobileCollapsibleControls`、`WorkspaceHud` 的 `sessionTitle`）
 - 已有会话的顶栏：工作区入口换成两行（会话标题 + 「项目 · ⎇ 分支」），主行只剩标题、刷新、「更多」；统计与大纲收进「更多」菜单（`data-mobile-stats-button` / `data-mobile-outline-button`）。新会话仍是「工作区」按钮。
 - 已有会话的输入框收成一行：`+ | 文本框 | 发送`，`+` 展开附件/模型/思考强度那一排；框下一行小字是「模型 · 思考强度」、上下文用量与「更多」。输入框上方的项目/分支胶囊在这时不再渲染（顶栏已有）。新会话保持展开，选模型是发首条消息前的事。e2e 选模型前先点 `.composer-controls-toggle`。
-- 触屏（`hover: none`）回答页脚只留时间与点一下出现的复制/新会话；长按回答（`useMessageLongPress`，450ms、只认触摸、移动 10px 或已有选区即放弃）弹出底部操作表：模型 · 时间、用量、复制、新会话。
+- 触屏（`hover: none`）回答页脚只留时间与点一下出现的复制/新会话；长按回答交给系统原生文字选择，不弹出复制/新会话操作表，也不拦截系统菜单。
 
 ## Exported session HTML
 - `/api/sessions/[id]/export` delegates to pi's export helper, then makes the generated HTML's recursive tree helpers iterative, so very deep linear sessions do not overflow the browser call stack.

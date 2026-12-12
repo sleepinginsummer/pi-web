@@ -1,6 +1,6 @@
 /**
  * 过程折叠行（`ProcessDetailsGroup`）上的工具分布：不展开就能看出这一段调用了哪些工具、
- * 各几次、有没有失败，以及按耗时比例画的一条时间条。
+ * 各几次、有没有失败，以及按执行顺序画的一条等宽彩条。
  *
  * 只读调用块和已到达的结果，不读消息正文，折叠态的计算量与工具调用数成正比。
  */
@@ -91,48 +91,33 @@ export function countProcessTools(steps: readonly ProcessToolStep[], limit = 5):
   return { chips: all.slice(0, limit), otherKinds: Math.max(0, all.length - limit), failed };
 }
 
-/** 没有完整时间坐标时只展示步骤顺序，不能用中位数伪造缺失耗时。 */
+/** 步骤固定等宽；耗时只用于摘要与提示，不改变彩条比例。 */
 export function processToolWeights(steps: readonly ProcessToolStep[]): number[] {
   return steps.map(() => 1);
 }
 
 export interface ProcessTimelineLayout {
   steps: ProcessToolStep[];
-  positions?: Array<{ left: number; width: number; lane: number }>;
   durationMs?: number;
-  lanes: number;
 }
 
 /**
- * 每段过程独立使用真实起止时刻；空档显式保留，并行步骤共用时间轴、分行显示。
- * 只要有一个步骤缺少坐标，就退回顺序条，避免已知步骤被放大或未知步骤被编造。
+ * 彩条固定按输入顺序等宽排列，不因计时补齐而切换布局。
+ * 完整计时仅用于摘要的本段耗时，按起止范围计算，避免重复累计并行调用。
  */
 export function buildProcessTimeline(steps: readonly ProcessToolStep[]): ProcessTimelineLayout {
-  const sequence: ProcessTimelineLayout = { steps: [...steps], lanes: 1 };
-  if (steps.length === 0 || steps.some((step) => recordedMs(step.startedAt) === undefined || recordedMs(step.durationMs) === undefined)) return sequence;
-  const ordered = steps.map((step, index) => ({ index, start: step.startedAt!, end: step.startedAt! + step.durationMs! }))
-    .sort((a, b) => a.start - b.start || a.index - b.index);
-  const start = ordered[0].start;
-  const end = ordered.reduce((latest, item) => Math.max(latest, item.end), start);
-  const durationMs = end - start;
-  if (!Number.isFinite(end) || durationMs <= 0) return sequence;
-  const positions: NonNullable<ProcessTimelineLayout["positions"]> = new Array(steps.length);
-  const laneEnds: number[] = [];
-  const timelineSteps = [...steps];
-  let coveredUntil = start;
-  for (const item of ordered) {
-    // 只补所有并行区间之外的空档，不把并行调用累计成更长的墙钟时间。
-    if (item.start > coveredUntil) {
-      timelineSteps.push({ name: "other", kind: "other", failed: false, startedAt: coveredUntil, durationMs: item.start - coveredUntil });
-      positions.push({ left: (coveredUntil - start) / durationMs * 100, width: (item.start - coveredUntil) / durationMs * 100, lane: 0 });
-    }
-    coveredUntil = Math.max(coveredUntil, item.end);
-    let lane = laneEnds.findIndex((until) => until <= item.start);
-    if (lane === -1) lane = laneEnds.length;
-    laneEnds[lane] = item.end;
-    positions[item.index] = { left: (item.start - start) / durationMs * 100, width: (item.end - item.start) / durationMs * 100, lane };
+  const sequence: ProcessTimelineLayout = { steps: [...steps] };
+  if (steps.length === 0) return sequence;
+  let start = Infinity;
+  let end = -Infinity;
+  for (const step of steps) {
+    if (recordedMs(step.startedAt) === undefined || recordedMs(step.durationMs) === undefined) return sequence;
+    start = Math.min(start, step.startedAt!);
+    end = Math.max(end, step.startedAt! + step.durationMs!);
   }
-  return { steps: timelineSteps, positions, durationMs, lanes: laneEnds.length };
+  const durationMs = end - start;
+  if (Number.isFinite(end) && durationMs > 0) sequence.durationMs = durationMs;
+  return sequence;
 }
 
 const TOOL_COLORS: Record<string, string> = {

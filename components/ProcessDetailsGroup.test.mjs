@@ -60,7 +60,7 @@ test("步骤多时时间条改紧凑画法，每一步都映射进容器，末�
 });
 
 
-test("局部过程不使用整轮六分钟耗时，比例按本段实际坐标计算", () => {
+test("局部过程不使用整轮耗时，计时完整时仍显示单行等宽步骤", () => {
   const html = renderToStaticMarkup(React.createElement(ProcessDetailsGroup, {
     messageCount: 2, toolCallCount: 1, durationMs: 405000,
     toolSteps: [
@@ -71,8 +71,9 @@ test("局部过程不使用整轮六分钟耗时，比例按本段实际坐标�
   assert.match(html, /chat.processDuration.*51s/);
   assert.doesNotMatch(html, /6m 45s/);
   assert.match(html, /chat.processGeneration/);
-  const width = Number(html.match(/left:0%;width:([\d.]+)%/)[1]);
-  assert.ok(Math.abs(width - 50900 / 51900 * 100) < 0.001);
+  assert.match(html, /chat.processSequenceShort/);
+  assert.equal(html.match(/flex-grow:1/g).length, 2);
+  assert.doesNotMatch(html, /position:absolute|left:0%/);
 });
 
 test("计时不完整时显示步骤顺序与未单独计时，不画伪造的耗时比例", () => {

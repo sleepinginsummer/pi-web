@@ -37,7 +37,7 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
   const processDurationMs = timeline?.durationMs;
   if (processDurationMs !== undefined) parts.push(t("chat.processDuration", { time: formatTurnDuration(processDurationMs) }));
   else if (!toolSteps && durationMs !== undefined) parts.push(t("chat.turnDuration", { time: formatTurnDuration(durationMs) }));
-  if (toolSteps && toolSteps.length > 1 && !timeline?.positions) parts.push(t("chat.processSequenceShort"));
+  if (toolSteps && toolSteps.length > 1) parts.push(t("chat.processSequenceShort"));
   // Folded, the cache misses inside are added up here (#1265); open, each shows under its step.
   const cacheMissText = cacheMisses && !(expanded || reveal) ? cacheMissSummaryText(t, cacheMisses) : undefined;
   const toolCounts = toolSteps && toolSteps.length > 0 ? countProcessTools(toolSteps) : null;

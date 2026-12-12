@@ -18,9 +18,9 @@ test("长按只认触摸、移动或抬起即取消、系统选字优先", () =>
   assert.match(source, /closest\("button, a, input, textarea, select, \[role='button'\]"\)/);
 });
 
-test("回答长按打开底部操作表，触屏页脚只留时间", () => {
-  assert.match(view, /useMessageLongPress\(!isStreaming && actions\.length > 0, \(\) => setActionSheetOpen\(true\)\)/);
-  assert.match(view, /<SidebarMenu\s+open\s+anchor=\{null\}\s+sheet/);
-  // 块里有一行注释：允许它出现在选择器前面。
+test("回答长按保留系统选字，点按仍可显示复制和新会话动作栏", () => {
+  assert.doesNotMatch(view, /useMessageLongPress|onContextMenu|actionSheetOpen|<SidebarMenu/);
+  assert.match(view, /onPointerDown={reveal\.onPointerDown}/);
+  assert.match(view, /<MessageActions actions={actions} visible={hovered \|\| !!forking}/);
   assert.match(css, /@media \(hover: none\) \{\s*(?:\/\*[^*]*\*\/\s*)?\.assistant-message \.usage-numbers,\s*\.assistant-message \.model-name \{\s*display: none !important;/);
 });

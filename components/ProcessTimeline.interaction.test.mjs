@@ -86,26 +86,38 @@ test("指针按位置命中细节点，聚焦支持方向键和 Escape", () => {
 });
 
 
-test("并行轨道按横纵坐标命中，空档只显示时间而不触发工具定位", () => {
+test("缺计时、补齐计时和新增待完成步骤时，彩条始终单行等宽且可定位", () => {
   const selected = [];
-  const timeline = buildProcessTimeline([
+  const steps = [
     { name: "bash", failed: false, targetId: "tool:a", startedAt: 0, durationMs: 10000 },
-    { name: "read", failed: false, targetId: "tool:b", startedAt: 0, durationMs: 5000 },
-    { name: "read", failed: false, targetId: "tool:c", startedAt: 11000, durationMs: 1000 },
-  ]);
-  const view = render(h(ProcessTimeline, { timeline, onSelect: (id) => selected.push(id), t }));
-  const track = view.container.querySelector(".process-tool-timeline");
-  const nodes = [...track.querySelectorAll("button")];
-  nodes.forEach((node, index) => {
-    const position = timeline.positions[index];
-    node.getBoundingClientRect = () => ({ left: position.left, right: position.left + position.width, top: position.lane * 6, bottom: position.lane * 6 + 4, width: position.width });
-  });
-  fireEvent.click(track, { clientX: 20, clientY: 8, detail: 1 });
-  assert.deepEqual(selected, ["tool:b"]);
-  fireEvent.click(track, { clientX: 20, clientY: 2, detail: 1 });
-  assert.deepEqual(selected, ["tool:b", "tool:a"]);
-  fireEvent.click(track, { clientX: 87, clientY: 2, detail: 1 });
-  assert.equal(selected.length, 2);
-  fireEvent.focus(nodes[3]);
-  assert.match(view.getByRole("tooltip").textContent, /chat.processOtherDuration · 1\.0s/);
+    { name: "read", failed: false, targetId: "tool:b", startedAt: 0 },
+  ];
+  const props = (items) => ({ timeline: buildProcessTimeline(items), onSelect: (id) => selected.push(id), t });
+  const view = render(h(ProcessTimeline, props(steps)));
+  const checkSequence = (ids) => {
+    const track = view.container.querySelector(".process-tool-timeline");
+    assert.equal(track.getAttribute("aria-label"), "chat.processSequence");
+    assert.equal(track.style.height, "", "高度固定使用 CSS，不随计时切换");
+    const nodes = [...track.querySelectorAll("button")];
+    assert.equal(nodes.length, ids.length);
+    nodes.forEach((node, index) => {
+      assert.equal(node.style.position, "", "节点使用单行 flex 布局");
+      assert.equal(node.style.top, "");
+      assert.equal(node.style.flexGrow, "1");
+      node.getBoundingClientRect = () => ({ left: index * 10, right: index * 10 + 10, top: 0, bottom: 4, width: 10 });
+      fireEvent.click(track, { clientX: index * 10 + 5, detail: 1 });
+      assert.equal(selected.at(-1), ids[index]);
+    });
+    return nodes;
+  };
+  checkSequence(["tool:a", "tool:b"]);
+  const complete = [steps[0], { ...steps[1], durationMs: 5000 }];
+  view.rerender(h(ProcessTimeline, props(complete)));
+  let nodes = checkSequence(["tool:a", "tool:b"]);
+  fireEvent.focus(nodes[1]);
+  assert.match(view.getByRole("tooltip").textContent, /read · 5\.0s/);
+  view.rerender(h(ProcessTimeline, props([...complete, { name: "bash", failed: false, targetId: "tool:c" }])));
+  nodes = checkSequence(["tool:a", "tool:b", "tool:c"]);
+  fireEvent.focus(nodes[2]);
+  assert.match(view.getByRole("tooltip").textContent, /bash · 耗时未知/);
 });
