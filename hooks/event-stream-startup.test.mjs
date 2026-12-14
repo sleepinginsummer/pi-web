@@ -41,6 +41,7 @@ function setup(t) {
     eventSourceRef: { current: null }, eventStreamConnectionRef: { current: null },
     // 建连成功要收起看门狗的重建标记（见 useAgentSession 的 streamRepairRef）。
     streamRepairRef: { current: false },
+    sessionHookMountedRef: { current: true },
     eventStreamStartupFailureRef: { current: null }, sessionIdRef: { current: "a" },
     eventStreamRetryNoticeRef: { current: null },
     agentRunningRef: { current: true }, handleAgentEventRef: { current: event => received.push(event) },
@@ -317,6 +318,18 @@ test("同一订阅连续启动失败更新原因，恢复后的普通断流仍�
   assert.equal(env.sources.length, 2, "恢复后不能保留启动失败的错误抑制状态");
 });
 
+test("断流重连定时器触发前已卸载，不再连接旧会话", async t => {
+  const env = setup(t);
+  const first = env.connectEvents("a");
+  const source = env.sources[0];
+  source.emit({ type: "connected" });
+  await first;
+  source.readyState = 2;
+  source.onerror({});
+  env.sessionHookMountedRef.current = false;
+  t.mock.timers.tick(1000);
+  assert.equal(env.sources.length, 1);
+});
 
 test("新会话初始化的字符串错误结果仍保留可恢复建连异常，恢复后发送收尾不关流", async t => {
   const env = setup(t);
