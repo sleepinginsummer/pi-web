@@ -176,3 +176,31 @@ test("honors ?scope=all on demand and reports isScoped accurately", async () => 
     invalidateModelsCache();
   }
 });
+
+
+test("外部修改 models.json 后两个目录的 scoped 与 all 列表自动更新", async () => {
+  const other = await initRepo("other");
+  allowFileRoot(other);
+  for (const cwd of [repo, other]) {
+    await models(cwd);
+    await models(cwd, "all");
+  }
+  // 不调用 invalidateModelsCache，模拟用户或 CLI 直接改文件。
+  await writeFile(join(agentDir, "models.json"), JSON.stringify({
+    providers: {
+      acme: {
+        baseUrl: "https://example.invalid/v1",
+        apiKey: "sk-test",
+        api: "openai-completions",
+        models: [{ id: "fresh", name: "Fresh Model" }],
+      },
+    },
+  }));
+  for (const cwd of [repo, other]) {
+    for (const scope of [undefined, "all"]) {
+      const result = await models(cwd, scope);
+      assert.equal(result.status, 200);
+      assert.deepEqual(result.body.modelList.filter((m) => m.provider === "acme").map((m) => m.id), ["fresh"]);
+    }
+  }
+});
