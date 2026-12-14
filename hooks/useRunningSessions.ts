@@ -75,9 +75,12 @@ export function useRunningSessions() {
 
     const poll = async () => {
       if (stopped || document.visibilityState !== "visible") return;
+      clearTimer();
       const current = new AbortController();
       controller?.abort();
       controller = current;
+      // 下一轮在 finally 才排期，连接占满或响应体中断不能让整个页面永久停轮询。
+      const deadline = setTimeout(() => current.abort(), 15_000);
       // The debug panel's record of this poll: the request alone, up to its answer.
       const startedAt = Date.now();
       let answeredAt: number | null = null;
@@ -90,7 +93,6 @@ export function useRunningSessions() {
         });
         httpStatus = response.status;
         if (!response.ok) return;
-        outcome = "ok";
         const data = await response.json() as {
           runningSessionIds?: string[];
           awaitingInputSessionIds?: string[];
@@ -104,7 +106,8 @@ export function useRunningSessions() {
           readAt?: Record<string, number>;
         };
         answeredAt = Date.now();
-        if (stopped || controller !== current) return;
+        if (stopped || controller !== current || current.signal.aborted) return;
+        outcome = "ok";
         // 先于集合提交：集合变化触发的完成通知要读到同一次响应的摘要。
         completionSummariesRef.current = new Map((data.completionSummaries ?? []).map((summary) => [summary.sessionId, summary]));
         if (typeof data.serverNow === "number") {
@@ -135,10 +138,14 @@ export function useRunningSessions() {
         if (typeof data.sessionListVersion === "number") setSessionListVersion(data.sessionListVersion);
       } catch {
         // 保留最后一次成功状态；下一个可见页轮询会重试。
-        outcome = current.signal.aborted ? "aborted" : "error";
+        outcome = controller !== current || stopped ? "aborted" : "error";
       } finally {
-        if (controller === current) controller = null;
-        schedule();
+        clearTimeout(deadline);
+        // 切回前台后旧请求才结束时，不能让它的定时器打断新一轮。
+        if (controller === current) {
+          controller = null;
+          schedule();
+        }
         noteRunningPoll(startedAt, outcome, httpStatus, answeredAt);
       }
     };

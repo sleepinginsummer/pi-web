@@ -69,6 +69,8 @@ Browser display copies omit content-block `thinkingSignature`, `textSignature`, 
 - 图片读取从启动时捕获 `sourceDraftKey`。文件读完时如果输入框已交出旧键、切到另一键或卸载，就把 base64 图片追加到源键的最新草稿，并通过草稿通知交给该源键当前的输入框；原键尚未挂载时保留在存储中。若仍持有源键，读图、删除、清空、取回及草稿切换均通过同一 setAttachedImages 入口先同步 attachedImagesRef，再提交 React 状态。render 不得从 attachedImages 状态反向覆盖引用；即使读图完成后先提交一次仍带旧附件状态的正文渲染，prepareDraftKeyChange 也能保存已完成图片。草稿通知订阅在回调入口再次核对 draftKeyRef 所有权，交出旧键到 Effect 清理之间的通知不得再改旧输入框或安排聚焦。当前输入框不接收这张迟到图片，临时 blob 预览随之释放。
 On mount `useAgentSession` loads the history, then `GET /api/sessions/[id]/state` (`loadSession(…, includeState)`): `state.isStreaming` or `state.isPromptRunning` resumes the run in the UI, and `thinkingLevel` / `isCompacting` sync from it. No reconnect is needed: the selected session's stream stays open whether or not it runs (`maintainEventsConnected()`, warm-session effect), and its `connected` event carries `isStreaming`.
 - 首屏的运行态预读发现存活 runtime 时立即开始订阅；冷会话在首屏就绪后延迟 800ms 预热。冷、热会话都在首屏加载与 SSE 握手完成后按版本核对一次上下文，补回订阅空档内已完成的消息。补读保留阅读位置；期间进入主回合、收到实时消息或切换会话时放弃迟到快照，版本与 leaf 未变时不重置历史窗口。
+- 运行状态预读与首屏同时登记取消控制器，切走时一并取消预读和详情。迟到的预读与断线重连定时器都要检查挂载状态，避免给已关闭的会话重新订阅事件流。
+- `lib/request-deadline.ts` 的期限覆盖响应体。聊天上下文和详情每次最多等 30 秒，运行状态、侧栏摘要与运行轮询各等 15 秒，侧栏完整列表等 30 秒。共享预取使用底层请求自己的期限，单个调用方取消只结束自己的等待。首屏超时可以在页面内重试，已有消息的刷新超时保留当前内容。
 - 弱网加载：团队侧栏轮询 `GET /api/teams?summary=1`，仅传团队与成员信息（保留编辑表单所需提示词和版本），不传看板和备注；默认列表与详情仍返回完整团队。查询异步读盘，并与同步运行时查询共用校验规则、优先读取重建恢复日志。`usePolledJson` 等当前请求完成后再安排下一次，保留旧快照并按 ETag 处理 304，刷新与卸载沿用请求序号和取消保护。输入栏的 `get_tools` 使用 `summary: true` 只读名字/激活状态，与 `get_tool_selection` 并行；顶栏工具面板仍按需取完整定义。冷会话产物按索引异步读取记录，避免同步磁盘扫描阻塞首屏及其他会话。
 - 性能边界：运行态通知抑制只缓存团队普通成员 ID，主文件和重建日志的 inode、大小、mtime/ctime 任一变化即重读。`GET /api/sessions?id=<id>` 只返回该会话的完整目录行（仍是 `{ sessions }`），复用扫描索引和尾部续读，不发布局部目录版本；普通列表版本复用已保存的行指纹。底栏三类活动空闲时每 30 秒查询，可见性恢复与相关工具结束立即补读，存在活动项时仍使用原快速周期。开发服务配置按文件签名缓存解析结果，返回独立副本。
 - 团队侧栏摘要另缓存 payload/ETag，同样同时核对主文件与恢复日志。空闲 wrapper 回收在原 6 份上限外增加 256 MiB 存活会话文件容量预算，只提前回收可回收项，保护运行、租约及待移回队列；不是进程硬内存上限。
@@ -388,6 +390,14 @@ Files: `lib/markdown.ts` (`markdownClobberPrefix`, `rehypeMatchClobberedIds`, `j
 - `/api/sessions/[id]/export` delegates to pi's export helper and returns its HTML unchanged. pi 1.5.0's template walks the tree iteratively, so very deep linear sessions no longer overflow the browser call stack; pi-web's string patch for that was removed when it stopped matching.
 
 ## Deleting the selected session outlives the delete click (`components/AppShell.tsx`)
+- 侧栏同一时间只读取一次列表，期间的刷新合并成一次补读。首次摘要之后总会读取一次完整列表。摘要超时或失败时，`useSessionList` 保持首次加载状态，直到完整请求成功或报错。否则 `SessionSidebar` 会把占位的空数组当成真实会话列表，清掉浏览器中的未读标记。
+- 空增量复用原数组。服务重启后，运行轮询携带的 `sessionListVersion` 以进程启动时间为基准，目录快照的 `sessionDirectoryVersion` 使用单调递增的时间戳，避免旧标签页复用新进程的同号目录。
+- 侧栏、项目批量归档和侧聊都通过 `lib/session-delete-client.ts` 提交。45 秒未拿到响应时，服务端仍可能已处理请求，客户端提示确认结果，不自动重发。侧栏确认成功或收到 404 后立即移除该行，取消旧读取并重置增量版本，下一次刷新取完整目录。
+- 侧聊归档可能在打开新标签或另一条归档之后才返回。`closeOverlayTab` 在最新标签数组上只移除目标，等本批更新提交后再用 `useLayoutEffect` 检查活动标签。只有当前标签确实消失才回退，不改变用户新选中的标签或重新打开收起的面板。
+- `lib/session-delete.ts` 固定 `resolveSessionPath` 最先找到的文件，按父路径和父 ID 逐层查找子代理。`listSessionsIncremental({ deferDetails: true })` 按父路径分组，`getLiveSubagentLinks` 补上目录枚举没有覆盖的存活实例，包括已经落盘的跨目录子代理。提交前同步复核存活实例和新增文件，直到第一份文件移动或删除之间不让出执行权。发现新增后代、同一后代 ID 对应多个匹配文件、运行实例路径不符，或文件 ID、归属变化时，整批停止操作。
+- 会话头探测在前 64 KiB 内跳过空行、坏行及非对象值。首个对象必须是会话头，不能越过其他记录寻找匹配的 ID。普通分叉重挂时只替换实际头所在的行。删除用的 `readSubagentLink` 只打开一次文件，复用已读前缀，检查紧跟会话头的关系条目（总窗口 256 KiB），并兼容同目录旧格式（前 64 KiB 内，从会话头起最多 16 行）。这一步不查询 Git、不读尾部结果，侧栏独立读取终态。
+- 普通会话先通过 Stop 关闭扩展弹窗。子代理通过 `stopForDeletion` 取消排队、MCP 等待或正在执行的回合，等该轮 `completion` 和最终结果写入后才允许关闭实例。同时用 `abort_bash` 中止 `!` 命令并等待结果写入结束。若仍在等 `user_bash` 钩子，取消后不再启动执行器。每个会话共用一次 `PI_WEB_SHUTDOWN_DEADLINE_MS` 停止期限（默认 5 秒），超时、结果写入失败或仍在运行时不移动文件。
+- 删除用的 Stop 指定 `keepQueue: "recallOnly"`，在中止前把文字和图片移出 SDK 队列，只允许手动移回。关闭实例前按会话 ID 和规范化路径在进程内暂存队列。文件操作和外层团队事务都成功后才清除。移动失败、事务回滚或提交前重新打开时，原文件的运行实例只接收一次，同 ID 的副本不能领取。队列不写入会话文件，服务重启会失去尚未取回的内容。
 - `SessionItem.performDelete` captures `onDeleted` at the delete click, and `handleSessionDeleted` is a `useCallback` whose `selectedSession` closure is from that same render. The DELETE request can complete **after** the user has switched sessions, so the captured selection still names the session being deleted.
 - The empty-composer fallback therefore guards on the latest selection read from a render-synced ref (`selectedSessionRef.current`), not the captured state, and takes the fallback cwd from that ref too: a user who navigated away stays on their new chat, and a user who lands on the deleting session in flight still gets a fresh composer in its cwd.
 - `setRefreshKey()` and `invalidateWorkspaceRestore()` run unconditionally, so the sidebar list and any pending workspace restore never resurrect the deleted session.

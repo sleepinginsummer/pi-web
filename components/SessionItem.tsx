@@ -54,6 +54,7 @@ interface SessionItemActions {
   onClick: () => void;
   onRenamed?: () => void;
   onDeleted?: (id: string) => void;
+  onDeleteError?: (message: string) => void;
   onTogglePinned?: () => void;
   onToggleTopPinned?: () => void;
   onSetPinColor?: (color: SessionPinColor) => void;
@@ -359,9 +360,10 @@ function ConfirmButton({ style, title, label, onClick }: { style: CSSProperties;
   return <button type="button" title={title} onClick={(event) => { event.stopPropagation(); onClick(); }} style={style}>{label}</button>;
 }
 
-function SessionDeleteConfirm({ title, step, onChoose, onConfirm, onBack, onCancel }: {
+function SessionDeleteConfirm({ title, step, pending, onChoose, onConfirm, onBack, onCancel }: {
   title: string;
   step: SessionDeleteStep;
+  pending: boolean;
   onChoose: (mode: SessionDeleteMode) => void;
   onConfirm: (mode: SessionDeleteMode) => void;
   onBack: () => void;
@@ -369,6 +371,13 @@ function SessionDeleteConfirm({ title, step, onChoose, onConfirm, onBack, onCanc
 }) {
   const { t } = useI18n();
   const shortTitle = title.slice(0, 22) + (title.length > 22 ? "…" : "");
+  if (pending) {
+    return (
+      <span role="status" style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        {t(step === "archive" ? "sidebar.archivingSession" : "sidebar.deletingSessions")} {shortTitle}
+      </span>
+    );
+  }
   const prompt = step === "choose"
     ? t("sidebar.deleteSession", { title: shortTitle })
     : step === "archive" ? t("sidebar.confirmArchivePrompt") : t("sidebar.confirmDeletePrompt");
@@ -573,7 +582,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
   const rowHeight = sessionRowHeight(isMobile);
   const displayFirstMessage = parseSkillMessage(session.firstMessage)?.displayText ?? session.firstMessage;
   const title = session.name || displayFirstMessage.slice(0, 50) || session.id.slice(0, 12);
-  const mutations = useSessionItemMutations({ session, title, onRenamed, onDeleted, onSwipeOpenChange });
+  const mutations = useSessionItemMutations({ session, title, onRenamed, onDeleted, onDeleteError: actions.onDeleteError, onSwipeOpenChange });
   const showPinColorPicker = pinColorPickerOpen && isPinned && !mutations.renaming && !mutations.confirmDelete;
   const swipeActionWidth = SESSION_SWIPE_ACTION_BUTTON_WIDTH * (onToggleTopPinned ? 4 : 3);
   const swipe = useSwipeActions({ enabled: isMobile && !mutations.renaming && !mutations.confirmDelete && !showPinColorPicker, open: swipeOpen, actionWidth: swipeActionWidth, onOpenChange: onSwipeOpenChange });
@@ -669,7 +678,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
         <SessionRunIndicator isRunning={isRunning} isAwaitingInput={isAwaitingInput} backgroundCommands={backgroundCommands ?? 0} />
         {!isRunning && <SessionStatusIndicator backgroundCommands={backgroundCommands ?? 0} nextScheduledTaskAt={nextScheduledTaskAt ?? null} isUnread={isUnread} />}
       </span>
-    <div draggable={!isMobile && !mutations.renaming} style={{ height: rowHeight, position: "relative", overflow: "hidden" }}>
+    <div draggable={!isMobile && !mutations.renaming && !mutations.confirmDelete} style={{ height: rowHeight, position: "relative", overflow: "hidden" }}>
       {isMobile && !mutations.confirmDelete && !mutations.renaming && <SessionSwipeActions open={swipeOpen} revealed={swipeOpen || swipe.dragging || swipe.offset !== 0} height={rowHeight} isPinned={isPinned} isTopPinned={isTopPinned} onToggleTopPinned={stopAndToggleTopPin} onTogglePinned={stopAndTogglePin} onRename={stopAndRename} onDelete={stopAndDelete} />}
       <div
         data-session-row
@@ -686,10 +695,10 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
           // 左滑按钮就在它下面，半透明（深色主题的选中色）会让按钮透出来。
           background: mutations.confirmDelete ? "color-mix(in srgb, #ef4444 8%, var(--bg-panel))" : isSelected ? (isMobile ? "linear-gradient(var(--session-selected-bg), var(--session-selected-bg)) var(--bg)" : "var(--session-selected-bg)") : hovered || menuOpen ? "var(--bg-hover)" : isMobile ? "var(--bg)" : "transparent",
           boxShadow: mutations.confirmDelete ? "inset 0 0 0 1px rgba(239,68,68,0.45)" : undefined,
-          transform: isMobile ? `translateX(${swipe.offset}px)` : "none", transition: swipe.dragging ? "none" : "background 0.1s, transform 0.18s ease-out", touchAction: isMobile ? "pan-y" : "auto", willChange: isMobile ? "transform" : "auto", opacity: mutations.deleting ? 0.5 : 1, gap: 6, overflow: "hidden" }}
+          transform: isMobile ? `translateX(${swipe.offset}px)` : "none", transition: swipe.dragging ? "none" : "background 0.1s, transform 0.18s ease-out", touchAction: isMobile ? "pan-y" : "auto", willChange: isMobile ? "transform" : "auto", gap: 6, overflow: "hidden" }}
       >
         {mutations.deleteStep ? (
-          <SessionDeleteConfirm title={title} step={mutations.deleteStep} onChoose={mutations.chooseDeleteMode} onConfirm={(mode) => void mutations.performDelete(mode)} onBack={mutations.backToDeleteChoice} onCancel={mutations.cancelDelete} />
+          <SessionDeleteConfirm pending={mutations.deleting} title={title} step={mutations.deleteStep} onChoose={mutations.chooseDeleteMode} onConfirm={(mode) => void mutations.performDelete(mode)} onBack={mutations.backToDeleteChoice} onCancel={mutations.cancelDelete} />
         ) : mutations.renaming ? (
           <SessionRenameInput inputRef={mutations.renameInputRef} value={mutations.renameValue} onChange={mutations.setRenameValue} onCommit={() => void mutations.commitRename()} onCancel={mutations.cancelRename} />
         ) : showPinColorPicker ? (

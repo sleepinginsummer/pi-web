@@ -255,6 +255,7 @@ function AgentRow({
   newSideChatPending,
   onDelete,
   confirming,
+  deleting,
   onDeleteConfirm,
   onDeleteCancel,
 }: {
@@ -271,6 +272,7 @@ function AgentRow({
   newSideChatPending?: boolean;
   onDelete?: () => void;
   confirming?: boolean;
+  deleting?: boolean;
   onDeleteConfirm?: () => void;
   onDeleteCancel?: () => void;
 }) {
@@ -295,6 +297,13 @@ function AgentRow({
   // than 56px, and the confirmation in its place keeps the list still.
   const [confirmHeight, setConfirmHeight] = useState<number>();
 
+  if (deleting) {
+    return (
+      <div role="status" style={{ height: confirmHeight, minHeight: 56, padding: "7px 12px", display: "flex", alignItems: "center", fontSize: 12 }}>
+        {t("sidebar.archivingSession")} {primary}
+      </div>
+    );
+  }
   if (confirming && onDeleteConfirm && onDeleteCancel) {
     return (
       // The sidebar's confirmation, in a row as tall as the one it replaces.
@@ -463,6 +472,7 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
   const [newSideChatError, setNewSideChatError] = useState<string | null>(null);
   const [confirmDeleteSideChatId, setConfirmDeleteSideChatId] = useState<string | null>(null);
   const [deleteSideChatError, setDeleteSideChatError] = useState<string | null>(null);
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
   const handleNewSideChat = async () => {
     setNewSideChatPending(true);
     setNewSideChatError(null);
@@ -474,17 +484,24 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
       setNewSideChatPending(false);
     }
   };
-  // As the sidebar's: the confirmation goes at once, a failure shows above the rows.
   const handleDeleteSideChat = async (sessionId: string) => {
     setConfirmDeleteSideChatId(null);
     setDeleteSideChatError(null);
-    let error: string | null;
+    setNewSideChatError(null);
+    setDeletingIds((current) => new Set(current).add(sessionId));
     try {
-      error = await onDeleteSideChat(sessionId);
-    } catch (caught) {
-      error = errorMessage(caught);
+      const error = await onDeleteSideChat(sessionId);
+      if (error) setDeleteSideChatError(t("sidebar.archiveFailed", { error }));
+    } catch (error) {
+      console.error("未收到侧聊归档结果", { sessionId, error });
+      setDeleteSideChatError(t("sidebar.deleteUnconfirmed"));
+    } finally {
+      setDeletingIds((current) => {
+        const next = new Set(current);
+        next.delete(sessionId);
+        return next;
+      });
     }
-    if (error) setDeleteSideChatError(t("sidebar.deleteFailed", { error }));
   };
   const sortedSubagents = useMemo(() => [...subagents].sort((a, b) => {
     const aRunning = runningSessionIds.has(a.id);
@@ -618,6 +635,7 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
               }}
               onDelete={session.relation?.kind === "side" ? () => setConfirmDeleteSideChatId(session.id) : undefined}
               confirming={confirmDeleteSideChatId === session.id}
+              deleting={deletingIds.has(session.id)}
               onDeleteConfirm={() => { void handleDeleteSideChat(session.id); }}
               onDeleteCancel={() => setConfirmDeleteSideChatId(null)}
             />

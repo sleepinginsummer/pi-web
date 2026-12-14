@@ -9,6 +9,7 @@ import { countFaviconUnread, syncFaviconBadge } from "@/lib/favicon-badge";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useSessionList } from "@/hooks/useSessionList";
+import { requestSessionDelete } from "@/lib/session-delete-client";
 import { useSidebarNavigation } from "@/hooks/useSidebarNavigation";
 import { reconcileSessionPreferenceOrder } from "@/lib/sidebar-preference-state";
 import type { RunningSessionTransitionEvent } from "@/hooks/useRunningSessionTransitions";
@@ -276,6 +277,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     refreshDone: sessionRefreshDone,
     loadSessions,
   } = useSessionList({ refreshKey, onSessionsChange });
+  const [sessionDeleteError, setSessionDeleteError] = useState<string | null>(null);
   const {
     sessionOrder,
     pinnedSessionIds: pinnedIds,
@@ -955,11 +957,10 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     const sessions = sessionsForProject(allSessions, projectPendingRemoval);
     try {
       for (const session of sessions) {
-        const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}`, { method: "DELETE" });
-        if (!response.ok && response.status !== 404) {
-          const data = await response.json().catch(() => ({})) as { error?: string };
-          throw new Error(data.error ?? `HTTP ${response.status}`);
-        }
+        const failure = await requestSessionDelete(session.id).catch((cause: unknown) => {
+          throw new Error(t("sidebar.deleteUnconfirmed"), { cause });
+        });
+        if (failure && failure.status !== 404) throw new Error(failure.error);
         onSessionDeleted?.(session.id);
       }
 
@@ -980,7 +981,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     } finally {
       setProjectRemovalBusy(false);
     }
-  }, [allSessions, commitCustomPath, loadSessions, onSessionDeleted, projectPendingRemoval, projectRemovalBusy, removeProject, removeSessions, selectedProject, visibleProjects]);
+  }, [allSessions, commitCustomPath, loadSessions, onSessionDeleted, projectPendingRemoval, projectRemovalBusy, removeProject, removeSessions, selectedProject, t, visibleProjects]);
 
   return (
     <div className="sidebar-shell" ref={shellRef}>
@@ -1152,6 +1153,12 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
         </div>
       )}
 
+      {sessionDeleteError && (
+        <div role="alert" style={{ display: "flex", gap: 6, alignItems: "flex-start", padding: "6px 12px", fontSize: 12, color: "var(--ansi-red)" }}>
+          <span style={{ flex: 1, overflowWrap: "anywhere" }}>{sessionDeleteError}</span>
+          <DismissButton onClick={() => setSessionDeleteError(null)} title={t("sidebar.dismiss")} />
+        </div>
+      )}
       <SessionSearch
         open={sessionSearchOpen}
         query={sessionSearchQuery}
@@ -1203,9 +1210,16 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             onToggleTopPinned: toggleSessionTopPinned,
             onTogglePinned: togglePinned,
             onSetPinColor: setSessionPinColor,
+            onSessionDeleteError: (message) => {
+              setSessionDeleteError(message);
+              void loadSessions(false);
+            },
             onSessionDeleted: (id) => {
-              onSessionDeleted?.(id);
-              loadSessions();
+              // 服务端已确认，立即移除并使旧请求失效。主界面会通过 refreshKey 补读一次。
+              setSessionDeleteError(null);
+              removeSessions([id]);
+              if (onSessionDeleted) onSessionDeleted(id);
+              else void loadSessions(false);
             },
           };
           const resolveSessionProject = (session: SessionInfo) => {

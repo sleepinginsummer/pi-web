@@ -42,8 +42,8 @@ interface Fingerprint {
 	mtimeMs: number;
 }
 
-const SUMMARY_HEADER_MAX_BYTES = 64 * 1024;
-/** The header is the first line, so a summary reads this much before the rest of the window. */
+export const SESSION_HEADER_MAX_BYTES = 64 * 1024;
+/** 先读一块，仅在还没找到首条有效记录时再扩大读取范围。 */
 const SUMMARY_HEADER_READ_BYTES = 4 * 1024;
 
 /**
@@ -110,7 +110,8 @@ interface PendingIndexSave {
 	timer: NodeJS.Timeout;
 }
 
-function parseLine(line: string): RawEntry | null {
+/** 列表、路径解析和删除校验共用。空行和无法解析的行跳过，首个对象若不是会话头则不能再向后找。 */
+export function parseSessionLine(line: string): RawEntry | null {
 	if (!line.trim()) return null;
 	try {
 		const entry = JSON.parse(line) as RawEntry;
@@ -130,7 +131,7 @@ function firstSummaryEntry(chunk: Buffer, complete: boolean): RawEntry | null | 
 		const end = chunk.indexOf(NEWLINE, start);
 		if (end === -1 && !complete) return undefined;
 		const line = chunk.subarray(start, end === -1 ? chunk.length : end).toString("utf8").replace(/\r$/, "");
-		const entry = parseLine(line);
+		const entry = parseSessionLine(line);
 		if (entry) return entry.type === "session" ? entry : null;
 		if (end === -1) break;
 		start = end + 1;
@@ -139,9 +140,7 @@ function firstSummaryEntry(chunk: Buffer, complete: boolean): RawEntry | null | 
 }
 
 /**
- * Read only the first physical line needed to identify a session file: 4 KB
- * first, the rest of the 64 KB window only when the header runs past it. A
- * cold summary of 2000 files read 128 MB of windows for one line each.
+ * 大多数文件在首个 4 KiB 内就能识别会话头。只在需要时补读剩余窗口，避免冷启动为每份文件读取 64 KiB。
  */
 async function readSessionHeaderSummary(filePath: string): Promise<RawEntry | null> {
 	let handle: FileHandle | undefined;
@@ -152,7 +151,7 @@ async function readSessionHeaderSummary(filePath: string): Promise<RawEntry | nu
 		if (bytesRead <= 0) return null;
 		const first = firstSummaryEntry(head.subarray(0, bytesRead), bytesRead < head.length);
 		if (first !== undefined) return first;
-		const rest = Buffer.allocUnsafe(SUMMARY_HEADER_MAX_BYTES - bytesRead);
+		const rest = Buffer.allocUnsafe(SESSION_HEADER_MAX_BYTES - bytesRead);
 		const more = await handle.read(rest, 0, rest.length, bytesRead);
 		const window = Buffer.concat([head.subarray(0, bytesRead), rest.subarray(0, more.bytesRead)]);
 		return firstSummaryEntry(window, true) ?? null;
@@ -543,7 +542,7 @@ async function scanSessionFile(
 		let restCounted = false;
 		const parseLines = (bytes: Buffer, end: number | null): boolean => {
 			for (const line of linesOf(bytes)) {
-				const entry = parseLine(line);
+				const entry = parseSessionLine(line);
 				if (!entry) continue;
 				if (end === null) restCounted = true;
 				if (!header) {

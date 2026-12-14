@@ -75,11 +75,8 @@ test("会话列表并发状态由独立 hook 统一管理", () => {
   assert.match(sessionListHookSource, /new LatestRequestGate\(\)/);
   assert.match(sessionListHookSource, /const generation = requestGate\.begin\(requestKey\)/);
   assert.match(sessionListHookSource, /if \(!requestGate\.isLatest\(requestKey, generation\)\) return/);
-  assert.match(
-    sessionListHookSource,
-    /finally \{[\s\S]*?if \(requestGate\.isLatest\(requestKey, generation\)\) setLoading\(false\);[\s\S]*?requestGate\.finish\(requestKey\)/,
-  );
-  assert.doesNotMatch(sessionListHookSource, /showInitialLoading &&[^\n]*setLoading\(false\)/);
+  // 摘要失败时的 loading 交接由 session-loading.integration.test.mjs 实测。
+  assert.match(sessionListHookSource, /finally \{\s*requestGate\.finish\(requestKey\)/);
   assert.match(sessionListHookSource, /const commitSessions = useCallback/);
   assert.match(sessionListHookSource, /removeSessions: \(sessionIds: Iterable<string>\) => void/);
   assert.match(sessionListHookSource, /requestGateRef\.current\.invalidate\("session-list"\)/);

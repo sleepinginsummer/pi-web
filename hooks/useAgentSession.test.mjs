@@ -1710,7 +1710,7 @@ test("the external-write error path keeps the queued messages reachable", () => 
   assert.match(source, /queueStateGenerationRef\.current \+= 1;\s*\/\/ 预读也用统一读取坐标/);
   assert.match(source, /applyRuntimeSnapshot\(runtimeRead, snapshot\.state\)/);
   assert.doesNotMatch(
-    source.slice(source.indexOf("const agentState = earlyRuntimePromise"), source.indexOf("return { loaded: true, agentState, runtimeRead };")),
+    source.slice(source.indexOf("const agentState = await earlyRuntimePromise"), source.indexOf("return { loaded: true, agentState, runtimeRead };")),
     /applyRuntimeState\(/,
   );
   assert.match(handler, /queueStateGenerationRef\.current \+= 1;/);
@@ -1757,7 +1757,7 @@ test("the external-write error path keeps the queued messages reachable", () => 
   // 压缩状态另有代次：预读只应用一次，迟到快照不许把 compaction_start 盖回去。
   assert.match(source, /compactionEpochRef\.current \+= 1;/);
   assert.doesNotMatch(
-    source.slice(source.indexOf("const agentState = earlyRuntimePromise"), source.indexOf("return { loaded: true, agentState, runtimeRead };")),
+    source.slice(source.indexOf("const agentState = await earlyRuntimePromise"), source.indexOf("return { loaded: true, agentState, runtimeRead };")),
     /applyRuntimeState\(/,
     "the pre-read is applied once, not again after the load",
   );

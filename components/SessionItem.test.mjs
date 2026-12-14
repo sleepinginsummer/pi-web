@@ -4,6 +4,7 @@ import test from "node:test";
 
 const source = await readFile(new URL("./SessionItem.tsx", import.meta.url), "utf8");
 const mutationSource = await readFile(new URL("../hooks/useSessionItemMutations.ts", import.meta.url), "utf8");
+const deleteClientSource = await readFile(new URL("../lib/session-delete-client.ts", import.meta.url), "utf8");
 
 test("Shift+click 只跳过选择步骤，归档仍需二次确认", () => {
   assert.match(source, /mutations\.requestDelete\(!isMobile && event\.shiftKey\)/);
@@ -19,7 +20,7 @@ test("删除确认条先选归档或删除，再对所选操作二次确认", ()
   assert.match(confirmSource, /onClick=\{\(\) => onConfirm\(step\)\}/);
   assert.match(confirmSource, /label=\{t\("sidebar\.back"\)\} onClick=\{onBack\}/);
   assert.match(source, /onChoose=\{mutations\.chooseDeleteMode\} onConfirm=\{\(mode\) => void mutations\.performDelete\(mode\)\}/);
-  assert.match(mutationSource, /mode === "permanent" \? "\?mode=permanent" : ""/);
+  assert.match(deleteClientSource, /mode === "permanent" \? "\?mode=permanent" : ""/);
 });
 
 test("does not register row-level session deletion shortcuts", () => {

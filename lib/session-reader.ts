@@ -20,54 +20,74 @@ import { skillExpansionToCommand } from "./slash-display";
 import { sessionReferencesAsMentions } from "./session-reference-block";
 import { MAX_TOOL_RESULT_IMAGE_BYTES, TOOL_RESULT_IMAGE_MIMES } from "./tool-result-images";
 import { resolveProject, type ProjectInfo } from "./worktree";
-import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
-import { checkSessionMembership, listSessionsIncremental, scanSessionFileInfo, type ScannedSessionInfo } from "./session-list-scanner";
+import { readSubagentRun, subagentMetadataData, SUBAGENT_META_TYPE } from "./subagents";
+import {
+  checkSessionMembership, listSessionsIncremental, parseSessionLine, scanSessionFileInfo,
+  SESSION_HEADER_MAX_BYTES, type ScannedSessionInfo,
+} from "./session-list-scanner";
 import { readSideRelation } from "./side-session";
 import { isRecord } from "./is-record";
 
 export { getAgentDir };
 
-const SESSION_HEADER_MAX_BYTES = 64 * 1024;
 const SESSION_RELATION_MAX_BYTES = 256 * 1024;
-const SESSION_RELATION_MAX_LINES = 2;
+const LEGACY_RELATION_MAX_LINES = 16;
 const SESSION_RESULT_MAX_BYTES = 256 * 1024;
 // Bounded probe for the newest entry id; never reads a whole session file.
 const SESSION_TAIL_PROBE_MAX_BYTES = 64 * 1024;
 
-function readBoundedLines(filePath: string, maxBytes: number, maxLines: number): string[] {
+/** 只向前读取，同一块里尚未消费的字节留给下一行。跨块的行拼好后再解码，避免拆断中文。 */
+function prefixLineReader(fd: number) {
+  let position = 0;
+  let rest = Buffer.alloc(0);
+  return (limit: number): string | undefined => {
+    const parts: Buffer[] = [];
+    while (position <= limit) {
+      const end = rest.indexOf(0x0a);
+      if (end !== -1) {
+        const line = rest.subarray(0, end);
+        rest = rest.subarray(end + 1);
+        return (parts.length ? Buffer.concat([...parts, line]) : line).toString("utf8");
+      }
+      if (position === limit) break; // 到达上限的半行不能当成完整记录。
+      if (rest.length) parts.push(rest);
+      const buffer = Buffer.allocUnsafe(Math.min(4096, limit - position));
+      const bytes = readSync(fd, buffer, 0, buffer.length, position);
+      position += bytes;
+      rest = buffer.subarray(0, bytes);
+      if (!bytes) return parts.length ? Buffer.concat(parts).toString("utf8") : undefined;
+    }
+    return undefined;
+  };
+}
+
+/** 文件头与关系共用一个文件描述符。保留头所在的物理行，供重挂普通分叉时原位替换。 */
+function readSessionPrefix(filePath: string, mode: "header" | "relation" | "subagent") {
   const fd = openSync(filePath, "r");
   try {
-    const chunks: Buffer[] = [];
-    let position = 0;
-    let newlineCount = 0;
-    let reachedEof = false;
-
-    while (position < maxBytes && newlineCount < maxLines) {
-      const buffer = Buffer.allocUnsafe(Math.min(4096, maxBytes - position));
-      const bytesRead = readSync(fd, buffer, 0, buffer.length, position);
-      if (bytesRead === 0) {
-        reachedEof = true;
-        break;
-      }
-      position += bytesRead;
-      const data = buffer.subarray(0, bytesRead);
-      let end = data.length;
-      for (let index = 0; index < data.length; index += 1) {
-        if (data[index] !== 0x0a) continue;
-        newlineCount += 1;
-        if (newlineCount === maxLines) {
-          end = index + 1;
+    const nextLine = prefixLineReader(fd);
+    for (let lineIndex = 0; ; lineIndex++) {
+      const line = nextLine(SESSION_HEADER_MAX_BYTES);
+      if (line === undefined) return null;
+      const header = parseSessionLine(line) as unknown as SessionHeader | null;
+      if (!header) continue;
+      if (header.type !== "session") return null;
+      const entries: SessionEntry[] = [];
+      if (mode !== "header") {
+        // 新版关系紧跟文件头，元数据可达 256 KiB。删除还兼容前 64 KiB、16 行内的旧格式。
+        for (let i = 1; i < LEGACY_RELATION_MAX_LINES; i++) {
+          const row = nextLine(i === 1 ? SESSION_RELATION_MAX_BYTES : SESSION_HEADER_MAX_BYTES);
+          if (row === undefined) break;
+          if (mode === "subagent" && !row.includes(`"${SUBAGENT_META_TYPE}"`)) continue;
+          const entry = parseSessionLine(row);
+          if (!entry) continue;
+          if (mode === "subagent" && (entry.type !== "custom" || entry.customType !== SUBAGENT_META_TYPE)) continue;
+          entries.push(entry as unknown as SessionEntry);
           break;
         }
       }
-      chunks.push(data.subarray(0, end));
+      return { header, lineIndex, entries };
     }
-
-    const source = Buffer.concat(chunks).toString("utf8");
-    const lines = source.split("\n");
-    if (!reachedEof && !source.endsWith("\n")) lines.pop();
-    if (lines.at(-1) === "") lines.pop();
-    return lines.map((line) => line.endsWith("\r") ? line.slice(0, -1) : line);
   } finally {
     closeSync(fd);
   }
@@ -97,12 +117,9 @@ function readBoundedTailLines(filePath: string, maxBytes: number): string[] {
 
 function parseSessionEntries(lines: readonly string[]): SessionEntry[] {
   return lines.flatMap((line) => {
-    try {
-      const entry = JSON.parse(line) as SessionEntry;
-      return [entry];
-    } catch {
-      return [];
-    }
+    // 短文件的尾部窗口也含会话头之前的坏行。与前缀用同一规则，避免 null 让关系解析中断。
+    const entry = parseSessionLine(line);
+    return entry ? [entry as unknown as SessionEntry] : [];
   });
 }
 
@@ -154,10 +171,21 @@ export function readLatestSessionEntryId(filePath: string | undefined): string |
   }
 }
 
+/** 删除前只检查文件头和子代理元数据，不读取末尾结果，也不把缺少终态的记录写进侧栏缓存。 */
+export function readSubagentLink(filePath: string) {
+  const prefix = readSessionPrefix(filePath, "subagent");
+  if (!prefix || typeof prefix.header.id !== "string") return null;
+  const { header, entries } = prefix;
+  const metadata = subagentMetadataData(entries);
+  if (!metadata?.parentSessionPath) return null;
+  const { parentSessionId, parentSessionPath } = metadata;
+  if (header.parentSession && (typeof header.parentSession !== "string"
+    || sessionPathKey(header.parentSession) !== sessionPathKey(parentSessionPath))) return null;
+  return { id: header.id, path: filePath, parentSessionId, parentSessionPath };
+}
+
 function readSessionRelationEntries(filePath: string): SessionEntry[] {
-  const prefixEntries = parseSessionEntries(
-    readBoundedLines(filePath, SESSION_RELATION_MAX_BYTES, SESSION_RELATION_MAX_LINES).slice(1),
-  );
+  const prefixEntries = readSessionPrefix(filePath, "relation")?.entries ?? [];
   const isSubagent = prefixEntries.some((entry) => (
     entry.type === "custom" && entry.customType === SUBAGENT_META_TYPE
   ));
@@ -486,7 +514,8 @@ export function getSessionListVersion(): number {
   // Session files another process (the pi CLI) creates or deletes bump no
   // version. Every poll of the version may start a filename check instead.
   void checkSessionMembership(defaultSessionsDir(), invalidateSessionListCache);
-  return globalThis.__piSessionListGeneration ?? 0;
+  // 轮询也要能识别服务重启。否则新旧进程的计数恰好一样时，旧页面甚至不会请求目录。
+  return Math.floor(performance.timeOrigin) + (globalThis.__piSessionListGeneration ?? 0);
 }
 
 /** 只更新现有会话列表缓存中的 Git 展示信息，不触发额外的磁盘扫描。 */
@@ -785,15 +814,12 @@ export function invalidateSessionPathCache(sessionId: string): void {
   }
 }
 
+export function readSessionHeaderLocation(filePath: string): { header: SessionHeader; lineIndex: number } | null {
+  return readSessionPrefix(filePath, "header");
+}
+
 export function readSessionHeader(filePath: string): SessionHeader | null {
-  const firstLine = readBoundedLines(filePath, SESSION_HEADER_MAX_BYTES, 1)[0]?.trimEnd();
-  if (!firstLine) return null;
-  try {
-    const header = JSON.parse(firstLine) as SessionHeader;
-    return header.type === "session" ? header : null;
-  } catch {
-    return null;
-  }
+  return readSessionHeaderLocation(filePath)?.header ?? null;
 }
 
 export function getSessionEntries(filePath: string): SessionEntry[] {

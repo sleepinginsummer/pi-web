@@ -89,6 +89,7 @@ import {
   listSubagentProfiles,
   hasSubagentResourceSnapshot,
   readSubagentRun,
+  subagentMetadataData,
   readSubagentSessionResources,
   settleOrphanedSubagentStatus,
   configuredPackageRoots,
@@ -655,8 +656,8 @@ export class AgentSessionWrapper {
   // What went wrong as the session started, told to each stream under the same ids (the page
   // shows each once); null on a subagent's or side chat's wrapper.
   private readonly startupNotices: AgentEvent[] | null;
-  /** A `!` command waiting on its `user_bash` handlers, before pi counts it as running. */
-  private userBashPending = false;
+  // 从 user_bash 钩子到结果写入完成。SDK 的 isBashRunning 和 abortBash 都只覆盖实际执行阶段。
+  private userBashPending: { done: Promise<void>; cancelled: boolean } | null = null;
   // The armed idle timer is the forced cleanup Stop scheduled.
   private forcedIdleTimerArmed = false;
   private resolveDisposed: () => void = () => {};
@@ -962,7 +963,15 @@ export class AgentSessionWrapper {
 
   /** A `!` command is under way: its `user_bash` handlers, or pi running it. */
   private get shellRunning(): boolean {
-    return this.inner.isBashRunning || this.userBashPending;
+    return this.inner.isBashRunning || this.userBashPending !== null;
+  }
+
+  /** 普通 Stop 只中止模型回合，删除还要在同一个停止期限内等 ! 命令收尾。 */
+  async stopBashForDeletion(): Promise<void> {
+    if (!this.shellRunning) return;
+    const pending = this.userBashPending;
+    await this.send({ type: "abort_bash" });
+    await pending?.done;
   }
 
   isRunning(): boolean {
@@ -1712,6 +1721,46 @@ export class AgentSessionWrapper {
     // A plain prompt's client waits for prompt_done; nothing ran.
     if (parked.some((entry) => entry.streamingBehavior === undefined)) this.emit({ type: "prompt_done", aborted: true });
     return this.parkedQueueMessages(parked);
+  }
+
+  /** 停止与文件提交之间必须先关实例。按 ID 和路径暂存撤回内容，不能让另一份同 ID 文件认领。 */
+  preserveQueueForDeletion(): void {
+    if (!this.isAlive() || !this.sessionFile) return;
+    const queue = this.mergedQueuedMessages();
+    if (!queue.steering.length && !queue.followUp.length) return;
+    const pending = globalThis.__piDeletionQueues ??= new Map();
+    pending.set(deletionQueueKey(this.sessionId, this.sessionFile), queue);
+  }
+
+  /** 无论是提交前被重新打开，还是回滚后才打开，原会话都只接收一次，且绝不自动派发。 */
+  restoreQueueAfterFailedDeletion(): void {
+    const pending = globalThis.__piDeletionQueues;
+    if (!pending?.size || !this.sessionFile) return;
+    const key = deletionQueueKey(this.sessionId, this.sessionFile);
+    const queue = pending.get(key);
+    if (!queue) return;
+    this.keepForRecall(queue);
+    pending.delete(key);
+  }
+
+  /** 中止前先取出 SDK 队列，否则这一轮收尾时还会消费引导消息。 */
+  private keepForRecall(...queues: RecalledPrompts[]): void {
+    const parked = this.parkedDuringCompaction;
+    const before = parked.length;
+    for (const queue of queues) {
+      for (const group of ["steering", "followUp"] as const) {
+        for (const { text, images } of queue[group]) {
+          parked.push({
+            message: text,
+            images: images.map(({ data, mimeType }) => ({ type: "image", data, mimeType })),
+            streamingBehavior: group === "steering" ? "steer" : "followUp",
+            recallOnly: true,
+            settle: () => {}, // 原提交已结算，无需再占用运行名额。
+          });
+        }
+      }
+    }
+    if (parked.length !== before) this.emitQueueUpdate();
   }
 
   /**
@@ -3030,6 +3079,10 @@ export class AgentSessionWrapper {
           const recalled: RecalledPrompts = command.keepQueue === true
             ? { steering: [], followUp: [] }
             : this.recallParkedPrompts();
+          if (command.keepQueue === "recallOnly") {
+            this.keepForRecall(recalled);
+            return { blockedByCommands: [...this.runningCommands], steering: [], followUp: [] };
+          }
           return {
             blockedByCommands: [...this.runningCommands],
             steering: recalled.steering,
@@ -3064,6 +3117,7 @@ export class AgentSessionWrapper {
         const wakes = command.keepQueue === true ? [] : this.takeQueuedWakeMessages();
         // 先取走仍在 SDK 队列里的消息，避免 agent 在 abort 到达前取走下一批 steering。
         const beforeStop = command.keepQueue === true ? { steering: [], followUp: [] } : this.recallSdkQueueAfterStop(false);
+        if (command.keepQueue === "recallOnly") this.keepForRecall(beforeStop, recalled);
         try {
           // Stop 必须先打断等待用户输入的扩展命令，否则 SDK 会一直等待 idle。
           this.extensionUiAbortController.abort(new DOMException("Extension UI cancelled by Stop", "AbortError"));
@@ -3081,6 +3135,10 @@ export class AgentSessionWrapper {
             ? { steering: [], followUp: [] }
             : this.recallSdkQueueAfterStop();
           this.keepWakeMessages(wakes, "stop");
+          if (command.keepQueue === "recallOnly") {
+            this.keepForRecall(sdkQueue);
+            return null;
+          }
           const returned: RecalledPrompts = {
             steering: [...beforeStop.steering, ...sdkQueue.steering, ...recalled.steering],
             followUp: [...beforeStop.followUp, ...sdkQueue.followUp, ...recalled.followUp],
@@ -3473,8 +3531,9 @@ export class AgentSessionWrapper {
         }
         const bashCommand = command.command as string;
         const excludeFromContext = command.excludeFromContext === true;
-        // pi counts a command as running only once executeBash starts; the hook comes first.
-        this.userBashPending = true;
+        const { promise: done, resolve: finish } = Promise.withResolvers<void>();
+        const pending = { done, cancelled: false };
+        this.userBashPending = pending;
         const liveOutput = this.createBashOutputSnapshots(bashCommand);
         const timings = sessionToolTimings(this.inner.sessionManager);
         const shellClock = timings?.beginShell(bashCommand);
@@ -3498,6 +3557,8 @@ export class AgentSessionWrapper {
             this.inner.recordBashResult?.(bashCommand, hooked.result, { excludeFromContext });
             result = hooked.result;
           } else {
+            // 取消可能早于 SDK 创建中止控制器。钩子返回后不能再把已取消的命令交给执行器。
+            if (pending.cancelled) return { output: "", cancelled: true, truncated: false };
             result = await this.inner.executeBash(bashCommand, liveOutput.onChunk, {
               excludeFromContext,
               // An extension's operations get what pi gives them: no `env` (its
@@ -3513,7 +3574,8 @@ export class AgentSessionWrapper {
           return shellClock && timings ? { ...result, toolTiming: timings.finishShell(shellClock) } : result;
         } finally {
           if (shellClock && timings) { timings.finishShell(shellClock); if (!shellSucceeded) timings.discardShell(shellClock); }
-          this.userBashPending = false;
+          this.userBashPending = null;
+          finish();
           liveOutput.stop();
           // A run that ended while the command went on reports its end now (isRunning() held it).
           this.notifyAgentRunCompleteIfIdle();
@@ -3527,6 +3589,7 @@ export class AgentSessionWrapper {
         this.forceShutdownOnIdle = true;
         this.forceShutdownCoversShell = true;
         this.resetIdleTimer();
+        if (this.userBashPending) this.userBashPending.cancelled = true;
         this.inner.abortBash();
         return null;
       }
@@ -4403,11 +4466,21 @@ export class AgentSessionWrapper {
 
 declare global {
   var __piSessions: Map<string, AgentSessionWrapper> | undefined;
+  var __piDeletionQueues: Map<string, RecalledPrompts> | undefined;
   var __piStartLocks: Map<string, Promise<{ session: AgentSessionWrapper; realSessionId: string }>> | undefined;
   /** Debug panel: the id a `__new__…`/`__recreate__…` start registered its wrapper under, while its lock is held. */
   var __piStartRegisteredIds: Map<string, string> | undefined;
   var __piStartingSessionCwds: Map<string, number> | undefined;
   var __piRunningListeners: Set<(ids: string[]) => void> | undefined;
+}
+
+function deletionQueueKey(sessionId: string, path: string): string {
+  return JSON.stringify([sessionId, sessionPathKey(path)]);
+}
+
+/** 仅在文件操作和外层事务都成功后丢弃，失败时由原路径下一次启动接管。 */
+export function forgetDeletionQueue(sessionId: string, path: string): void {
+  globalThis.__piDeletionQueues?.delete(deletionQueueKey(sessionId, path));
 }
 
 function getRegistry(): Map<string, AgentSessionWrapper> {
@@ -4637,6 +4710,8 @@ export function steerSubagent(sessionId: string, message: string) {
 export function abortSubagent(sessionId: string) {
   return SUBAGENT_CONTROLLER.abort(sessionId);
 }
+
+export const stopSubagentForDeletion = SUBAGENT_CONTROLLER.stopForDeletion;
 
 function getLocks(): Map<string, Promise<{ session: AgentSessionWrapper; realSessionId: string }>> {
   if (!globalThis.__piStartLocks) globalThis.__piStartLocks = new Map();
@@ -4910,6 +4985,23 @@ function runtimeMessageActivityMs(entry: SessionMessageEntry): number | undefine
   if (typeof entry.message.timestamp === "number") return entry.message.timestamp;
   const timestamp = new Date(entry.timestamp).getTime();
   return Number.isNaN(timestamp) ? undefined : timestamp;
+}
+
+/** 目录枚举后才写入的子代理已有文件。按扫描实际覆盖的路径排除，不能按文件是否存在排除。 */
+export function getLiveSubagentLinks(coveredPaths: ReadonlySet<string>) {
+  const links = [];
+  for (const session of getRegistry().values()) {
+    if (!session.isAlive() || !session.sessionFile || coveredPaths.has(sessionPathKey(session.sessionFile))) continue;
+    const manager = session.inner?.sessionManager;
+    if (!manager) continue;
+    const metadata = subagentMetadataData(manager.getEntries() as unknown as SessionEntry[]);
+    if (!metadata?.parentSessionPath) continue;
+    links.push({
+      id: session.sessionId, path: session.sessionFile,
+      parentSessionId: metadata.parentSessionId, parentSessionPath: metadata.parentSessionPath,
+    });
+  }
+  return links;
 }
 
 /**
@@ -5783,6 +5875,7 @@ export async function startRpcSession(
       total: elapsedMs(startupStartedAt),
       ...startupTimings,
     });
+    wrapper.restoreQueueAfterFailedDeletion();
     return { session: wrapper, realSessionId };
   })().catch((error) => {
     console.error("[pi-web] RPC session startup failed", {

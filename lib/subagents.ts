@@ -650,7 +650,7 @@ type ValidSubagentMetadataData = Record<string, unknown> & {
   parentSessionPath: string;
 };
 
-function subagentMetadataData(entries: readonly SessionEntry[]): ValidSubagentMetadataData | null {
+export function subagentMetadataData(entries: readonly SessionEntry[]): ValidSubagentMetadataData | null {
   const metaEntry = entries.find((entry) => entry.type === "custom" && entry.customType === SUBAGENT_META_TYPE);
   if (!metaEntry || metaEntry.type !== "custom" || !isRecord(metaEntry.data)) return null;
   const data = metaEntry.data;

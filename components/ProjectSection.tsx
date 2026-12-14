@@ -577,6 +577,7 @@ export interface SessionTreeSharedProps {
   onToggleTopPinned?: (sessionId: string) => void;
   onSetPinColor: (sessionId: string, color: SessionPinColor) => void;
   onSessionDeleted?: (id: string) => void;
+  onSessionDeleteError?: (message: string) => void;
 }
 
 
@@ -814,7 +815,7 @@ function SessionTreeRow({
           pinColor: sessionPinColors.get(node.session.id),
         }}
         mobile={{ enabled: isMobile, swipeOpen: openSwipeSessionId === node.session.id, onSwipeOpenChange: (open) => onOpenSwipeSessionChange(node.session.id, open) }}
-        actions={{ onClick: () => onSelectSession(node.session), onRenamed, onDeleted: (id) => onSessionDeleted?.(id), onToggleTopPinned: onToggleTopPinned ? () => onToggleTopPinned(node.session.id) : undefined, onTogglePinned: () => onTogglePinned(node.session.id), onSetPinColor: (color) => onSetPinColor(node.session.id, color) }}
+        actions={{ onClick: () => onSelectSession(node.session), onRenamed, onDeleted: onSessionDeleted, onDeleteError: treeProps.onSessionDeleteError, onToggleTopPinned: onToggleTopPinned ? () => onToggleTopPinned(node.session.id) : undefined, onTogglePinned: () => onTogglePinned(node.session.id), onSetPinColor: (color) => onSetPinColor(node.session.id, color) }}
         tree={{ depth, hasChildren, collapsed, onToggleCollapse }}
         project={resolveProject?.(node.session)}
       />

@@ -74,6 +74,15 @@ test("list versions expose idle session creation, rename and deletion to other w
   assert.ok(deleted.sessionListVersion > updated.sessionListVersion);
   assert.deepEqual(deleted.sessions, []);
   assert.equal((await (await getRunningSessions()).json()).sessionListVersion, deleted.sessionListVersion);
+
+  // 模拟服务端重启，而旧标签页还拿着上一进程的版本 1（含已删除的会话）。
+  globalThis.__piSessionDirectoryRevisions = undefined;
+  globalThis.__piSessionDirectoryVersion = undefined;
+  globalThis.__piSessionListGeneration = undefined;
+  const afterRestart = await (await getRunningSessions()).json();
+  assert.notEqual(afterRestart.sessionListVersion, 0, "重启后的首次轮询也需要通知持有旧计数的标签页");
+  const reopened = await getSessionList(new Request("http://localhost/api/sessions?since=1"));
+  assert.deepEqual((await reopened.json()).sessions, [], "旧标签页需要完整目录才能移除残留行");
 });
 
 test("按 ID 查询返回完整单行、保留父关系，且不发布局部目录版本", async (t) => {

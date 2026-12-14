@@ -2,6 +2,7 @@ import type { AgentRuntimeSnapshot } from "./agent-state";
 import type { SessionThroughput } from "./pi-types";
 import type { AgentMessage, SessionTreeNode } from "./types";
 import { isSessionExternalWritePayload, SessionExternalWriteError } from "./session-external-write";
+import { withRequestDeadline } from "./request-deadline";
 
 export interface SessionContextSnapshot {
   messages: AgentMessage[];
@@ -32,6 +33,7 @@ export type SessionContextResult =
   | { kind: "missing" }
   | { kind: "loaded"; snapshot: SessionContextSnapshot; leafId: string | null; cached: boolean };
 
+const SESSION_READ_TIMEOUT_MS = 30_000;
 const SESSION_CONTEXT_CACHE_LIMIT = 24;
 const SESSION_CONTEXT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const SESSION_CONTEXT_CACHE_TTL_MS = 60_000;
@@ -142,9 +144,11 @@ function drainPrefetchQueue(): void {
       if (entry && entry.result.snapshot.version === result.snapshot.version) {
         entry.prefetched = true;
       }
-    }).catch(() => {
-      sessionContextCache.delete(sid);
+    }).catch((error: unknown) => {
+      // 预取只在成功时写缓存。这里删除会误删另一次主动刷新刚拿到的内容。
+      if (!controller.signal.aborted) console.debug("会话预取失败", { sid, error });
     }).finally(() => {
+      if (activePrefetchControllers.get(sid) !== controller) return;
       activePrefetchControllers.delete(sid);
       activePrefetches -= 1;
       drainPrefetchQueue();
@@ -244,12 +248,12 @@ export async function fetchSessionContext(
       return { ...knownCached.result, cached: true };
     }
   }
-  const request = async (): Promise<SessionContextResult> => {
+  const read = async (requestSignal: AbortSignal): Promise<SessionContextResult> => {
     const generation = sessionContextGenerations.get(sid) ?? 0;
     const response = await fetchWithExternalWriteRetry(
       `/api/sessions/${encodeURIComponent(sid)}/context?${params}`,
       {
-        signal: cacheable && !options.skipCache ? undefined : signal,
+        signal: requestSignal,
         headers: options.skipCache && knownCached
           ? { "If-None-Match": `"${knownCached.result.snapshot.version}"` }
           : undefined,
@@ -294,6 +298,8 @@ export async function fetchSessionContext(
     return result;
   };
 
+  // 首屏和悬停预取可能共享同一个请求。期限属于底层请求，单个调用方取消只退出自己的等待。
+  const request = () => withRequestDeadline(SESSION_READ_TIMEOUT_MS, read, cacheable && !options.skipCache ? undefined : signal);
   if (!cacheable || options.skipCache) return request();
   let pending = sessionContextInflight.get(sid);
   if (!pending) {
@@ -306,30 +312,32 @@ export async function fetchSessionContext(
 }
 
 export async function fetchSessionDetails(sid: string, signal: AbortSignal): Promise<SessionDetails> {
-  const response = await fetchWithExternalWriteRetry(
-    `/api/sessions/${encodeURIComponent(sid)}/details`,
-    { signal },
-  );
-  if (!response.ok) {
-    const writeConflict = await sessionExternalWriteMessage(response);
-    if (writeConflict) throw new SessionExternalWriteError(writeConflict);
-    throw new Error(`HTTP ${response.status}`);
-  }
-  const details = await response.json() as Partial<SessionDetails>;
-  const version = details.version ?? response.headers.get("X-Session-Version");
-  if (!version) throw new Error("服务端会话详情缺少版本");
-  return { ...details, version } as SessionDetails;
+  return withRequestDeadline(SESSION_READ_TIMEOUT_MS, async (requestSignal) => {
+    const response = await fetchWithExternalWriteRetry(
+      `/api/sessions/${encodeURIComponent(sid)}/details`,
+      { signal: requestSignal },
+    );
+    if (!response.ok) {
+      const writeConflict = await sessionExternalWriteMessage(response);
+      if (writeConflict) throw new SessionExternalWriteError(writeConflict);
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const details = await response.json() as Partial<SessionDetails>;
+    const version = details.version ?? response.headers.get("X-Session-Version");
+    if (!version) throw new Error("服务端会话详情缺少版本");
+    return { ...details, version } as SessionDetails;
+  }, signal);
 }
 
 /** 运行时状态读取的上限：连接排队（浏览器同源连接被占满）不能变成永久等待。 */
 const RUNTIME_STATE_TIMEOUT_MS = 15_000;
 
 export async function fetchRuntimeState(sid: string, signal: AbortSignal): Promise<AgentRuntimeSnapshot> {
-  const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/state`, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(RUNTIME_STATE_TIMEOUT_MS)]),
-  });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return response.json() as Promise<AgentRuntimeSnapshot>;
+  return withRequestDeadline(RUNTIME_STATE_TIMEOUT_MS, async (requestSignal) => {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sid)}/state`, { signal: requestSignal });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return response.json() as Promise<AgentRuntimeSnapshot>;
+  }, signal);
 }
 
 /** 仅供测试隔离模块级浏览缓存。 */

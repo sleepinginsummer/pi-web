@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SessionInfo } from "@/lib/types";
 
-/** archive 移入回收站（可恢复），permanent 直接删除文件。 */
-export type SessionDeleteMode = "archive" | "permanent";
+import { useI18n } from "./useI18n";
+import { requestSessionDelete, type SessionDeleteMode } from "@/lib/session-delete-client";
+
+export type { SessionDeleteMode };
 /** 确认条分两步：先选归档或删除，再对所选操作二次确认。 */
 export type SessionDeleteStep = "choose" | SessionDeleteMode;
 
@@ -13,6 +15,7 @@ interface UseSessionItemMutationsOptions {
   title: string;
   onRenamed?: () => void;
   onDeleted?: (id: string) => void;
+  onDeleteError?: (message: string) => void;
   onSwipeOpenChange: (open: boolean) => void;
 }
 
@@ -21,13 +24,16 @@ export function useSessionItemMutations({
   title,
   onRenamed,
   onDeleted,
+  onDeleteError,
   onSwipeOpenChange,
 }: UseSessionItemMutationsOptions) {
+  const { t } = useI18n();
   const [renaming, setRenaming] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const [deleteStep, setDeleteStep] = useState<SessionDeleteStep | null>(null);
   const confirmDelete = deleteStep !== null;
   const [deleting, setDeleting] = useState(false);
+  const deletingRef = useRef(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -62,22 +68,28 @@ export function useSessionItemMutations({
   }, [onRenamed, renameValue, session.id, session.name, title]);
 
   const performDelete = useCallback(async (mode: SessionDeleteMode) => {
-    setDeleteStep(null);
+    if (deletingRef.current) return;
+    deletingRef.current = true;
     setDeleting(true);
     try {
-      const query = mode === "permanent" ? "?mode=permanent" : "";
-      const response = await fetch(`/api/sessions/${encodeURIComponent(session.id)}${query}`, { method: "DELETE" });
-      if (!response.ok) {
-        console.error(`删除会话失败: HTTP ${response.status}`);
+      const failure = await requestSessionDelete(session.id, mode);
+      // 另一个窗口已移除这条会话时，本地也应收掉这一行。
+      if (failure && failure.status !== 404) {
+        console.error("归档或删除会话失败", { id: session.id, mode, status: failure.status });
+        onDeleteError?.(t(mode === "archive" ? "sidebar.archiveFailed" : "sidebar.deleteFailed", { error: failure.error }));
         return;
       }
-      onDeleted?.(session.id);
     } catch (error) {
-      console.error("删除会话失败", error);
+      console.error("未收到归档或删除结果", { id: session.id, mode, error });
+      onDeleteError?.(t("sidebar.deleteUnconfirmed"));
+      return;
     } finally {
+      deletingRef.current = false;
       setDeleting(false);
+      setDeleteStep(null);
     }
-  }, [onDeleted, session.id]);
+    onDeleted?.(session.id);
+  }, [onDeleted, onDeleteError, session.id, t]);
 
   const requestDelete = useCallback((skipToArchive = false) => {
     onSwipeOpenChange(false);

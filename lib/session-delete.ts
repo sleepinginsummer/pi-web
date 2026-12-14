@@ -1,25 +1,30 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { stopBackgroundCommandsForSession } from "./background-commands";
-import { abortSubagent, getRpcSession, getRpcSessionInfos, getRpcStartingSessionIds } from "./rpc-manager";
+import {
+  stopSubagentForDeletion, forgetDeletionQueue, getRpcSession, getRpcStartingSessionIds,
+  getLiveSubagentLinks, resolveSessionShutdownDeadlineMs,
+} from "./rpc-manager";
+import { getLiveSubagentStatus } from "./subagent-runtime";
 import { forgetSessionRun } from "./restart-recovery";
 import { deleteScheduledTasksForSession } from "./scheduled-tasks";
 import { deleteSessionContentIndex } from "./session-content-index";
 import { queueTrashSessionTitle } from "./session-file-title";
+import { listSessionsIncremental } from "./session-list-scanner";
 import { sessionPathKey } from "./session-path";
 import {
+  getAgentDir,
   invalidateSessionListCache,
   invalidateSessionManagerCache,
   invalidateSessionPathCache,
-  listAllSessions,
-  mergeSessionLists,
+  readSubagentLink,
   readSessionHeader,
+  readSessionHeaderLocation,
   resolveSessionPath,
 } from "./session-reader";
 import { removeSidebarPreferenceIds } from "./sidebar-preferences";
-import { readSubagentRun, SUBAGENT_META_TYPE } from "./subagents";
+import { SUBAGENT_META_TYPE } from "./subagents";
 import { getTrashDir, trashSessionFile } from "./trash";
-import type { SessionEntry } from "./types";
 
 export type SessionDeleteMode = "archive" | "permanent";
 
@@ -34,19 +39,120 @@ export interface SessionArchiveOptions {
   aroundArchive: (publishArchive: () => void) => Promise<void>;
 }
 
-/** 仅读取文件开头若干字节的完整行，避免删除会话时把同目录几百 MB 的 JSONL 全量读入内存。 */
-function readPrefixLines(filePath: string, maxBytes = 64 * 1024, maxLines = 16): string[] {
-  const fd = openSync(filePath, "r");
+type SubagentLink = NonNullable<ReturnType<typeof readSubagentLink>>;
+
+function probeSubagentLink(path: string): SubagentLink | null {
   try {
-    const buffer = Buffer.allocUnsafe(maxBytes);
-    const bytesRead = readSync(fd, buffer, 0, maxBytes, 0);
-    if (bytesRead <= 0) return [];
-    const text = buffer.toString("utf8", 0, bytesRead);
-    const lines = text.split("\n");
-    if (bytesRead === maxBytes) lines.pop();
-    return lines.filter((line) => line.length > 0).slice(0, maxLines);
-  } finally {
-    closeSync(fd);
+    return readSubagentLink(path);
+  } catch (error) {
+    // 目录扫描与逐份检查之间，候选文件可能已经被移走。
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" || error instanceof SyntaxError) return null;
+    throw error;
+  }
+}
+
+/** 目录列表按 ID 合并会丢失同名副本。删除从已解析的文件出发，每一层都要同时匹配父路径和父 ID。 */
+async function collectDeletionPaths(id: string, filePath: string) {
+  const scanned = await listSessionsIncremental({ deferDetails: true });
+  // 目录扫描已经给出父路径。先按路径分组，只有走到该父文件时才打开候选文件。
+  const byParent = new Map<string, Array<string | SubagentLink>>();
+  const addCandidate = (parent: string, candidate: string | SubagentLink) => {
+    const key = sessionPathKey(parent);
+    const entries = byParent.get(key) ?? [];
+    entries.push(candidate);
+    byParent.set(key, entries);
+  };
+  const seenFiles = new Set(scanned.map((row) => sessionPathKey(row.path)));
+  const indexed = new Set<string>();
+  for (const row of scanned) {
+    if (!row.parentSessionPath) continue;
+    addCandidate(row.parentSessionPath, row.path);
+    indexed.add(sessionPathKey(row.path));
+  }
+  for (const link of getLiveSubagentLinks(seenFiles)) addCandidate(link.parentSessionPath, link);
+  // 同目录的旧文件可能只有子代理条目，没有 header.parentSession，也可能位于标准目录外。
+  const dir = dirname(filePath);
+  if (existsSync(dir)) {
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".jsonl")) continue;
+      const path = join(dir, name);
+      const key = sessionPathKey(path);
+      seenFiles.add(key);
+      if (key === sessionPathKey(filePath) || indexed.has(key)) continue;
+      const link = probeSubagentLink(path);
+      if (link) addCandidate(link.parentSessionPath, link);
+    }
+  }
+
+  const paths = new Map([[id, filePath]]);
+  const descendants = new Map<string, SubagentLink>();
+  // Map 迭代包含刚加入的后代，只有已确认的父路径才会触发下一层读取。
+  for (const [parentId, parentPath] of paths) {
+    const key = sessionPathKey(parentPath);
+    for (const candidate of byParent.get(key) ?? []) {
+      const link = typeof candidate === "string" ? probeSubagentLink(candidate) : candidate;
+      if (!link || link.parentSessionId !== parentId || sessionPathKey(link.parentSessionPath) !== key) continue;
+      const existing = paths.get(link.id);
+      if (existing && sessionPathKey(existing) !== sessionPathKey(link.path)) {
+        throw new Error("子代理存在重复会话 ID，无法安全确定要删除的文件");
+      }
+      if (existing) continue;
+      paths.set(link.id, link.path);
+      descendants.set(link.id, link);
+    }
+  }
+  return { paths, descendants, seenFiles };
+}
+
+/** 提交事务可能等锁。此处到文件移动之间不能 await，只比较文件名，新增的文件才需要读关系。 */
+function assertNoNewSubagents(paths: Map<string, string>, seenFiles: ReadonlySet<string>, targetDir: string): void {
+  const check = (link: SubagentLink | null) => {
+    if (!link) return;
+    const parent = paths.get(link.parentSessionId);
+    if (!parent || sessionPathKey(parent) !== sessionPathKey(link.parentSessionPath)) return;
+    const planned = paths.get(link.id);
+    if (!planned || sessionPathKey(planned) !== sessionPathKey(link.path)) {
+      throw new Error("会话有新增子代理，请刷新列表后重试");
+    }
+  };
+  for (const link of getLiveSubagentLinks(seenFiles)) check(link);
+
+  // 收尾期间新建的子代理可能已经结束并释放实例。目录范围与会话列表一致，另含非标准目标目录。
+  const root = join(getAgentDir(), "sessions");
+  const dirs = new Set([targetDir]);
+  if (existsSync(root)) {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (entry.isDirectory() || entry.isSymbolicLink()) dirs.add(join(root, entry.name));
+    }
+  }
+  for (const dir of dirs) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") continue;
+      throw error;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".jsonl")) continue;
+      const path = join(dir, name);
+      if (!seenFiles.has(sessionPathKey(path))) check(probeSubagentLink(path));
+    }
+  }
+}
+
+/** 停止任务和等待团队提交期间文件可能被替换，发布第一份文件之前重新核对整批。 */
+function assertDeletionPaths(paths: Map<string, string>, descendants: Map<string, SubagentLink>): void {
+  for (const [id, path] of paths) {
+    if (!existsSync(path)) continue;
+    const expected = descendants.get(id);
+    if (expected) {
+      const link = readSubagentLink(path);
+      if (link?.id === id && link.parentSessionId === expected.parentSessionId
+        && sessionPathKey(link.parentSessionPath) === sessionPathKey(expected.parentSessionPath)) continue;
+    } else if (readSessionHeader(path)?.id === id) continue;
+    throw new Error("会话文件已变化，请刷新列表后重试");
   }
 }
 
@@ -66,25 +172,41 @@ function adoptSelfAuthoredRewrite(
 }
 
 /** 停止并关闭单个存活会话（归档/删除前与普通会话 Stop 一致，先 abort 再 shutdown）。 */
-async function stopAndShutdownSession(sessionId: string): Promise<void> {
-  try {
-    await abortSubagent(sessionId);
-  } catch {
-    // 非子代理或已结束。
-  }
+async function stopAndShutdownSession(sessionId: string, expectedPath?: string): Promise<void> {
   const live = getRpcSession(sessionId);
-  if (!live) return;
-  if (live.isAlive() && live.isRunning()) {
+  if (expectedPath && live?.sessionFile && sessionPathKey(live.sessionFile) !== sessionPathKey(expectedPath)) {
+    throw new Error("运行中的会话与待删除文件路径不同，请刷新列表后重试");
+  }
+  // 子代理控制器还负责排队和 MCP 等待。普通会话必须先让 Stop 取消弹窗，
+  // 否则直接等待 SDK abort 可能卡在那个正等用户回答的工具里。
+  // 删除请求没有接收草稿的输入框。若停止失败，撤回的消息必须留在原会话可供移回。
+  const stop = stopSubagentForDeletion(sessionId, expectedPath)
+    ?? (live?.isAlive() && live.isRunning() ? live.send({ type: "abort", keepQueue: "recallOnly" }) : null);
+  if (stop) {
+    // 只给停止步骤设期限。超时后即使工具稍后返回，也不能继续关闭或移动文件。
+    const timeoutMs = resolveSessionShutdownDeadlineMs();
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await live.send({ type: "abort" });
+      const stopped = Promise.all([stop, live?.stopBashForDeletion?.()]);
+      await Promise.race([stopped, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("停止会话超时，请等任务停止后重试")), timeoutMs);
+      })]);
+      // 另一次 Stop 尚未结束时，重复的 abort 会直接返回。
+      if ((live?.isAlive() && live.isRunning()) || getLiveSubagentStatus(sessionId) !== undefined) {
+        throw new Error("会话仍在运行，请等任务停止后重试");
+      }
     } catch (error) {
-      console.warn("[pi-web] 归档/删除前中止会话失败，继续关闭:", {
-        sessionId,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      console.warn("[pi-web] 归档/删除前未能停止会话", { sessionId, timeoutMs, error });
+      throw error;
+    } finally {
+      clearTimeout(timer);
     }
   }
-  await live.shutdown();
+  if (live) {
+    // 快照和开始关闭之间不能 await，否则「移回」可能已经把同一批消息交给了输入框。
+    if (expectedPath && live.sessionFile) live.preserveQueueForDeletion();
+    await live.shutdown();
+  }
 }
 
 /** 发布文件操作前同时核对已注册实例与初始化任务；检查和文件操作之间不得 await。 */
@@ -93,7 +215,7 @@ function assertSessionStorageIdle(sessionIds: Iterable<string>, mode: SessionDel
   const action = mode === "archive" ? "归档" : "删除";
   for (const sessionId of sessionIds) {
     if (starting.has(sessionId)) throw new Error(`会话正在初始化，请稍后重试${action}`);
-    if (getRpcSession(sessionId)?.isAlive()) {
+    if (getRpcSession(sessionId)?.isAlive() || getLiveSubagentStatus(sessionId) !== undefined) {
       throw new Error(`会话在${action}期间被重新打开，请重试${action}`);
     }
   }
@@ -121,7 +243,12 @@ export async function deleteOrArchiveSession(
 
   let parentSessionPath: string | undefined;
   try {
-    parentSessionPath = readSessionHeader(filePath)?.parentSession;
+    const header = readSessionHeader(filePath);
+    if (header?.id !== id) {
+      invalidateSessionPathCache(id);
+      throw new Error("会话文件已变化，请刷新列表后重试");
+    }
+    parentSessionPath = header.parentSession;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
@@ -136,74 +263,13 @@ export async function deleteOrArchiveSession(
 
   const targetPathKey = sessionPathKey(filePath);
   const dir = dirname(filePath);
-  // Deleting a session also deletes every persisted or live subagent below it.
-  const sessions = mergeSessionLists(
-    await listAllSessions({ force: true }),
-    getRpcSessionInfos({ includeTransient: true }),
-  );
-  const childrenByParent = new Map<string, string[]>();
-  for (const session of sessions) {
-    if (session.relation?.kind !== "subagent") continue;
-    const children = childrenByParent.get(session.relation.parentSessionId) ?? [];
-    children.push(session.id);
-    childrenByParent.set(session.relation.parentSessionId, children);
-  }
-  const sessionPaths = new Map(sessions.map((session) => [session.id, session.path]));
-  try {
-    for (const file of readdirSync(dir).filter((name) => name.endsWith(".jsonl"))) {
-      const childPath = join(dir, file);
-      if (sessionPathKey(childPath) === targetPathKey) continue;
-      try {
-        const lines = readPrefixLines(childPath);
-        if (lines.length < 2) continue;
-        const header = JSON.parse(lines[0]) as { type?: string; id?: string };
-        if (header.type !== "session" || typeof header.id !== "string") continue;
-        const entries = lines.slice(1).flatMap((line) => {
-          if (!line.includes(SUBAGENT_META_TYPE)) return [];
-          try { return [JSON.parse(line) as SessionEntry]; } catch { return []; }
-        });
-        if (entries.length === 0) continue;
-        const subagent = readSubagentRun(entries, header.id, childPath);
-        if (!subagent) continue;
-        const children = childrenByParent.get(subagent.parentSessionId) ?? [];
-        children.push(header.id);
-        childrenByParent.set(subagent.parentSessionId, children);
-        sessionPaths.set(header.id, childPath);
-      } catch { /* skip malformed or concurrently removed sessions */ }
-    }
-  } catch { /* skip if dir unreadable */ }
-
-  const deletedSessionIds = new Set<string>([id]);
-  const pending = [id];
-  while (pending.length > 0) {
-    const parentId = pending.pop()!;
-    for (const childId of childrenByParent.get(parentId) ?? []) {
-      if (deletedSessionIds.has(childId)) continue;
-      deletedSessionIds.add(childId);
-      pending.push(childId);
-    }
-  }
-  const deletedPaths = new Map<string, string>([[id, filePath]]);
-  for (const deletedId of deletedSessionIds) {
-    const sessionPath = sessionPaths.get(deletedId);
-    if (sessionPath) deletedPaths.set(deletedId, sessionPath);
-  }
-  for (const deletedId of deletedSessionIds) {
-    if (deletedPaths.has(deletedId)) continue;
-    const runtimePath = getRpcSession(deletedId)?.sessionFile;
-    if (runtimePath) deletedPaths.set(deletedId, runtimePath);
-    else {
-      const resolvedPath = await resolveSessionPath(deletedId);
-      if (resolvedPath) deletedPaths.set(deletedId, resolvedPath);
-    }
-  }
+  const { paths: deletedPaths, descendants, seenFiles } = await collectDeletionPaths(id, filePath);
+  const deletedSessionIds = new Set(deletedPaths.keys());
   const deletedPathKeys = new Set([...deletedPaths.values()].map((path) => sessionPathKey(path)));
 
-  for (const deletedId of [...deletedSessionIds].reverse()) {
-    if (deletedId === id) continue;
-    await stopAndShutdownSession(deletedId);
+  for (const [deletedId, path] of [...deletedPaths].reverse()) {
+    await stopAndShutdownSession(deletedId, path);
   }
-  await stopAndShutdownSession(id);
 
   // 先收集实际移动的文件。团队状态提交失败时，按原路径恢复整个归档批次。
   let trashedName = "";
@@ -211,6 +277,8 @@ export async function deleteOrArchiveSession(
   const publishArchive = () => {
     // 包括尚未注册 wrapper 的启动任务，防止归档/删除后沿旧内存重建残缺文件。
     assertSessionStorageIdle(deletedSessionIds, mode);
+    assertNoNewSubagents(deletedPaths, seenFiles, dir);
+    assertDeletionPaths(deletedPaths, descendants);
     for (const [deletedId, deletedPath] of deletedPaths) {
       try {
         if (mode === "permanent") {
@@ -221,7 +289,8 @@ export async function deleteOrArchiveSession(
           if (deletedId === id) trashedName = name;
         }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        // 只有源文件已经消失才算处理完。回收站路径丢失同样可能报 ENOENT，这时必须回滚并保留队列。
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || existsSync(deletedPath)) throw error;
       }
     }
   };
@@ -248,6 +317,7 @@ export async function deleteOrArchiveSession(
     if (rollbackErrors.length > 0) throw new AggregateError([error, ...rollbackErrors], "归档失败且部分会话未能恢复，请检查回收站");
     throw error;
   }
+  for (const [deletedId, path] of deletedPaths) forgetDeletionQueue(deletedId, path);
   // 归档事务成功后才重挂普通分叉，失败重试不能提前改变它们的父会话。
   try {
     const files = readdirSync(dir).filter(
@@ -257,20 +327,20 @@ export async function deleteOrArchiveSession(
       const childPath = join(dir, file);
       if (deletedPathKeys.has(sessionPathKey(childPath))) continue;
       try {
-        const header = readSessionHeader(childPath);
+        const location = readSessionHeaderLocation(childPath);
+        if (!location) continue;
+        const { header, lineIndex } = location;
         const rewrittenEntries: unknown[] = [];
         if (
-          header &&
-          header.type === "session" &&
           header.parentSession &&
           sessionPathKey(header.parentSession) === targetPathKey
         ) {
           const content = readFileSync(childPath, "utf8");
           const lines = content.split("\n");
           header.parentSession = parentSessionPath;
-          lines[0] = JSON.stringify(header);
+          lines[lineIndex] = JSON.stringify(header);
           if (parentSessionPath && parentSessionId) {
-            for (let index = 1; index < lines.length; index += 1) {
+            for (let index = lineIndex + 1; index < lines.length; index += 1) {
               let entry: { type?: string; customType?: string; data?: unknown };
               try {
                 entry = JSON.parse(lines[index]);
@@ -305,6 +375,7 @@ export async function deleteOrArchiveSession(
     invalidateSessionManagerCache(deletedPath);
     deleteSessionContentIndex(deletedPath);
   }
+  invalidateSessionListCache();
   try {
     await removeSidebarPreferenceIds({ sessionIds: [...deletedSessionIds] });
   } catch (error) {
@@ -323,7 +394,6 @@ export async function deleteOrArchiveSession(
       }
     }
   }
-  invalidateSessionListCache();
   if (trashedName) queueTrashSessionTitle(trashedName);
   return {
     found: true,

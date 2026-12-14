@@ -94,6 +94,7 @@ import {
   invalidateSessionContext,
   peekSessionContextCache,
 } from "@/lib/session-load-client";
+import { withPageDeadline } from "@/lib/request-deadline";
 import { backfillFirstPage, mergeOlderPage, sameSessionView } from "@/lib/first-page-backfill";
 import { LatestContextLoader } from "@/lib/latest-context-loader";
 import { createIdleMessageReads, entriesAfter, mergeBranchTailEntryIds, type IdleMessageReadRequest } from "@/lib/idle-message-read";
@@ -143,29 +144,6 @@ function terminatePagination(current: HistoryPageState, sid: string): HistoryPag
   return current.sid === sid ? { ...current, loading: false, failed: false, hasMore: false } : current;
 }
 
-/**
- * 给单页请求加期限，同时跟随外层的取消信号（切换会话、分支导航）。
- *
- * 不用 `AbortSignal.any()` / `AbortSignal.timeout()`：它们分别要到 Safari 17.4 / 16.4 才有，
- * 更老的 Safari 会在发出请求前直接抛 TypeError —— 本来能翻的历史就再也翻不出来了。
- */
-function withPageDeadline(signal: AbortSignal, ms: number, onTimeout: () => void): { signal: AbortSignal; release: () => void } {
-  const controller = new AbortController();
-  const forward = () => controller.abort();
-  if (signal.aborted) forward();
-  else signal.addEventListener("abort", forward, { once: true });
-  const timer = setTimeout(() => {
-    onTimeout();
-    controller.abort();
-  }, ms);
-  return {
-    signal: controller.signal,
-    release: () => {
-      clearTimeout(timer);
-      signal.removeEventListener("abort", forward);
-    },
-  };
-}
 /** 大纲跳转的按需翻页：页更大、页数更宽，才能从当前页一路走到会话第一轮。 */
 const JUMP_PAGE_SIZE = 200;
 const MAX_JUMP_PAGES = 200;
@@ -1801,13 +1779,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     cancelHistoryBackfill();
     const earlyRuntimeController = includeState ? new AbortController() : null;
+    // 预读和首屏并行。等首屏完成才登记的话，快速切走时无法中止预读，
+    // 它随后会给已经卸载的会话重新打开事件流。
+    if (earlyRuntimeController) {
+      runtimeStateRequestRef.current?.abort();
+      runtimeStateRequestRef.current = earlyRuntimeController;
+    }
     // 队列代次：每次加载与每次取回都会推进它，旧的预读因此不会把已清空的队列写回来。
     queueStateGenerationRef.current += 1;
     // 预读也用统一读取坐标：加载自己推进了队列代次，坐标里记的就是这一代。
     const runtimeRead = beginRuntimeRead();
     const earlyRuntimePromise = earlyRuntimeController
       ? fetchRuntimeState(sid, earlyRuntimeController.signal).then((snapshot) => {
-          if (sessionIdRef.current === sid) {
+          if (sessionHookMountedRef.current && sessionIdRef.current === sid && !earlyRuntimeController.signal.aborted) {
             // 这一份只应用一次：加载结束时再应用一遍，会把期间到达的 compaction_start 盖回去。
             applyRuntimeSnapshot(runtimeRead, snapshot.state);
             // 服务端已有存活 runtime 时（热会话/运行中），不等 /context 返回即刻订阅 SSE，
@@ -2044,44 +2028,36 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         });
       }
 
-      if (!includeState) return { loaded: true, agentState: null, runtimeRead: null };
-      runtimeStateRequestRef.current?.abort();
-      const runtimeController = earlyRuntimeController ?? new AbortController();
-      runtimeStateRequestRef.current = runtimeController;
-      try {
-        const agentState = earlyRuntimePromise ? await earlyRuntimePromise : await fetchRuntimeState(sid, runtimeController.signal);
-        if (!agentState) return { loaded: true, agentState: null, runtimeRead };
-        if (sessionIdRef.current !== sid || runtimeStateRequestRef.current !== runtimeController) {
-          return { loaded: true, agentState: null, runtimeRead: null };
-        }
-        // 不再投影一遍：预读解析时已经应用过，加载期间到达的实时事件为最新。
-        return { loaded: true, agentState, runtimeRead };
-      } catch (error) {
-        if (!(error instanceof DOMException && error.name === "AbortError")) {
-          // 同上：失败不重置运行状态。
-          console.error("Failed to load session runtime state:", error);
-        }
-        return { loaded: true, agentState: null, runtimeRead };
-      } finally {
-        if (runtimeStateRequestRef.current === runtimeController) runtimeStateRequestRef.current = null;
+      if (!earlyRuntimeController) return { loaded: true, agentState: null, runtimeRead: null };
+      const agentState = await earlyRuntimePromise;
+      if (sessionIdRef.current !== sid || runtimeStateRequestRef.current !== earlyRuntimeController) {
+        return { loaded: true, agentState: null, runtimeRead: null };
       }
+      runtimeStateRequestRef.current = null;
+      // 预读在解析时已经应用，不能再覆盖加载期间到达的实时事件。
+      return { loaded: true, agentState, runtimeRead };
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return { loaded: false, agentState: null, runtimeRead: null };
       }
       if (sessionIdRef.current === sid) {
-        // 会话文件写入冲突已经重试过一次。屏幕上还有本会话内容时保留它并给提示，
-        // 一次短暂的写入竞争不该把整个聊天区替换成错误页；没有内容可保留才回退错误页。
+        // 短暂写入冲突或刷新超时不应盖住已经显示的会话。冷打开没有内容才显示重试页。
+        const timedOut = error instanceof DOMException && error.name === "TimeoutError";
         if (
-          isSessionExternalWriteError(error)
+          (timedOut || isSessionExternalWriteError(error))
           && messagesRef.current.length > 0
           && viewSnapshotRef.current.page.sid === sid
         ) {
-          addNotice({ type: "warning", message: "会话文件正在被写入，显示的是稍早的内容；写入结束后重新打开即可刷新" });
+          addNotice({
+            type: "warning",
+            message: timedOut
+              ? translateRef.current("chat.sessionRefreshTimeout")
+              : "会话文件正在被写入，显示的是稍早的内容；写入结束后重新打开即可刷新",
+          });
           setLoading(false);
           return { loaded: false, agentState: null, runtimeRead: null };
         }
-        setError(String(error));
+        setError(timedOut ? translateRef.current("chat.sessionLoadTimeout") : String(error));
         setLoading(false);
         // 每次错误都按本次结果更新：一次外部写入失败之后重试遇到普通 500 时，
         // 旧的 true 会让错误页继续误报「另一个程序写入了这个会话文件」。
@@ -2378,7 +2354,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (eventSourceRef.current === es && agentRunningRef.current) {
           eventSourceRef.current = null;
           setTimeout(() => {
-            if (agentRunningRef.current && sessionIdRef.current === sid) void connectEvents(sid);
+            if (sessionHookMountedRef.current && agentRunningRef.current && sessionIdRef.current === sid) void connectEvents(sid);
           }, 1000);
         }
       };
@@ -5620,6 +5596,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       backfillRequestRef.current.controller?.abort();
       backfillRequestRef.current.generation += 1;
+      detailsRequestRef.current.controller?.abort();
       detailsRequestRef.current = {
         generation: detailsRequestRef.current.generation + 1,
         controller: null,

@@ -45,7 +45,10 @@ function publishDirectoryRevision(sessions: SessionInfo[]): DirectoryRevision {
     && latest.sessions.length === sessions.length
     && latest.sessions.every((session, index) => (latest.fingerprints?.[index] ?? sessionFingerprint(session)) === fingerprints[index]);
   if (unchanged) return latest;
-  const revision = { version: (globalThis.__piSessionDirectoryVersion ?? 0) + 1, sessions, fingerprints };
+  // 旧标签页可能跨过服务重启。若每次从 1 开始，旧 since 会恰好命中新进程
+  // 的同号快照，客户端就收不到停机前后移除或新增的会话。
+  const version = Math.max(Date.now(), (globalThis.__piSessionDirectoryVersion ?? 0) + 1);
+  const revision = { version, sessions, fingerprints };
   globalThis.__piSessionDirectoryVersion = revision.version;
   revisions.push(revision);
   if (revisions.length > 4) revisions.splice(0, revisions.length - 4);

@@ -38,7 +38,7 @@ function goOnline() {
   globalThis.window.dispatchEvent(new Event("online"));
 }
 
-async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
+async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stallFull = false } = {}) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   // 首屏缓存是模块级的：同一进程里的用例必须从同一份空白状态开始。
   resetSessionContextCacheForTests();
@@ -49,12 +49,13 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
     entries: entries ?? [["e1", user("one")], ["e2", assistant("two")], ["e3", user("three")], ["e4", assistant("four")]],
     busy: false,
     online: true,
-    hold: new Set(),
+    hold: new Set(hold),
     held: [],
     failPrompt: false,
     // 页面离开太久时 runtime 已被回收：`/state` 说没有活着的 session，只有建连才会拉起。
     alive: true,
     failContext: false,
+    stallFull,
     reads: { full: 0, tail: 0, state: 0, details: 0 },
   };
   // 空会话没有末条记录：leaf 是 null，服务端返回的就是空分支。
@@ -121,6 +122,9 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
         return answer("tail", () => ({ context: context(slice, slice[0]?.[0] !== "e1"), leafId: leaf(), version: `r:${slice.map(([id]) => id).join(",")}` }));
       }
       server.reads.full++;
+      if (server.stallFull) {
+        return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+      }
       if (server.failContext) {
         return answer("full", () => new Response(JSON.stringify({ error: "context failed" }), { status: 500, headers: { "Content-Type": "application/json" } }));
       }
@@ -130,7 +134,7 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50 } = {}) {
     }
     if (url.pathname === "/api/sessions/A/state") {
       server.reads.state++;
-      return json({ alive: server.alive, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } });
+      return answer("state", () => ({ alive: server.alive, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } }));
     }
     if (url.pathname === "/api/agent/A" && init.body) {
       const command = JSON.parse(init.body);
@@ -255,6 +259,57 @@ test("整页读取失败时刷新不算重开：不重连，也不收回阅读�
     assert.deepEqual(env.texts(), ["three", "four"], "旧内容留着");
   } finally {
     env.server.failContext = false;
+    env.teardown();
+  }
+});
+
+test("首次打开超时显示重试入口，原地重试可以恢复会话", async () => {
+  const env = await setup({ stallFull: true });
+  try {
+    assert.equal(env.hook.result.loading, true);
+    mock.timers.tick(30_000);
+    await env.flush();
+    assert.equal(env.hook.result.loading, false);
+    assert.equal(env.hook.result.error, "chat.sessionLoadTimeout");
+    env.server.stallFull = false;
+    env.hook.result.handleRetryBlockedLoad();
+    await env.flush();
+    assert.equal(env.hook.result.error, null);
+    assert.deepEqual(env.texts(), ["three", "four"]);
+  } finally {
+    env.teardown();
+  }
+});
+test("整页刷新超时仍能看原消息，下一次刷新可以直接恢复", async () => {
+  const env = await setup();
+  try {
+    env.server.stallFull = true;
+    const refreshing = env.hook.result.refreshSession();
+    await env.flush();
+    mock.timers.tick(30_000);
+    await env.flush();
+    assert.equal(await refreshing, false);
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    assert.equal(env.hook.result.error, null);
+    assert.equal(env.hook.result.loading, false);
+    env.server.stallFull = false;
+    assert.equal(await env.hook.result.refreshSession(), true);
+    env.sources.at(-1).emit({ type: "connected", sessionId: "A", isStreaming: false });
+    await env.flush();
+  } finally {
+    env.teardown();
+  }
+});
+
+test("首屏和运行状态都还在路上时切走，旧状态返回不能重新订阅事件流", async () => {
+  const env = await setup({ hold: ["full", "state"] });
+  try {
+    assert.equal(env.sources.length, 0);
+    env.hook.unmount();
+    await env.release("state");
+    await env.release("full");
+    assert.equal(env.sources.length, 0);
+  } finally {
     env.teardown();
   }
 });

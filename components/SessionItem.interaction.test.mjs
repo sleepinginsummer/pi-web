@@ -13,7 +13,7 @@ Object.defineProperties(globalThis, {
   Node: { configurable: true, value: dom.window.Node },
 });
 
-const { cleanup, fireEvent, render, screen } = await import("@testing-library/react");
+const { act, cleanup, fireEvent, render, screen } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { SessionItem } = await jiti.import("./SessionItem.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
@@ -300,6 +300,48 @@ test("桌面右键会话行在指针处打开与 ⋯ 相同的菜单；宿主认
   } finally {
     window.removeEventListener(SESSION_ROW_CONTEXT_MENU_EVENT, claim);
   }
+});
+
+test("确认后显示处理状态，删除失败保留会话，重试归档成功后才通知移除", async (t) => {
+  const requests = [];
+  const deleted = [];
+  const errors = [];
+  t.mock.method(globalThis, "fetch", (url, init) => {
+    const { promise, resolve } = Promise.withResolvers();
+    requests.push({ url, method: init.method, resolve });
+    return promise;
+  });
+  render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+    session,
+    status: { isSelected: false },
+    mobile: { enabled: false, swipeOpen: false, onSwipeOpenChange() {} },
+    actions: { onClick: () => assert.fail("确认时不应打开会话"), onDeleted: (id) => deleted.push(id), onDeleteError: (message) => errors.push(message) },
+  })));
+  const choose = (name) => {
+    fireEvent.mouseEnter(document.querySelector("[data-session-row]"));
+    fireEvent.click(document.querySelector('[data-session-actions] button[aria-haspopup="menu"]'));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除" }));
+    fireEvent.click(screen.getByRole("button", { name }));
+  };
+  choose("删除");
+  assert.equal(requests.length, 0);
+  const confirm = screen.getByRole("button", { name: "确认删除" });
+  fireEvent.click(confirm);
+  fireEvent.click(confirm);
+  assert.match(screen.getByRole("status").textContent, /正在删除/);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, "DELETE");
+  assert.equal(requests[0].url, "/api/sessions/hover-session?mode=permanent");
+  await act(async () => requests[0].resolve(Response.json({ error: "任务尚未停止" }, { status: 409 })));
+  assert.deepEqual(deleted, []);
+  assert.match(errors[0], /任务尚未停止/);
+  assert.equal(screen.queryByRole("status"), null);
+  choose("归档");
+  fireEvent.click(screen.getByRole("button", { name: "确认归档" }));
+  assert.match(screen.getByRole("status").textContent, /正在归档/);
+  assert.equal(requests[1].url, "/api/sessions/hover-session");
+  await act(async () => requests[1].resolve(Response.json({ success: true })));
+  assert.deepEqual(deleted, [session.id]);
 });
 
 test("两端的标记卡片只显示时间，点击选色不打开会话", () => {

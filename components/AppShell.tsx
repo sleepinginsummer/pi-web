@@ -934,28 +934,33 @@ export function AppShell() {
     }
   };
 
+  // 归档可能在打开新标签、切换项目或另一条归档之后才返回。只移除目标，不写回旧标签数组。
+  const closeOverlayTab = useCallback((tabId: string) => {
+    setOverlayTabs((tabs) => tabs.some((tab) => tab.id === tabId) ? tabs.filter((tab) => tab.id !== tabId) : tabs);
+  }, []);
+
+  // 一批关闭合并提交后才决定焦点。用户已选中其他标签时不动它，也不重新打开已收起的面板。
+  useLayoutEffect(() => {
+    if (!activeOverlayTabId || overlayTabs.some((tab) => tab.id === activeOverlayTabId)) return;
+    const nextOverlayId = overlayTabs.at(-1)?.id ?? null;
+    setActiveOverlayTabId(nextOverlayId);
+    if (nextOverlayId || activeTerminalTabId) return;
+    const nextTerminalId = terminalTabs.at(-1)?.id;
+    if (nextTerminalId) {
+      setActiveTerminalTabId(nextTerminalId);
+      if (rightPanelOpen) activatePanelTab(nextTerminalId);
+    } else if (fileTabs.length === 0) {
+      closeFilePanel();
+    }
+  }, [activeOverlayTabId, overlayTabs, activeTerminalTabId, terminalTabs, fileTabs.length, rightPanelOpen, activatePanelTab, closeFilePanel]);
+
   const handleClosePanelTab = useCallback((tabId: string) => {
     if (terminalTabs.some((tab) => tab.id === tabId)) {
       setTerminalTabs((tabs) => tabs.map((tab) => tab.id === tabId && !tab.closing ? { ...tab, closing: "close" } : tab));
       return;
     }
     if (overlayTabs.some((tab) => tab.id === tabId)) {
-      const remainingOverlays = overlayTabs.filter((tab) => tab.id !== tabId);
-      setOverlayTabs(remainingOverlays);
-      if (activeOverlayTabId !== tabId) return;
-      const nextOverlay = remainingOverlays.at(-1);
-      if (nextOverlay) {
-        setActiveOverlayTabId(nextOverlay.id);
-      } else {
-        setActiveOverlayTabId(null);
-        const nextTerminalId = terminalTabs.at(-1)?.id ?? null;
-        if (nextTerminalId) {
-          setActiveTerminalTabId(nextTerminalId);
-          activatePanelTab(nextTerminalId);
-        } else if (fileTabs.length === 0) {
-          closeFilePanel();
-        }
-      }
+      closeOverlayTab(tabId);
       return;
     }
     const closingActiveFile = activeTerminalTabId === null && activeOverlayTabId === null && activeFileTabId === tabId;
@@ -972,7 +977,7 @@ export function AppShell() {
         openFilePanel();
       }
     }
-  }, [activatePanelTab, activeOverlayTabId, activeFileTabId, activeTerminalTabId, overlayTabs, closeFileTab, closeFilePanel, fileTabs, openFilePanel, terminalTabs]);
+  }, [activatePanelTab, activeOverlayTabId, activeFileTabId, activeTerminalTabId, overlayTabs, closeFileTab, closeOverlayTab, fileTabs, openFilePanel, terminalTabs]);
 
   const handleCloseAllFileTabs = useCallback(() => {
     const nextTerminalId = activeTerminalTabId ?? (activeOverlayTabId ? null : terminalTabs.at(-1)?.id ?? null);
@@ -988,8 +993,8 @@ export function AppShell() {
   // way a deleted session is left (the refreshed list shows whether its file remains).
   const handleSessionEnded = useCallback((sessionId: string) => {
     handleSessionDeleted(sessionId);
-    handleClosePanelTab(agentOverlayTabId(sessionId));
-  }, [handleSessionDeleted, handleClosePanelTab]);
+    closeOverlayTab(agentOverlayTabId(sessionId));
+  }, [handleSessionDeleted, closeOverlayTab]);
 
   // The Agents switcher's Delete on a side chat: its tab goes with it, and the
   // main chat showing it goes back to the parent, as the Main agent row does
@@ -998,15 +1003,16 @@ export function AppShell() {
     const result = await deleteSideChat(sessionId);
     if (result) return result.error;
     clearDraft(sessionId);
-    handleClosePanelTab(agentOverlayTabId(sessionId));
-    if (selectedSession?.id === sessionId) {
+    closeOverlayTab(agentOverlayTabId(sessionId));
+    // 请求可能等到用户切走后才返回，只在此刻仍选中这条侧聊时回到主会话。
+    if (isActiveSession(sessionId)) {
       handleSelectSession(root);
       setRefreshKey((key) => key + 1);
     } else {
       handleSessionDeleted(sessionId);
     }
     return null;
-  }, [handleClosePanelTab, handleSelectSession, handleSessionDeleted, selectedSession?.id]);
+  }, [closeOverlayTab, handleSelectSession, handleSessionDeleted, isActiveSession]);
 
   // Side tabs follow their main session (saved in this browser tab, restored on return or reload);
   // subagent tabs stay open within a project.

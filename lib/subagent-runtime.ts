@@ -46,6 +46,7 @@ import { resolveShellTools } from "./powershell-settings";
 import { isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
 import { SubagentQueue } from "./subagent-queue";
 import { isolateSessionEntryPersistence } from "./session-message-persistence";
+import { sessionPathKey } from "./session-path";
 import { attachRuntimeEntryStorage } from "./runtime-entry-storage";
 import { addWorktree, removeWorktree } from "./worktree";
 import { randomUUID } from "node:crypto";
@@ -84,6 +85,7 @@ export interface SubagentController {
   get(sessionId: string): Promise<SubagentRunInfo | null>;
   steer(sessionId: string, message: string): Promise<void>;
   abort(sessionId: string): Promise<void>;
+  stopForDeletion(sessionId: string, expectedPath?: string): Promise<void> | undefined;
   /** A turn in a child's own chat ended: settles the run a restart cut off, if that is what the file holds. */
   settleDirectTurn(sessionId: string, aborted: boolean): void;
 }
@@ -782,6 +784,12 @@ export function createSubagentController(
         ...(thinking ? { thinkingLevel: thinking as ThinkingLevel } : {}),
         ...subagentToolOptions({ tools: activeTools, allExtensionTools, mcp: mcpEnabled }),
       });
+      // 创建工作树和加载扩展都可能跨过父会话的删除。最后一次 await 后再核对，落盘与注册之间不让出执行权。
+      if (!parent.isAlive()) {
+        mcp?.mcpHost?.dispose();
+        inner.dispose();
+        throw new Error("Parent session is no longer available");
+      }
       persistChildSession(sessionManager);
       skillsBinding.setActiveToolsGetter(() => inner.getActiveToolNames());
       const childSession = dependencies.registerSession(inner, {
@@ -1240,6 +1248,21 @@ export function createSubagentController(
     await wrapper.inner.abort();
   }
 
+  function stopForDeletion(sessionId: string, expectedPath?: string): Promise<void> | undefined {
+    const stored = getSubagentRuns().get(sessionId);
+    if (!stored) return undefined;
+    if (expectedPath && sessionPathKey(stored.run.sessionPath) !== sessionPathKey(expectedPath)) {
+      throw new Error("运行中的子代理与待删除文件路径不同，请刷新列表后重试");
+    }
+    // 取消排队和中断 MCP 只发出信号。SDK 空闲时也可能仍在清理工作树，必须等同一轮的结果落盘。
+    const needsAbort = !stored.abortRequested && (
+      stored.run.status === "queued" || stored.mcpWait || dependencies.getSession(sessionId)?.isRunning()
+    );
+    return Promise.all([needsAbort ? abort(sessionId) : undefined, stored.completion]).then(() => {
+      // 写入异常也会让 completion 返回失败结果，但只有 recordResult 成功才会更新 stored.run。
+      if (!stored.run.completedAt) throw new Error("子代理结果未能写入，请检查会话文件后重试");
+    });
+  }
   function settleDirectTurn(sessionId: string, aborted: boolean): void {
     // A run in the map records its own result, and a settled run keeps its report.
     if (getSubagentRuns().has(sessionId)) return;
@@ -1265,6 +1288,7 @@ export function createSubagentController(
     get,
     steer,
     abort,
+    stopForDeletion,
     settleDirectTurn,
   };
 }
