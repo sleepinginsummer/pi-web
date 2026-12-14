@@ -72,7 +72,7 @@ test("桌面操作层与时间卡片并排且悬浮前后几何稳定", () => {
   assert.equal(slot.style.pointerEvents, "none");
   assert.ok(row.querySelector("[data-session-pin-marker]"));
 });
-test("运行状态位于卡片外侧且两端标题保持单行", () => {
+test("状态图标位于会话行最前面的空白处且两端标题保持单行", () => {
   for (const enabled of [false, true]) {
     const { unmount } = render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
       session: { ...session, name: "超长会话标题".repeat(12) },
@@ -81,11 +81,13 @@ test("运行状态位于卡片外侧且两端标题保持单行", () => {
       actions: { onClick() {} },
     })));
     const row = document.querySelector("[data-session-row]");
-    const status = document.querySelector("[data-session-run-status]");
-    assert.ok(status.querySelector(".session-running-indicator"));
-    assert.equal(row.contains(status), false, "状态不能挤占卡片内部布局");
-    assert.equal(row.querySelector("[data-session-meta] .session-running-indicator"), null);
+    const status = document.querySelector("[data-session-status]");
     const title = row.querySelector("[data-session-title]");
+    assert.ok(status.querySelector(".session-running-indicator"));
+    // 状态槽在卡片外侧那段空白里，不占行内布局，也在标题之前。
+    assert.equal(row.contains(status), false, "状态不能挤占卡片内部布局");
+    assert.ok(status.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING, "状态要排在标题前面");
+    assert.equal(row.querySelector("[data-session-meta] .session-running-indicator"), null, "右侧元数据不再重复显示运行状态");
     assert.equal(title.style.whiteSpace, "nowrap");
     assert.equal(title.style.textOverflow, "ellipsis");
     unmount();

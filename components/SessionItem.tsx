@@ -316,11 +316,10 @@ function formatScheduledTime(at: number): string {
 }
 
 /**
- * 同一位置只显示一个状态，优先级：等待输入 > agent 运行中 > 后台命令 > 未读 > 待触发定时任务 > 修改时间。
+ * 行首状态：同一位置只显示一个状态，优先级：等待输入 > agent 运行中 > 后台命令 > 未读 > 待触发定时任务。
  * agent 运行或等待输入时若还有后台命令，在图标角上加灰点。定时任务排在未读之后：它只是在等。
+ * 状态统一排在会话行最前面（模型图标之前），时间仍在行尾。
  */
-/** 运行状态单独渲染在行首（模型图标前面）：运行中、等在扩展对话框上的会话一眼能看到。
- * 它和下面的状态指示互斥，所以右侧那份不再重复判断运行。 */
 function SessionRunIndicator({ isRunning, isAwaitingInput, backgroundCommands }: {
   isRunning?: boolean;
   isAwaitingInput?: boolean;
@@ -331,23 +330,16 @@ function SessionRunIndicator({ isRunning, isAwaitingInput, backgroundCommands }:
   return null;
 }
 
-function SessionStatusIndicator({ modified, backgroundCommands, nextScheduledTaskAt, isUnread, compact = false }: {
-  modified: string;
-  /** 单行会话行：时间在右侧另显示，这里只出状态图标，没有状态时不占位。 */
-  compact?: boolean;
+/** 运行状态之外的状态图标：运行中由 SessionRunIndicator 占位，这里不重复渲染。 */
+function SessionStatusIndicator({ backgroundCommands, nextScheduledTaskAt, isUnread }: {
   backgroundCommands: number;
   nextScheduledTaskAt: number | null;
   isUnread?: boolean;
 }) {
-  const { locale } = useI18n();
   if (backgroundCommands > 0) return <BackgroundCommandSessionIndicator count={backgroundCommands} />;
   if (isUnread) return <UnreadSessionIndicator />;
-  if (nextScheduledTaskAt !== null) {
-    if (compact) return <ScheduledTaskSessionIndicator at={nextScheduledTaskAt} />;
-    return <><ScheduledTaskSessionIndicator at={nextScheduledTaskAt} /><span title={modified}>{formatRelativeTime(modified, locale)}</span></>;
-  }
-  if (compact) return null;
-  return <span title={modified}>{formatRelativeTime(modified, locale)}</span>;
+  if (nextScheduledTaskAt !== null) return <ScheduledTaskSessionIndicator at={nextScheduledTaskAt} />;
+  return null;
 }
 
 export function UnreadSessionIndicator() {
@@ -481,7 +473,7 @@ function SessionRowContent({ session, view, actions }: {
 }) {
   const { status, isMobile, hovered, menuAnchor, tree, project } = view;
   const menuOpen = menuAnchor !== null;
-  const { isSelected, isRunning, backgroundCommands = 0, nextScheduledTaskAt = null, isUnread, isPinned, isTopPinned, startingFirstMessage } = status;
+  const { isSelected, isUnread, isPinned, isTopPinned, startingFirstMessage } = status;
   const { depth, hasChildren, collapsed } = tree;
   const { onToggleCollapse, onMenuAnchorChange, onToggleTopPinned, onTogglePinned, onPickPinColor, onRename, onDelete } = actions;
   const pinColorStyle = SESSION_PIN_COLORS[status.pinColor ?? DEFAULT_SESSION_PIN_COLOR];
@@ -516,7 +508,6 @@ function SessionRowContent({ session, view, actions }: {
           ) : <span data-session-time title={session.modified} style={{ order: 3, flexShrink: 0, height: 18, boxSizing: "border-box", padding: "0 5px", textAlign: "right", marginLeft: 8, color: "var(--text-dim)", fontSize: 11, lineHeight: "18px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{formatShortRelativeTime(session.modified, locale)}</span>}
           <span data-session-title style={{ order: 0, flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{title}</span>
         <span data-session-meta style={{ order: 1, maxWidth: "35%", overflow: "hidden", color: "var(--text-dim)", fontSize: 10, whiteSpace: "nowrap", visibility: showActions ? "hidden" : "visible" }}>
-          {!isRunning && <SessionStatusIndicator modified={session.modified} backgroundCommands={backgroundCommands} nextScheduledTaskAt={nextScheduledTaskAt} isUnread={isUnread} compact />}
           {session.isWorktree && session.currentBranch && (
             <span style={{ display: "flex", alignItems: "center", gap: 3, color: "var(--accent)", minWidth: 0, overflow: "hidden" }}>
               <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></svg>
@@ -672,9 +663,11 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
 
   return (
     <div style={{ height: rowHeight, position: "relative" }}>
-      {/* 利用卡片左侧原有缩进，不挤动卡片、模型图标与标题；内层仍裁切左滑操作。 */}
-      <span data-session-run-status style={{ position: "absolute", left: -16, top: 0, height: rowHeight, width: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>
+      {/* 状态槽放在卡片左侧那段空白里：不挤动卡片内的模型图标与标题，深度缩进也不影响它的位置。
+          `left: -16` 是行容器到最前面空白区的偏移；内层仍裁切左滑操作。 */}
+      <span data-session-status style={{ position: "absolute", left: -16, top: 0, height: rowHeight, width: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>
         <SessionRunIndicator isRunning={isRunning} isAwaitingInput={isAwaitingInput} backgroundCommands={backgroundCommands ?? 0} />
+        {!isRunning && <SessionStatusIndicator backgroundCommands={backgroundCommands ?? 0} nextScheduledTaskAt={nextScheduledTaskAt ?? null} isUnread={isUnread} />}
       </span>
     <div draggable={!isMobile && !mutations.renaming} style={{ height: rowHeight, position: "relative", overflow: "hidden" }}>
       {isMobile && !mutations.confirmDelete && !mutations.renaming && <SessionSwipeActions open={swipeOpen} revealed={swipeOpen || swipe.dragging || swipe.offset !== 0} height={rowHeight} isPinned={isPinned} isTopPinned={isTopPinned} onToggleTopPinned={stopAndToggleTopPin} onTogglePinned={stopAndTogglePin} onRename={stopAndRename} onDelete={stopAndDelete} />}
