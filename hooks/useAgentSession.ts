@@ -74,6 +74,7 @@ import { isNestedToolExecutionEvent, isSystemMessageEvent, toolResultFromExecuti
 import { getToolExecutionProgress } from "@/lib/tool-execution-progress";
 import { CODEMODE_TOOL_NAME, getCodemodeProgress } from "@/lib/codemode-view";
 import { EVENT_STREAM_STALE_CHECK_MS, streamWatchdogVerdict } from "@/lib/stream-watchdog";
+import { watchMissingUi } from "@/lib/pending-ui-recovery";
 import { createShownNotices, extensionErrorMessage } from "@/lib/startup-issues";
 import type { BashResultLike, SessionThroughput } from "@/lib/pi-types";
 import { formatSessionSummary } from "@/lib/session-stats-format";
@@ -2452,6 +2453,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }, EVENT_STREAM_STALE_CHECK_MS);
     return () => clearInterval(timer);
   }, [repairEventStream]);
+
+  // 等待名单来自侧栏的同一次轮询。折叠、填写或提交中的问卷仍有实例，不能替它重新开始。
+  useEffect(() => watchMissingUi(
+    () => {
+      const sessionId = sessionIdRef.current;
+      if (!sessionId || endedSessionRef.current || eventStreamStartupFailureRef.current?.sessionId === sessionId
+        || askQuestionnaireRef.current || extensionDialogRef.current || extensionCustomUi) return null;
+      const source = eventSourceRef.current;
+      const connection = eventStreamConnectionRef.current;
+      return {
+        sessionId,
+        source,
+        connected: connection?.source === source && connection.settled && !connection.recovering,
+      };
+    },
+    (sid, signal) => sendAgentCommand(sid, { type: "replay_pending_ui" }, { signal }),
+    repairEventStream,
+  ), [extensionCustomUi, repairEventStream]);
 
   // The model and reasoning level a fresh composer's session started with, unless the user
   // picked others since `selectedModel` / `selectedThinkingLevel` were read.

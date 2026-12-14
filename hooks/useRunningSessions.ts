@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { noteRunningPoll } from "@/lib/page-debug";
+import { notifyAwaitingInput } from "@/lib/pending-ui-recovery";
 import { stabilizeStringSet } from "@/lib/stable-string-set";
 import type { SessionCompletionSummary } from "@/lib/session-completion-summaries";
 import type { SessionBackgroundActivity } from "@/lib/session-background-activity";
@@ -123,6 +124,7 @@ export function useRunningSessions() {
           data.subagentsActiveSessionIds ?? [],
           data.completionNotificationSuppressedSessionIds ?? [],
         );
+        notifyAwaitingInput(data.awaitingInputSessionIds ?? [], answeredAt);
         setBackgroundActivity((previous) => stabilizeBackgroundActivity(previous, data.backgroundActivity ?? []));
         const starting = data.startingSessions ?? [];
         // 内容不变时保持引用稳定，轮询不重渲染整棵侧栏。
