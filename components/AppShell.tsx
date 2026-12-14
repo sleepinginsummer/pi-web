@@ -446,11 +446,13 @@ export function AppShell() {
     completeInitialRestore,
     consumeCwdSyncSuppression,
     dispatchPending: dispatchPendingNewSession,
+    draftTopPinIntent,
     initialSessionRestored,
     markInitialRestorePending,
     isActiveSession,
     isNavigationActive,
     leaveWorkspace,
+    markInitialDraftTopPin,
     newSession: handleNewSession,
     newSessionCwd,
     notificationSessionLocateRequest,
@@ -473,13 +475,26 @@ export function AppShell() {
     resetSessionViews,
     onAutoTopPinSession: handleAutoTopPinSession,
   });
+  // 每份草稿的置顶意图是稳定对象：旧 ChatWindow 的完成回调捕获旧对象，
+  // 新开的同目录普通草稿捕获新对象，两边不会互相污染。
+  const handleSessionCreatedForNavigation = useCallback(
+    (session: SessionInfo, options?: { preserveDraft?: boolean }) => handleSessionCreated(session, options, draftTopPinIntent),
+    [draftTopPinIntent, handleSessionCreated],
+  );
+  const handleSessionCreatedInBackgroundForNavigation = useCallback(
+    (session: SessionInfo) => handleSessionCreatedInBackground(session, draftTopPinIntent),
+    [draftTopPinIntent, handleSessionCreatedInBackground],
+  );
   // 会话记忆只在挂载后读取，避免 SSR 和客户端首帧因 sessionStorage 不同而水合失败。
   useLayoutEffect(() => {
     const next = withTabOpen(initialNavigation, getTabOpen());
     if (next === initialNavigation) return;
     if (next.sessionId) markInitialRestorePending();
+    // 先记下置顶草稿的目录，再等 cwd 校验；校验 effect 即使来自首帧旧闭包，
+    // 也不会把刚恢复的置顶意图写成普通新建。
+    if (next.newSessionTopPin && next.requestedCwd) markInitialDraftTopPin(next.requestedCwd);
     setInitialNavigation(next);
-  }, [initialNavigation, markInitialRestorePending]);
+  }, [initialNavigation, markInitialDraftTopPin, markInitialRestorePending]);
 
   const sessionsWithSelection = useMemo(() => selectedSession
     ? [...sessionCatalog.filter((session) => session.id !== selectedSession.id), selectedSession]
@@ -647,7 +662,7 @@ export function AppShell() {
 
         // The sidebar will notify us when it adopts this cwd. Avoid remounting
         // the just-created empty chat during that initial synchronization.
-        beginInitialCwd(data.cwd);
+        beginInitialCwd(data.cwd, { topPinOnCreate: initialNavigation.newSessionTopPin === true });
         setInitialCwdStatus("ready");
         if (!new URLSearchParams(window.location.search).get("cwd")) {
           router.replace(`?cwd=${encodeURIComponent(data.cwd)}`, { scroll: false });
@@ -1453,8 +1468,8 @@ export function AppShell() {
                   onNewSessionCwdChange={updateDraftCwd}
                   onAgentEnd={handleAgentEnd}
                   onSessionEnded={handleSessionEnded}
-                  onSessionCreated={handleSessionCreated}
-                  onSessionCreatedInBackground={handleSessionCreatedInBackground}
+                  onSessionCreated={handleSessionCreatedForNavigation}
+                  onSessionCreatedInBackground={handleSessionCreatedInBackgroundForNavigation}
                   onSessionListRefresh={requestAgentSessionListRefresh}
                   onSessionForked={handleSessionForked}
                   onSideSession={handleSideSession}

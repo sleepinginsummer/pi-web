@@ -17,7 +17,7 @@ test("restores and persists the file explorer state", () => {
 
 test("折叠状态跟随多设备共享的侧栏偏好，不再单独写 localStorage", () => {
   assert.doesNotMatch(source, /loadCollapsedProjects|saveCollapsedProjects/);
-  assert.match(source, /const \{\s*sessionOrder,[\s\S]*?collapsedProjects,\s*collapsedTopPinnedProjects,\s*collapsedTeams,\s*setCollapsedGroups,/);
+  assert.match(source, /const \{\s*preferencesReady,\s*sessionOrder,[\s\S]*?collapsedProjects,\s*collapsedTopPinnedProjects,\s*collapsedTeams,\s*setCollapsedGroups,/);
 });
 
 test("点击项目文件夹只切换折叠状态，不切换工作区", () => {
@@ -148,19 +148,22 @@ test("导轨的定位按钮先切到会话所属视图，再交给树滚动", ()
   assert.match(source, /const handleLocateCurrentSession = useCallback/);
   assert.match(source, /sidebar\.locateCurrent/);
   assert.match(source, /if \(targetView !== railView\) setRailView\(targetView\)/);
-  assert.match(source, /setManualLocate\(\{ sessionId: target\.id, revision: Date\.now\(\) \}\)/);
+  assert.match(source, /setManualLocate\(\{ sessionId: selectedSessionId, revision: Date\.now\(\) \}\)/);
 });
 
-test("通知定位同样先切视图（视图互斥挂载）", () => {
-  assert.match(source, /const targetView: SidebarRailView = teamMemberSessionIds\.has\(targetSession\.id\)/);
+test("通知定位同样先切视图（视图互斥挂载），并等首份偏好再判顶部置顶", () => {
+  assert.match(source, /const targetView = resolveSessionLocateView\(\{/);
+  assert.match(source, /preferencesReady,\s*\}\);/);
+  assert.match(source, /if \(!targetView\) return;/);
   assert.match(source, /if \(targetView !== railView\) setRailView\(targetView\);/);
 });
 
 test("从置顶区新建会话时侧栏留在置顶：自动置顶在定位前就生效", () => {
   // 自动置顶要等会话建好后写进偏好，定位请求却和它在同一帧到达。按旧的置顶集合算会把
   // 新会话判成「项目」，侧栏于是从置顶跳到项目页（定位只处理一次，跳过去就停在那儿）。
-  assert.match(source, /const pendingTopPinSessionIds = useMemo\([\s\S]*?new Set\(autoTopPinSessionIds \?\? \[\]\)/);
-  assert.match(source, /const topPinnedIds = useMemo\([\s\S]*?\? topPinnedSectionIds[\s\S]*?: new Set\(\[\.\.\.topPinnedSectionIds, \.\.\.pendingTopPinSessionIds\]\)/);
+  assert.match(source, /if \(!preferencesReady \|\| !autoTopPinSessionIds\?\.length\) return;/);
+  assert.match(source, /new Set\(\[\.\.\.rawTopPinnedSessionIds, \.\.\.autoTopPinSessionIds\]\)/);
+  assert.match(source, /collectTopPinnedSessionIds\(visibleSessions, visibleTopPinnedSessionIdSet\)/);
   // 定位、会话归属和导轨角标共用这份置顶集合，避免角标亮到「项目」上却没有可点开的会话。
   assert.match(source, /: topPinnedIds\.has\(targetSession\.id\)/);
   assert.equal((source.match(/topPinnedSessionIds: topPinnedIds,/g) ?? []).length, 2);

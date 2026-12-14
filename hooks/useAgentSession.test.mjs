@@ -378,7 +378,7 @@ test("旧 SSE 连接和旧会话事件不能写入当前会话", () => {
   );
 });
 
-test("发送期间会话变化时拒绝提交并保留原输入", () => {
+test("发送只允许使用本次点击捕获的会话身份", () => {
   const sendSource = source.slice(
     source.indexOf("  const handleSend = useCallback"),
     source.indexOf("  const executeBash = useCallback"),
@@ -1259,7 +1259,9 @@ test("移回请求期间切换会话，图片恢复到原会话草稿而非新�
   const { Script } = await import("node:vm");
   const { createJiti } = await import("jiti");
   const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
-  const { queuedMessagesToDraft, prependChatDraft } = await jiti.import("../lib/queued-messages.ts");
+  const { queuedMessagesToDraft } = await jiti.import("../lib/queued-messages.ts");
+  const { setDraft, getDraft, clearDraft, restoreLateDraftSubmission, subscribeRecalledDraft } = await jiti.import("../lib/draft-store.ts");
+  setDraft("original", { value: "原草稿", images: [] });
   const ast = ts.createSourceFile("useAgentSession.ts", source, ts.ScriptTarget.Latest, true);
   function findRecall(node) {
     if (ts.isVariableDeclaration(node) && node.name.getText(ast) === "handleRecallQueue") return node.initializer.arguments[0];
@@ -1272,16 +1274,15 @@ test("移回请求期间切换会话，图片恢复到原会话草稿而非新�
   let resolve;
   const response = new Promise((r) => { resolve = r; });
   const sessionIdRef = { current: "original" };
-  let restored;
+  const notifications = [];
+  const unsubscribe = subscribeRecalledDraft("original", (draft) => notifications.push(draft));
   let inputCalls = 0;
   let cleared = false;
   const callback = script.runInNewContext({
     sessionIdRef, navigationKey: "original", isNavigationActive: () => active,
     opts: { chatInputRef: { current: { prependDraft() { inputCalls += 1; } } } },
     sendAgentCommand: () => response,
-    queuedMessagesToDraft, prependChatDraft,
-    getDraft: () => ({ value: "原草稿", images: [] }),
-    setDraft: (id, draft) => { restored = { id, draft }; },
+    queuedMessagesToDraft, restoreLateDraftSubmission,
     setQueuedMessages: () => { cleared = true; },
     addNotice() { assert.fail("不应报错"); }, console,
   });
@@ -1292,9 +1293,12 @@ test("移回请求期间切换会话，图片恢复到原会话草稿而非新�
   await pending;
   assert.equal(inputCalls, 0);
   assert.equal(cleared, false);
-  assert.equal(restored.id, "original");
-  assert.equal(restored.draft.value, "排队\n\n原草稿");
-  assert.equal(restored.draft.images[0].data, "dGVzdA==");
+  const restored = getDraft("original");
+  unsubscribe();
+  clearDraft("original");
+  assert.equal(restored.value, "排队\n\n原草稿");
+  assert.equal(restored.images[0].data, "dGVzdA==");
+  assert.deepEqual(notifications.map((draft) => draft.value), ["排队"]);
 });
 
 test("keeps the compaction control reachable while a turn is auto-compacting", () => {

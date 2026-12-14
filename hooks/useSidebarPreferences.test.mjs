@@ -202,3 +202,62 @@ for (const operation of ["unpin", "remove"]) {
     }
   });
 }
+
+test("首份偏好返回或明确失败后才放行依赖置顶集合的定位", async () => {
+  const { JSDOM } = await import("jsdom");
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost" });
+  const previousDescriptors = Object.fromEntries(
+    ["window", "document", "navigator", "fetch"].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+  );
+  Object.defineProperties(globalThis, {
+    window: { configurable: true, value: dom.window },
+    document: { configurable: true, value: dom.window.document },
+    navigator: { configurable: true, value: dom.window.navigator },
+  });
+  const { act, cleanup, renderHook } = await import("@testing-library/react");
+  try {
+    const { createJiti } = await import("jiti");
+    const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
+    const { useSidebarPreferences } = await jiti.import("./useSidebarPreferences.ts");
+    const { emptySidebarPreferences } = await jiti.import("../lib/sidebar-preference-state.ts");
+
+    let releaseFirst;
+    globalThis.fetch = async () => new Promise((resolve) => {
+      releaseFirst = () => resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          preferences: {
+            ...emptySidebarPreferences(),
+            revision: 1,
+            legacyMigrationCompleted: true,
+            topPinnedSessionIds: ["s1"],
+          },
+        }),
+      });
+    });
+    const success = renderHook(() => useSidebarPreferences([], true));
+    assert.equal(success.result.current.preferencesReady, false, "首份偏好返回前不能放行");
+
+    await act(async () => {});
+    assert.equal(typeof releaseFirst, "function");
+    await act(async () => { releaseFirst(); });
+    await act(async () => {});
+    assert.equal(success.result.current.preferencesReady, true);
+    assert.deepEqual(success.result.current.rawTopPinnedSessionIds, ["s1"]);
+    cleanup();
+
+    globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => ({ error: "boom" }) });
+    const failed = renderHook(() => useSidebarPreferences([], true));
+    await act(async () => {});
+    // 明确失败也放行，避免定位请求一直悬着；此时按当前空集合判定是刻意的降级。
+    assert.equal(failed.result.current.preferencesReady, true);
+  } finally {
+    cleanup();
+    dom.window.close();
+    for (const [key, descriptor] of Object.entries(previousDescriptors)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});

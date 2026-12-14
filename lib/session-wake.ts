@@ -16,7 +16,7 @@ import { invalidateSessionListCache, resolveSessionPath } from "./session-reader
 
 export type WakeDelivery = "followUp" | "steer";
 
-/** How long a wake waits for the turn to start before it counts as delivered. */
+/** How long a wake waits for the turn to start before returning with an unconfirmed delivery. */
 const DELIVERY_START_WAIT_MS = 2_000;
 
 export class SessionWakeError extends Error {
@@ -58,29 +58,56 @@ export interface WakeSessionInput {
    * 若等待初始化期间目标状态发生变化（例如成员被暂停或移出），抛错即可阻止投递。
    */
   beforeDeliver?: () => void;
+  /** 需要确认实际启动的调用方可订阅。只入队或等待超时时，不能据此清理恢复记录。 */
+  onUnconfirmed?: () => void;
   /** Called if the turn the wake started fails after the wake already resolved. */
   onLateError?: (error: unknown) => void;
 }
 
-/** Resolves once the turn started or the message was queued; throws SessionWakeError or the SDK's error. */
+// 同一会话可能同时收到重启恢复、定时任务和后台命令。串行到确认投递即可，不等待整轮结束。
+const wakeHost = globalThis as typeof globalThis & { __piWebWakeLocks?: Map<string, Promise<void>> };
+const wakeLocks = wakeHost.__piWebWakeLocks ??= new Map();
+
 export async function wakeSession(input: WakeSessionInput): Promise<void> {
   if (!existsSync(input.cwd)) throw new SessionWakeError(`the project directory ${input.cwd} no longer exists`);
   const session = await openSessionForDelivery(input.sessionId);
   await session.waitUntilReady();
-  if (!session.isAlive()) throw new SessionWakeError("the session closed before the message could be delivered");
-  input.beforeDeliver?.();
-  const delivery = session.inner.sendCustomMessage({
-    customType: input.customType,
-    content: input.content,
-    display: true,
-    details: input.details,
-  }, { deliverAs: input.delivery, triggerTurn: true });
-  // pi resolves only once the turn it started settles, which can take a long time.
-  // A failure surfaces quickly; after that the message counts as delivered.
-  const settled = await Promise.race([
-    delivery.then(() => "done" as const),
-    new Promise<"started">((resolve) => { setTimeout(() => resolve("started"), DELIVERY_START_WAIT_MS); }),
-  ]);
-  if (settled === "started") delivery.catch((error: unknown) => input.onLateError?.(error));
-  invalidateSessionListCache();
+  const previous = wakeLocks.get(input.sessionId);
+  const gate = Promise.withResolvers<void>();
+  wakeLocks.set(input.sessionId, gate.promise);
+  let unsubscribe: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (previous) await previous;
+    if (!session.isAlive()) throw new SessionWakeError("the session closed before delivery");
+    const started = Promise.withResolvers<"started">();
+    if (input.onUnconfirmed) {
+      unsubscribe = session.onEvent((event) => {
+        if (event.type === "agent_start") started.resolve("started");
+      });
+    }
+    input.beforeDeliver?.();
+    const delivery = session.inner.sendCustomMessage({
+      customType: input.customType,
+      content: input.content,
+      display: true,
+      details: input.details,
+    }, { deliverAs: input.delivery, triggerTurn: true });
+    // SDK 在排队时也会立刻返回。只有观察到 agent_start 才能确认已启动。
+    const outcome = await Promise.race([
+      delivery.then(() => "done" as const),
+      started.promise,
+      new Promise<"waiting">((resolve) => {
+        timer = setTimeout(() => resolve("waiting"), DELIVERY_START_WAIT_MS);
+      }),
+    ]);
+    invalidateSessionListCache();
+    if (outcome !== "done") delivery.catch((error: unknown) => input.onLateError?.(error));
+    if (outcome !== "started") input.onUnconfirmed?.();
+  } finally {
+    if (timer) clearTimeout(timer);
+    unsubscribe?.();
+    gate.resolve();
+    if (wakeLocks.get(input.sessionId) === gate.promise) wakeLocks.delete(input.sessionId);
+  }
 }

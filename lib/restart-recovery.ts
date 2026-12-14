@@ -10,10 +10,8 @@ import { RESTART_RECOVERY_MESSAGE_TYPE } from "./wake-message-types";
  *
  * 为什么需要落盘：wrapper 与运行状态都在内存里（`globalThis.__piSessions`），进程一死就没了，
  * 那个跑到一半的轮次也就无从得知。这里在轮次开始/结束时维护一份极小的 JSON（每个会话一条），
- * 启动时读出来，按「先认领再投递」逐条唤醒，崩溃或再重启都不会重复唤醒。
- *
- * 只恢复轮次，不恢复排队消息：排队的正文只存在内存里，重启后已经没了；
- * 而正在执行但未落盘的工具调用结果就靠唤醒消息里「先只读核对、别重做已完成的操作」来兜。
+ * 启动时固定候选，投递前复核原轮次。初始化期间保留记录，实际开始后由 agent_start 换成新轮次。
+ * 排队正文另存于 pending-message-store，重启后只供用户移回，不在这里自动重发。
  */
 
 export interface InterruptedRun {
@@ -120,11 +118,14 @@ function update(change: (next: Map<string, InterruptedRun>) => boolean, storePat
 export function markSessionRunStarted(input: { sessionId: string; cwd: string; sessionFile: string }): void {
   if (!input.sessionFile) return;
   update((next) => {
+    // 同一毫秒内可能接管旧轮次。身份不能相同，否则旧快照收尾时会删掉新标记。
+    const previous = Date.parse(next.get(input.sessionId)?.startedAt ?? "");
+    const now = Date.now();
     next.set(input.sessionId, {
       sessionId: input.sessionId,
       cwd: input.cwd,
       sessionFile: input.sessionFile,
-      startedAt: new Date().toISOString(),
+      startedAt: new Date(previous >= now ? previous + 1 : now).toISOString(),
     });
     return true;
   });
@@ -201,7 +202,21 @@ export function claimInterruptedRun(run: InterruptedRun, options: {
 }
 
 /**
- * 取走要恢复的标记：先删再投递，投递失败也不会在下次启动时重来。
+ * 只读核对：文件里仍是快照里的这一轮（`startedAt` 相同）才返回当前记录。
+ *
+ * 恢复会话要先打开 wrapper、等扩展初始化，这段异步等待可能很久；在此之前不能消费记录，
+ * 否则初始化超时或此时进程再次退出，这条未跑完的轮次就永久丢了。
+ */
+export function currentInterruptedRun(run: InterruptedRun, options: {
+  storePath?: string;
+} = {}): InterruptedRun | null {
+  const current = load(options.storePath ?? getInterruptedRunsPath()).get(run.sessionId);
+  return current && current.startedAt === run.startedAt ? current : null;
+}
+
+
+/**
+ * 批量取走标记，供关闭恢复时丢弃旧记录。正常启动不能在投递前消费。
  * 目录或会话文件已经消失、或标记过期的直接丢弃。
  */
 export function claimInterruptedRuns(options: {
@@ -243,9 +258,9 @@ export function restartRecoveryMessage(run: InterruptedRun): string {
  * 进程级「这个会话被用户按过 Stop」的次数。放在 `globalThis` 里：它必须跨 wrapper（恢复要在
  * 会话还没打开、或刚被重新打开时判断取消意图）和跨热更新都活着，而它只在一个进程内有意义。
  *
- * 为什么需要它：恢复的消息在认领时就把标记删了，用户随后按 Stop 只清标记、清不到已经认领走的那条；
- * 而 `wakeSession()` 还在异步等初始化，投递前只查 `isRunning()` 时它正好是空闲的——于是刚被取消的
- * 任务会被恢复消息重新启动。代次一变，这次待投递的恢复就作废。
+ * 为什么需要它：恢复的标记在初始化期间仍留在磁盘上，但 Stop 可能发生在 wrapper 尚未就绪、
+ * 清不到标记的时候；而 `wakeSession()` 还在异步等初始化，投递前只查 `isRunning()` 正好是空闲的——
+ * 于是刚被取消的任务会被恢复消息重新启动。代次一变，这次待投递的恢复就作废。
  */
 const stopCountKey = "__piWebSessionStopCounts";
 
@@ -267,16 +282,27 @@ export function sessionStopCount(sessionId: string): number {
 
 /**
  * 内部信号：初始化期间这个会话已经被用户自己启动了，恢复不再投递。
- * 它不算失败，也绝不能顺手清掉标记——那条记录现在归用户正在跑的这一轮。
+ * 它不算失败；只有 Stop/暂停这类明确取消才清理旧标记，被用户接管时新轮次的标记必须留着。
  */
 class RestartRecoverySkipped extends Error {
   readonly name = "RestartRecoverySkipped";
+
+  constructor(readonly reason: "superseded" | "running" | "stop" | "paused") {
+    super(`restart recovery skipped: ${reason}`);
+  }
 }
+
+// 快照和进程缓存共用同一个轮次对象，新轮次会换对象。投递结果不明时在本进程内继续
+// 占用这条记录，阻止重复唤醒。记录被替换或进程重启后不再生效。
+const recoveryHost = globalThis as typeof globalThis & { __piWebRecoveringRuns?: WeakSet<InterruptedRun> };
+const recoveringRuns = recoveryHost.__piWebRecoveringRuns ??= new WeakSet();
 
 export interface RestartRecoveryResult {
   recovered: number;
   failed: number;
   skipped: number;
+  /** 已调用投递、但两秒内没看到真实 agent_start；记录保留，等真实开始替换或下次启动再恢复。 */
+  pending?: number;
 }
 
 /** 单条恢复等待 30 分钟后记录告警；仍在运行的会话继续占用并发名额。 */
@@ -337,7 +363,7 @@ export async function recoverInterruptedSessionRuns(options: {
   /** 相邻恢复启动之间的全局间隔，错开四个 worker 的加载启动。 */
   gapMs?: number;
   /** 测试注入；默认懒加载 session-wake（避免与 rpc-manager 形成模块环）。 */
-  wake?: (input: Parameters<typeof import("./session-wake").wakeSession>[0]) => Promise<void>;
+  wake?: typeof import("./session-wake").wakeSession;
   /** 测试注入：查询会话是否还在跑（默认懒加载 rpc-manager 的 getRpcSession）。 */
   getSession?: (sessionId: string) => TurnStateSource | undefined;
   turnWaitTimeoutMs?: number;
@@ -353,6 +379,8 @@ export async function recoverInterruptedSessionRuns(options: {
     return result;
   }
   const limit = options.limit ?? MAX_RECOVERED_RUNS;
+  // 在首次异步等待之前保存快照，不能把当前进程刚启动的任务也当成中断的旧任务。
+  const candidates = snapshotInterruptedRuns({ storePath: options.storePath });
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   // 懒加载：rpc-manager 会导入本模块登记标记，静态导入会形成环。
   const [{ wakeSession }, { getRpcSession }, { findMembershipBySession }] = await Promise.all([
@@ -372,63 +400,94 @@ export async function recoverInterruptedSessionRuns(options: {
   const wake = options.wake ?? wakeSession;
   const getSession = options.getSession ?? ((sessionId: string) => getRpcSession(sessionId));
   const gapMs = options.gapMs ?? 1_500;
-  // 候选在启动时就固定下来；认领按轮次核对，不会消费本进程新登记的记录。
-  const candidates = snapshotInterruptedRuns({ storePath: options.storePath });
-  const recoverCandidate = async (candidate: InterruptedRun): Promise<void> => {
-    // 同一个会话可能已被用户打开并正在运行：跳过且保留新轮次的记录。
-    const live = getSession(candidate.sessionId);
-    if (live?.isAlive() && live.isRunning()) {
-      result.skipped += 1;
-      return;
-    }
-    // 只认领即将恢复的条目；等待名额的候选继续保留在磁盘中。
-    const run = claimInterruptedRun(candidate, { storePath: options.storePath });
-    if (!run) return;
-    if (isPausedTeamMember(run.sessionId)) {
-      result.skipped += 1;
-      return;
-    }
-    // Stop 可能发生在标记被认领后、扩展初始化完成前，投递时仍需核对代次。
-    const stopCountAtClaim = sessionStopCount(run.sessionId);
-    try {
-      await wake({
-        sessionId: run.sessionId,
-        cwd: run.cwd,
-        customType: RESTART_RECOVERY_MESSAGE_TYPE,
-        content: restartRecoveryMessage(run),
-        details: { startedAt: run.startedAt },
-        delivery: "followUp",
-        beforeDeliver: () => {
-          const current = getSession(run.sessionId);
-          if (current?.isAlive() && current.isRunning()) throw new RestartRecoverySkipped();
-          if (sessionStopCount(run.sessionId) !== stopCountAtClaim) throw new RestartRecoverySkipped();
-          if (isPausedTeamMember(run.sessionId)) throw new RestartRecoverySkipped();
-        },
-        onLateError: (error) => {
-          console.warn("[pi-web] 重启恢复的唤醒在回合开始后失败", { sessionId: run.sessionId, error });
-        },
-      });
-      result.recovered += 1;
-    } catch (error) {
-      if (error instanceof RestartRecoverySkipped) {
-        result.skipped += 1;
-        return;
-      }
-      result.failed += 1;
-      console.warn("[pi-web] 重启恢复失败", { sessionId: run.sessionId, error });
-      return;
-    }
-    const waitOptions = {
-      timeoutMs: options.turnWaitTimeoutMs,
-      pollMs: options.turnPollMs,
-      getSession,
-      sleep,
-    };
+  const storePath = options.storePath ?? getInterruptedRunsPath();
+  const describeError = (error: unknown): string => error instanceof Error ? error.message : String(error);
+  const waitOptions = {
+    timeoutMs: options.turnWaitTimeoutMs,
+    pollMs: options.turnPollMs,
+    getSession,
+    sleep,
+  };
+  const waitForRecoveredTurn = async (run: InterruptedRun): Promise<void> => {
     const wait = await waitForTurnEnd(run.sessionId, waitOptions);
     if (wait === "timeout") {
       // 超时不代表回合结束，直接腾出名额会让实际并发突破四个。只告警，继续等它停止。
       console.warn("[pi-web] 重启恢复的这一轮超过等待上限，继续占用恢复名额", { sessionId: run.sessionId });
       await waitForTurnEnd(run.sessionId, { ...waitOptions, timeoutMs: Number.POSITIVE_INFINITY });
+    }
+  };
+  const recoverCandidate = async (candidate: InterruptedRun): Promise<void> => {
+    const { sessionId, startedAt, cwd } = candidate;
+    const live = getSession(sessionId);
+    if (recoveringRuns.has(candidate) || (live?.isAlive() && live.isRunning())) {
+      result.skipped += 1;
+      return;
+    }
+    if (!currentInterruptedRun(candidate, { storePath })) return;
+    if (isPausedTeamMember(sessionId)) {
+      claimInterruptedRun(candidate, { storePath });
+      result.skipped += 1;
+      return;
+    }
+
+    recoveringRuns.add(candidate);
+    const stopCount = sessionStopCount(sessionId);
+    let attempted = false;
+    let unconfirmed = false;
+    try {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          await wake({
+            sessionId, cwd,
+            customType: RESTART_RECOVERY_MESSAGE_TYPE,
+            content: restartRecoveryMessage(candidate),
+            details: { startedAt },
+            delivery: "followUp",
+            beforeDeliver: () => {
+              // 初始化可能耗时很久。该钩子与 SDK 投递之间没有异步等待。
+              if (!currentInterruptedRun(candidate, { storePath })) throw new RestartRecoverySkipped("superseded");
+              if (sessionStopCount(sessionId) !== stopCount) throw new RestartRecoverySkipped("stop");
+              const current = getSession(sessionId);
+              if (current?.isAlive() && current.isRunning()) throw new RestartRecoverySkipped("running");
+              if (isPausedTeamMember(sessionId)) throw new RestartRecoverySkipped("paused");
+              attempted = true;
+            },
+            onUnconfirmed: () => { unconfirmed = true; },
+            onLateError: (error) => {
+              console.warn("[pi-web] 重启恢复投递后失败", { sessionId, startedAt, error: describeError(error) });
+            },
+          });
+          break;
+        } catch (error) {
+          if (error instanceof RestartRecoverySkipped) {
+            if (error.reason === "stop" || error.reason === "paused") claimInterruptedRun(candidate, { storePath });
+            result.skipped += 1;
+            console.info("[pi-web] 跳过重启恢复", { sessionId, startedAt, reason: error.reason });
+            return;
+          }
+          // 只重试尚未投递的临时失败。SDK 已接手时，即使抛错也不能断定没有执行。
+          const permanent = error instanceof Error && "permanent" in error && error.permanent === true;
+          const retry = !attempted && !permanent && attempt === 1;
+          console.warn("[pi-web] 重启恢复失败", {
+            sessionId, startedAt, attempt, attempted, retry, error: describeError(error),
+          });
+          if (retry) continue;
+          unconfirmed = attempted;
+          result.failed += 1;
+          return;
+        }
+      }
+      if (unconfirmed) {
+        result.pending = (result.pending ?? 0) + 1;
+        console.info("[pi-web] 重启恢复尚未确认启动，保留原轮次记录", { sessionId, startedAt });
+      } else {
+        // agent_start 通常已替换记录。只清原轮次，绝不动新标记。
+        claimInterruptedRun(candidate, { storePath });
+        result.recovered += 1;
+      }
+      await waitForRecoveredTurn(candidate);
+    } finally {
+      if (!unconfirmed) recoveringRuns.delete(candidate);
     }
   };
 

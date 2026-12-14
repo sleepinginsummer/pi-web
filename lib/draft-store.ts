@@ -1,5 +1,6 @@
 import type { UserMessage } from "./types";
 import { prependChatDraft } from "./queued-messages";
+import { prependSubmittedInput } from "./optimistic-input-submission";
 import {
   MAX_ATTACHED_IMAGES,
   isBase64ImageWithinLimits,
@@ -24,13 +25,11 @@ export interface ChatDraft {
 
 const drafts = new Map<string, ChatDraft>();
 
-const PARKED_NEW_SESSION_PREFIX = "parked-new:";
-/** AppShell's fresh composer key: `new:<draftId>:<cwd>`. */
 const NEW_SESSION_PREFIX = "new:";
 
-/** Where a fresh composer's draft waits once the page leaves it; the next fresh composer in that cwd takes it back. */
-export function parkedNewSessionDraftKey(cwd: string): string {
-  return `${PARKED_NEW_SESSION_PREFIX}${cwd}`;
+/** 新会话在侧栏出现前，输入框、草稿迁移和迟到的发送结果都按目录认领同一份草稿。 */
+export function freshDraftKey(cwd: string): string {
+  return `${NEW_SESSION_PREFIX}${cwd}`;
 }
 
 /**
@@ -133,9 +132,9 @@ const storeHolds = new Map<string, number>();
 let storeTimer: ReturnType<typeof setTimeout> | null = null;
 let flushListenersAdded = false;
 
-/** A fresh composer's keys hold a per-composer id; only a session id means the same draft after a reload. */
+/** 新会话草稿按目录暂存在页面中，只有正式会话 ID 对应的草稿才跨刷新保存。 */
 function isStoredDraftKey(key: string): boolean {
-  return !key.startsWith(NEW_SESSION_PREFIX) && !key.startsWith(PARKED_NEW_SESSION_PREFIX);
+  return !key.startsWith(NEW_SESSION_PREFIX);
 }
 
 function readStoredDraft(key: string): ChatDraft | null {
@@ -361,6 +360,26 @@ export function mergeRestoredSubmissionDraft(
     value: mergeRestoredSubmissionText(submittedText, currentText),
     images,
   };
+}
+
+/**
+ * 发送请求迟到失败时把整份提交并回草稿，并通知这个会话当前挂载的输入框。
+ * 不能只写存储：A→B→A 时旧请求返回前新输入框已读过草稿，只写存储会被它的下一次
+ * 编辑覆盖；通知只带这次失败的提交，输入框再把它并到当前文字、附件与引用之前。
+ */
+export function restoreLateDraftSubmission(key: string, submitted: ChatDraft): void {
+  const current = getDraft(key) ?? { value: "", images: [] };
+  const merged = prependSubmittedInput(
+    { ...submitted, draftKey: key, textAttachment: submitted.textAttachment ?? null },
+    { ...current, draftKey: key, textAttachment: current.textAttachment ?? null },
+  );
+  setDraft(key, {
+    value: merged.value,
+    images: merged.images,
+    textAttachment: merged.textAttachment ?? undefined,
+    references: merged.references,
+  });
+  notifyRecalledDraft(key, submitted);
 }
 
 export function restoreDraftSubmission(

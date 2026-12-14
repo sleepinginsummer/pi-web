@@ -59,8 +59,9 @@ import {
   hasPendingDraftRestore,
   markDraftRestorePending,
   notifyRecalledDraft,
-  parkedNewSessionDraftKey,
+  freshDraftKey,
   rekeyDraft,
+  restoreLateDraftSubmission,
   setDraft,
   subscribeDraftRestore,
   type ChatDraft,
@@ -239,9 +240,8 @@ type UnconfirmedSend = {
   sid: string;
   message: string;
   images?: AttachedImage[];
-  draftKey: string | undefined;
-  /** A fresh composer's: the cwd's parked draft, which the next fresh composer there takes back. */
-  parkedDraftKey: string | null;
+  /** 发送时输入框使用的键。新会话可能已有运行时 ID，但输入框仍按目录保存。 */
+  draftKey: string;
   /** The view's last saved entry when the prompt was sent: the prompt can only show up after it. */
   lastEntryIdAtSend: string | null;
   /** User messages with the same text the view already had after that entry (sent before, not saved yet when read). */
@@ -685,6 +685,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // before its request failed. Later ones clear the unconfirmed record itself.
   const landedPromptRunIdRef = useRef<number | null>(null);
   const unconfirmedSendRef = useRef<UnconfirmedSend | null>(null);
+  // 用户每次按 Stop 都推进一代：还在等 SSE 的提交必须在派发前重新核对，
+  // 否则 Stop 之后到达的 prompt 会替用户把消息发出去。
+  const stopEpochRef = useRef(0);
   const markPromptLanded = useCallback(() => {
     landedPromptRunIdRef.current = promptRunIdRef.current;
     if (unconfirmedSendRef.current?.runId === promptRunIdRef.current) unconfirmedSendRef.current = null;
@@ -2210,10 +2213,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!isNew || !newSessionCwd || !sid || newSessionPromotedRef.current) return;
     newSessionPromotedRef.current = true;
     const active = isNavigationActive(navigationKey);
-    if (fromStash && active) opts.chatInputRef?.current?.prepareDraftKeyChange(`new:${newSessionCwd}`);
+    if (fromStash && active) opts.chatInputRef?.current?.prepareDraftKeyChange(freshDraftKey(newSessionCwd));
     // 暂存库发送的是另一条消息，原输入需随新会话一起迁移。
     if (fromStash) {
-      const transfer = capturedTransfer === undefined ? captureDraftTransfer(`new:${newSessionCwd}`) : capturedTransfer;
+      const transfer = capturedTransfer === undefined ? captureDraftTransfer(freshDraftKey(newSessionCwd)) : capturedTransfer;
       transfer?.(sid);
     }
     const createdSession = {
@@ -2771,7 +2774,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       input.prependDraft(draft);
       return;
     }
-    if (draftKey) setDraft(draftKey, prependChatDraft(draft, getDraft(draftKey) ?? { value: "", images: [] }));
+    // 切走再切回会换一个输入框实例：只写存储不会通知当前实例，下一次编辑还会把这份
+    // 迟到恢复覆盖掉。通知复用取回草稿的链路，由当前输入框把正文与附件并进来。
+    if (draftKey) restoreLateDraftSubmission(draftKey, draft);
   }, [opts.chatInputRef]);
   const translateRef = useRef(opts.t);
   translateRef.current = opts.t;
@@ -2822,23 +2827,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       ? { type: "error", message: translate("chat.sendNotReceived") }
       : { type: "warning", message: translate("chat.sendUnconfirmed") });
   }, [addNotice, dropUnconfirmedBubble, navigationKey, restoreSubmission, translate]);
-  // The hook unmounts (a session switch) with a send still unconfirmed: nothing
-  // here will settle it, so its text goes back unless one of the run's events
-  // cleared the record. With the stream closed, a prompt that did arrive is
-  // given back too, without a notice. A fresh composer's goes to its cwd's
-  // parked draft: its session has no row and no draft of its own until a
-  // prompt reaches it (getRpcSessionInfos()). The cached view loses the bubble:
-  // coming back, a read of an unchanged file keeps that view, and a changed
-  // one replaces it with the prompt if it did arrive.
+  // 切走时连接已关，未确认的内容交回原输入框的草稿，不自动重发。
+  // 同时移除历史快照里的临时气泡，回来后只展示实际写入的历史。
   const releaseUnconfirmedSend = useCallback(() => {
     const pending = unconfirmedSendRef.current;
     unconfirmedSendRef.current = null;
     if (!pending) return;
-    if (pending.parkedDraftKey) {
-      restoreSubmission(pending.message, pending.images, pending.parkedDraftKey);
-    } else {
-      restoreSubmission(pending.message, pending.images, pending.draftKey);
-    }
+    restoreSubmission(pending.message, pending.images, pending.draftKey);
     dropUnconfirmedBubble(pending);
   }, [dropUnconfirmedBubble, restoreSubmission]);
   const releaseUnconfirmedSendRef = useRef(releaseUnconfirmedSend);
@@ -3941,7 +3936,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     if ((agentRunningRef.current && !isBashCommand) || bashRunningRef.current) return false;
     // 暂存库发送的不是输入框正文：捕获这一刻的草稿，确认后迁移，不能顺带清掉等待期间的新输入。
-    const capturedTransfer = fromStash && isNew && newSessionCwd ? captureDraftTransfer(`new:${newSessionCwd}`) : null;
+    const capturedTransfer = fromStash && isNew && newSessionCwd ? captureDraftTransfer(freshDraftKey(newSessionCwd)) : null;
+    // Stop 也能取消尚未完成建连、还没到达服务端的发送。
+    const stopEpochAtSend = stopEpochRef.current;
     liveMessageSeqRef.current += 1;
     setSubmissionError(null);
     const activeCwd = session?.cwd ?? newSessionCwd;
@@ -3966,6 +3963,23 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return false;
       }
     }
+    // 切走会主动关闭 SSE。只允许这次已明确点击的普通提交沿用原 sid，不重连、不重发。
+    const connectForSubmission = async (sid: string) => {
+      if (!isNavigationActive(navigationKey)) return;
+      try {
+        await ensureEventsConnected(sid);
+      } catch (error) {
+        if (isNavigationActive(navigationKey)
+          || !(error instanceof EventStreamConnectionError && error.status === "closed")) throw error;
+      }
+    };
+    // 最后一次等待（包括切模）结束后同步核对，Stop 和编辑分支不允许转为后台发送。
+    const assertCanSubmit = (sid: string) => {
+      if (stopEpochRef.current !== stopEpochAtSend) throw new Error("已停止，消息未发送");
+      if (isNavigationActive(navigationKey) ? sessionIdRef.current !== sid : editEntryId) {
+        throw new Error("会话已切换，消息未发送");
+      }
+    };
     const isSlashCommandPrompt = !images?.length && trimmedMessage.startsWith("/");
 
     if (isBashCommand) {
@@ -4049,13 +4063,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (isNavigationActive(navigationKey)) {
             sessionIdRef.current = sid;
             sentSessionId = sid;
-            try {
-              await ensureEventsConnected(sid);
-            } catch (error) {
-              // 切走会主动关闭这条 SSE；运行时身份已拿到，首发仍须交给服务端后台提交。
-              if (isNavigationActive(navigationKey)) throw error;
-            }
           }
+          await connectForSubmission(sid);
+          assertCanSubmit(sid);
           firstPromptRequestStarted = true;
           await submitNewSessionFirstPrompt({ cwd, sessionId: sid, message, images: piImages, shadowMindEnabled });
         } catch (error) {
@@ -4089,16 +4099,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         const sid = await ensureNewSession();
 
         if (sid) {
-          if (!isNavigationActive(navigationKey)) throw new Error("会话已切换，消息未发送");
           sentSessionId = sid;
           if (selectedModel) {
-            setPendingModel(selectedModel);
+            if (isNavigationActive(navigationKey)) setPendingModel(selectedModel);
             if (alreadyMaterialized) {
               await sendAgentCommand(sid, { type: "set_model", provider: selectedModel.provider, modelId: selectedModel.modelId });
             }
           }
-          await ensureEventsConnected(sid);
-          if (!isNavigationActive(navigationKey)) throw new Error("会话已切换，消息未发送");
+          await connectForSubmission(sid);
+          assertCanSubmit(sid);
           promptRequestStarted = true;
           const queuedAck = await sendAgentCommand<AgentSubmitAcknowledgement & { enabled?: boolean }>(sid, {
             type: "prompt",
@@ -4107,25 +4116,24 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           });
           if (fromStash && !queuedAck?.accepted && typeof queuedAck?.enabled !== "boolean") throw new Error(translate("chat.sendUnconfirmed"));
           if (queuedAck?.queued) dropOptimisticUserMessage();
-          try {
-            const runtimeState = await sendAgentCommand<AgentRuntimeState>(sid, { type: "get_state" });
-            if (runtimeState.model && isThinkingLevel(runtimeState.thinkingLevel)) {
-              void recordThinkingLevelPreference(runtimeState.model.id, runtimeState.thinkingLevel);
+          if (isNavigationActive(navigationKey)) {
+            try {
+              const runtimeState = await sendAgentCommand<AgentRuntimeState>(sid, { type: "get_state" });
+              if (runtimeState.model && isThinkingLevel(runtimeState.thinkingLevel)) {
+                void recordThinkingLevelPreference(runtimeState.model.id, runtimeState.thinkingLevel);
+              }
+            } catch (preferenceError) {
+              console.error("[pi-web] 获取思考强度实际值失败:", preferenceError);
             }
-          } catch (preferenceError) {
-            console.error("[pi-web] 获取思考强度实际值失败:", preferenceError);
           }
           promoteNewSession(1, message, fromStash, capturedTransfer);
         }
       } else if (session) {
         const sid = requestSessionId;
         if (!sid || sid !== session.id) throw new Error("会话已切换，消息未发送");
-        if (!isNavigationActive(navigationKey)) throw new Error("会话已切换，消息未发送");
         sentSessionId = sid;
-        await ensureEventsConnected(sid);
-        if (sessionIdRef.current !== sid || !isNavigationActive(navigationKey)) {
-          throw new Error("会话已切换，消息未发送");
-        }
+        await connectForSubmission(sid);
+        assertCanSubmit(sid);
         promptRequestStarted = true;
         const queuedAck = await sendAgentCommand<AgentSubmitAcknowledgement & { enabled?: boolean }>(sid, {
           type: "prompt",
@@ -4159,8 +4167,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             sid: sentSessionId,
             message,
             images,
-            draftKey: sentSessionId,
-            parkedDraftKey: isNew && newSessionCwd ? parkedNewSessionDraftKey(newSessionCwd) : null,
+            draftKey: isNew && newSessionCwd ? freshDraftKey(newSessionCwd) : sentSessionId,
             lastEntryIdAtSend,
             sameTextAfterSend,
             bubble: userMsg,
@@ -4253,7 +4260,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const draft = queuedMessagesToDraft(recalled);
     const hasDraft = draft.value.length > 0 || draft.images.length > 0;
     if (!isNavigationActive(navigationKey) || sessionIdRef.current !== sid || !opts.chatInputRef?.current) {
-      if (hasDraft) setDraft(sid, prependChatDraft(draft, getDraft(sid) ?? { value: "", images: [] }));
+      if (hasDraft) restoreLateDraftSubmission(sid, draft);
       return;
     }
     // 无 SSE 的会话也立即清除队列显示。
@@ -4262,6 +4269,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }, [opts.chatInputRef, isNavigationActive, navigationKey, updateQueuedMessages]);
 
   const handleAbort = useCallback(async () => {
+    stopEpochRef.current += 1;
     const sid = sessionIdRef.current;
     if (!sid) return;
     // Beside a run, Stop stops the run first, as Esc does in pi's TUI; the command next.
@@ -4837,6 +4845,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   ): Promise<boolean> => {
     if (!isNavigationActive(navigationKey)) return false;
     const sid = sessionIdRef.current;
+    const stopEpochAtSend = stopEpochRef.current;
     if (editEntryId) {
       addNotice({ type: "error", message: "历史消息编辑需要等待当前运行结束" });
       return false;
@@ -4861,11 +4870,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       ? { type: "prompt", message, streamingBehavior: mode, ...(piImages?.length ? { images: piImages } : {}) }
       : { type: mode === "steer" ? "steer" : "follow_up", message, ...(piImages?.length ? { images: piImages } : {}) };
     try {
-      if (!isNavigationActive(navigationKey)) return false;
+      // 检查 /shadow 会让出一次执行权。点击时已锁定原会话，切页不撤销这次提交，Stop 仍可取消。
+      if (stopEpochRef.current !== stopEpochAtSend) return false;
+      if (isNavigationActive(navigationKey) && sessionIdRef.current !== sid) return false;
       const acknowledgement = await sendAgentCommand<AgentSubmitAcknowledgement>(sid, command);
       if (!acknowledgement?.accepted) throw new Error("服务端未确认接收消息");
       // 命令可能已经开始跑（不进模型回合）：读一次状态，让「执行命令中：/…」立刻出现。
-      if (command.type === "prompt") void reconcileAgentState(sid, promptRunIdRef.current);
+      if (command.type === "prompt" && isNavigationActive(navigationKey)) void reconcileAgentState(sid, promptRunIdRef.current);
       return true;
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -4894,7 +4905,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // 移回请求期间切换会话，附件只能恢复到原会话草稿，不能插入新会话。
       if (!isNavigationActive(navigationKey) || sessionIdRef.current !== sid || !opts.chatInputRef?.current) {
         if (draft.value || draft.images.length > 0) {
-          setDraft(sid, prependChatDraft(draft, getDraft(sid) ?? { value: "", images: [] }));
+          restoreLateDraftSubmission(sid, draft);
         }
         return;
       }

@@ -15,12 +15,13 @@ import {
   notifyRecalledDraft,
   recallRevision,
   rekeyDraft as rekeyStoredDraft,
+  restoreLateDraftSubmission,
   setDraft,
   subscribeRecalledDraft,
   type ChatDraft,
   type ChatDraftImage,
 } from "@/lib/draft-store";
-import { prependChatDraft, type QueuedMessage } from "@/lib/queued-messages";
+import type { QueuedMessage } from "@/lib/queued-messages";
 import { applySlashSelection, findSlashQuery } from "@/lib/slash-command";
 import {
   MAX_ATTACHED_IMAGE_BYTES,
@@ -922,40 +923,64 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     });
   }, []);
 
-  /**
-   * 把一份取回/移回的草稿并到输入框前面：原有 blob 预览继续复用，移回的 base64 图片不经过
-   * 上传数量/大小过滤，避免静默丢失。
-   */
-  const prependDraft = useCallback((draft: ChatDraft) => {
-    const ta = textareaRef.current;
-    const restored = prependChatDraft(draft, {
-      value: ta ? ta.value : valueRef.current,
-      images: attachedImagesRef.current.map(imageToDraftImage),
-      textAttachment: textAttachmentRef.current ?? undefined,
+  // 移回队列、当前提交失败和旧实例的迟到回填都走同一次合并。两次回填可能早于
+  // React 更新 textarea，用同步更新的 ref 接住上一份正文和附件。
+  const restoreSubmittedInput = useCallback((submitted: OptimisticInputSnapshot<AttachedImage>) => {
+    const snapshot = prependSubmittedInput(submitted, {
+      value: valueRef.current,
+      images: attachedImagesRef.current,
+      textAttachment: textAttachmentRef.current,
+      references: attachedReferencesRef.current,
+      draftKey: draftKeyRef.current ?? null,
     });
-    const images = [...draft.images.map(draftImageToAttachedImage), ...attachedImagesRef.current];
-    valueRef.current = restored.value;
-    setValue(restored.value);
-    setAttachedImages(images);
+    const nextReferences = snapshot.references ?? [];
+    valueRef.current = snapshot.value;
+    textAttachmentRef.current = snapshot.textAttachment;
+    attachedReferencesRef.current = nextReferences;
+    setValue(snapshot.value);
+    setAttachedImages(snapshot.images);
+    setTextAttachment(snapshot.textAttachment);
+    setAttachedReferences(nextReferences);
     setAtQuery(null);
-    if (draftKeyRef.current) setDraft(draftKeyRef.current, restored);
+    if (snapshot.draftKey) {
+      setDraft(snapshot.draftKey, {
+        value: snapshot.value,
+        images: snapshot.images.map(imageToDraftImage),
+        textAttachment: snapshot.textAttachment ?? undefined,
+        references: nextReferences,
+      });
+    }
     requestAnimationFrame(() => {
       const textarea = textareaRef.current;
-      if (!textarea) return;
+      if (!textarea || (draftKeyRef.current ?? null) !== snapshot.draftKey || valueRef.current !== snapshot.value) return;
       textarea.focus();
-      textarea.setSelectionRange(restored.value.length, restored.value.length);
+      textarea.setSelectionRange(snapshot.value.length, snapshot.value.length);
       autoGrowTextarea(textarea);
       scrollTextareaCaretIntoView(textarea);
     });
   }, [setAttachedImages]);
 
+  const prependDraft = useCallback((draft: ChatDraft) => {
+    restoreSubmittedInput({
+      ...draft,
+      // 取回的是原来已接收的附件，不再套用单次上传的数量限制。
+      images: draft.images.map(draftImageToAttachedImage),
+      textAttachment: draft.textAttachment ?? null,
+      draftKey: draftKeyRef.current ?? null,
+    });
+  }, [restoreSubmittedInput]);
+
   /** 直接采用草稿存储里的内容（取回结果已经和投递前的输入框内容合并过）。 */
   const adoptStoredDraft = useCallback((key: string) => {
     const stored = getDraft(key);
     const images = draftImagesToAttachedImages(stored?.images);
+    const references = stored?.references ?? [];
     valueRef.current = stored?.value ?? "";
+    textAttachmentRef.current = stored?.textAttachment ?? null;
+    attachedReferencesRef.current = references;
     setValue(stored?.value ?? "");
     setTextAttachment(stored?.textAttachment ?? null);
+    setAttachedReferences(references);
     setAttachedImages((previous) => {
       previous.forEach(revokeImagePreview);
       return images;
@@ -970,10 +995,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     const firstMount = subscribedDraftKeyRef.current === null;
     subscribedDraftKeyRef.current = draftKey;
     if (firstMount && recallRevision(draftKey) !== initialRecallRevisionRef.current) {
-      const stored = getDraft(draftKey);
-      if (stored && (stored.value !== valueRef.current || stored.images.length !== attachedImagesRef.current.length)) {
-        adoptStoredDraft(draftKey);
-      }
+      // 版本变化只会来自这次挂载尚未收到的投递。直接接管完整草稿，附件和引用也可能单独改变。
+      if (getDraft(draftKey)) adoptStoredDraft(draftKey);
     }
     return subscribeRecalledDraft(draftKey, (draft) => {
       if (draftKeyRef.current !== draftKey) return;
@@ -1342,43 +1365,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }
 
   const canRestoreSubmittedInput = useCallback((snapshot: OptimisticInputSnapshot<AttachedImage>) => (
-    draftKeyRef.current === snapshot.draftKey
+    imageReaderMountedRef.current && (draftKeyRef.current ?? null) === snapshot.draftKey
   ), []);
 
-  const restoreSubmittedInput = useCallback((submitted: OptimisticInputSnapshot<AttachedImage>) => {
-    const snapshot = prependSubmittedInput(submitted, {
-      value: valueRef.current,
-      images: attachedImagesRef.current,
-      textAttachment: textAttachmentRef.current,
-      references: attachedReferencesRef.current,
-      draftKey: draftKeyRef.current ?? null,
-    });
-    const nextReferences = snapshot.references ?? [];
-    valueRef.current = snapshot.value;
-    textAttachmentRef.current = snapshot.textAttachment;
-    attachedReferencesRef.current = nextReferences;
-    setValue(snapshot.value);
-    setAttachedImages(snapshot.images);
-    setTextAttachment(snapshot.textAttachment);
-    setAttachedReferences(nextReferences);
-    setAtQuery(null);
-    if (snapshot.draftKey) {
-      setDraft(snapshot.draftKey, {
-        value: snapshot.value,
-        images: snapshot.images.map(imageToDraftImage),
-        textAttachment: snapshot.textAttachment ?? undefined,
-        references: nextReferences,
-      });
-    }
-    requestAnimationFrame(() => {
-      const textarea = textareaRef.current;
-      if (!textarea) return;
-      textarea.value = snapshot.value;
-      textarea.focus();
-      textarea.setSelectionRange(snapshot.value.length, snapshot.value.length);
-      resizeTextarea(true);
-    });
-  }, [resizeTextarea, setAttachedImages]);
 
   const releaseSubmittedImages = useCallback((images: AttachedImage[]) => {
     images.forEach(revokeImagePreview);
@@ -1389,19 +1378,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, []);
 
   const discardSubmittedInput = useCallback((snapshot: OptimisticInputSnapshot<AttachedImage>) => {
-    if (snapshot.draftKey && draftKeyRef.current !== snapshot.draftKey) {
-      const current = getDraft(snapshot.draftKey);
-      const restored = prependSubmittedInput({ ...snapshot, images: snapshot.images.map(imageToDraftImage) }, {
-        draftKey: snapshot.draftKey,
-        value: current?.value ?? "",
-        images: current?.images ?? [],
-        textAttachment: current?.textAttachment ?? null,
-        references: current?.references ?? [],
-      });
-      setDraft(snapshot.draftKey, {
-        ...restored,
-        textAttachment: restored.textAttachment ?? undefined,
-        references: restored.references,
+    // 这里只会收到卸载/切键后的迟到失败：写回原会话并通知当前挂载的输入框。
+    if (snapshot.draftKey) {
+      restoreLateDraftSubmission(snapshot.draftKey, {
+        value: snapshot.value,
+        images: snapshot.images.map(imageToDraftImage),
+        textAttachment: snapshot.textAttachment ?? undefined,
+        references: snapshot.references,
       });
     }
     releaseSubmittedImages(snapshot.images);

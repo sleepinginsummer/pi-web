@@ -24,6 +24,7 @@ import { LazyDirectoryPicker, LazyFileExplorer, LazyTeamSidebarSection, LazyTras
 import { PinnedSessionsSection, PROJECT_DRAG_TYPE, ProjectSection, type SessionTreeSharedProps } from "./ProjectSection";
 import { useReorderDrag } from "@/hooks/useReorderDrag";
 import { collectTopPinnedSessionIds } from "@/lib/session-tree";
+import { resolveSessionLocateView } from "@/lib/session-locate";
 import { SessionSearch } from "./SessionSearch";
 import { SidebarRail, type SidebarRailCounts, type SidebarRailView } from "./SidebarRail";
 import { buildRailCounts, nextInCycle, resolveSessionBucket, unreadSessionsForView } from "@/lib/sidebar-rail-counts";
@@ -279,6 +280,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   } = useSessionList({ refreshKey, onSessionsChange });
   const [sessionDeleteError, setSessionDeleteError] = useState<string | null>(null);
   const {
+    preferencesReady,
     sessionOrder,
     pinnedSessionIds: pinnedIds,
     rawTopPinnedSessionIds,
@@ -302,12 +304,13 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     removeProject,
   } = useSidebarNavigation(allSessions, !loading && !error);
   useEffect(() => {
-    if (!autoTopPinSessionIds || autoTopPinSessionIds.length === 0) return;
+    // 首次 GET 会替换乐观状态，等它结束再写偏好。等待期间下方的置顶树直接使用待置顶 ID。
+    if (!preferencesReady || !autoTopPinSessionIds?.length) return;
     for (const sessionId of autoTopPinSessionIds) {
       setSessionTopPinned(sessionId, true);
     }
     onConsumeAutoTopPinSessions?.(autoTopPinSessionIds);
-  }, [autoTopPinSessionIds, onConsumeAutoTopPinSessions, setSessionTopPinned]);
+  }, [autoTopPinSessionIds, onConsumeAutoTopPinSessions, preferencesReady, setSessionTopPinned]);
   const [selectedCwd, setSelectedCwd] = useState<string | null>(null);
   const { data: teamsData, refresh: loadTeams } = usePolledJson<{ teams: TeamSummary[] }>("/api/teams?summary=1", 5_000);
   const teams = useMemo(() => teamsData?.teams ?? [], [teamsData]);
@@ -717,33 +720,23 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   // 新建置顶会话在列表接口收录前也要归入置顶区，避免先闪到普通项目列表。
   const visibleTopPinnedSessionIds = useMemo(() => {
     const existing = new Set(visibleSessions.map((session) => session.id));
-    return rawTopPinnedSessionIds.filter((id) => existing.has(id));
-  }, [rawTopPinnedSessionIds, visibleSessions]);
+    // 创建和定位会在同一帧到达。待置顶的会话在偏好写入前就应进入置顶树。
+    const ids = autoTopPinSessionIds?.length
+      ? [...new Set([...rawTopPinnedSessionIds, ...autoTopPinSessionIds])]
+      : rawTopPinnedSessionIds;
+    return ids.filter((id) => existing.has(id));
+  }, [autoTopPinSessionIds, rawTopPinnedSessionIds, visibleSessions]);
   const visibleTopPinnedSessionIdSet = useMemo(
     () => new Set(visibleTopPinnedSessionIds),
     [visibleTopPinnedSessionIds],
   );
-  const topPinnedSectionIds = useMemo(
+  const topPinnedIds = useMemo(
     () => collectTopPinnedSessionIds(visibleSessions, visibleTopPinnedSessionIdSet),
     [visibleTopPinnedSessionIdSet, visibleSessions],
   );
-  // 自动置顶要等会话建好之后才写进侧栏偏好，而「定位到新会话」的请求和它在同一帧到达：
-  // 按还没更新的置顶集合算，这个会话会被当成普通项目会话，侧栏于是从置顶跳到项目页并
-  // 停在那儿（定位请求只处理一次）。所以归属判定、导轨角标和定位都把「这次注定要置顶、
-  // 偏好还没写完的会话」当作已经置顶。
-  const pendingTopPinSessionIds = useMemo(
-    () => new Set(autoTopPinSessionIds ?? []),
-    [autoTopPinSessionIds],
-  );
-  const topPinnedIds = useMemo(
-    () => (pendingTopPinSessionIds.size === 0
-      ? topPinnedSectionIds
-      : new Set([...topPinnedSectionIds, ...pendingTopPinSessionIds])),
-    [pendingTopPinSessionIds, topPinnedSectionIds],
-  );
   const topPinnedSessions = useMemo(
-    () => (topPinnedSectionIds.size > 0 ? visibleSessions.filter((session) => topPinnedSectionIds.has(session.id)) : []),
-    [topPinnedSectionIds, visibleSessions],
+    () => (topPinnedIds.size > 0 ? visibleSessions.filter((session) => topPinnedIds.has(session.id)) : []),
+    [topPinnedIds, visibleSessions],
   );
   const selectedProject = resolveSidebarProjectPath(visibleSessions, selectedCwd, {
     projectRoot: projectRootFor(selectedCwd),
@@ -883,27 +876,34 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   const effectiveLocateRequest = manualLocate ?? locateSessionRequest;
   const handledProjectLocateRevisionRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!locateSessionRequest || handledProjectLocateRevisionRef.current === locateSessionRequest.revision) return;
-    const targetSession = visibleSessions.find((session) => session.id === locateSessionRequest.sessionId);
+    if (!effectiveLocateRequest || handledProjectLocateRevisionRef.current === effectiveLocateRequest.revision) return;
+    const targetSession = visibleSessions.find((session) => session.id === effectiveLocateRequest.sessionId);
     if (!targetSession) return;
     // 视图是互斥挂载的：先把侧栏切到目标所属视图，否则目标会话树根本没渲染，滚动定位无从执行。
-    const targetView: SidebarRailView = teamMemberSessionIds.has(targetSession.id)
-      ? "teams"
-      : topPinnedIds.has(targetSession.id)
-        ? "pinned"
-        : "projects";
+    const targetView = resolveSessionLocateView({
+      topPinned: topPinnedIds.has(targetSession.id),
+      teamMember: teamMemberSessionIds.has(targetSession.id),
+      preferencesReady,
+    });
+    // 首份偏好未返回时还不知道它是不是顶部置顶：保持请求未处理，等偏好落地或明确失败后再判。
+    // 直接按空集合算会永久消费掉 revision，侧栏就停在项目页不回来了。
+    if (!targetView) return;
     if (targetView !== railView) setRailView(targetView);
-    const targetProject = sidebarProjectPath(targetSession);
-    const projectVisible = projectGroups.some((group) => samePortablePath(group.path, targetProject) || group.worktrees.some((path) => samePortablePath(path, targetProject)));
-    if (targetView !== "projects") {
-      // 置顶/团队视图由各自组件按 locateSessionRequest 展开并滚动，这里只负责切视图。
-      handledProjectLocateRevisionRef.current = locateSessionRequest.revision;
-      return;
+    if (targetView === "projects") {
+      const targetProject = sidebarProjectPath(targetSession);
+      const projectVisible = projectGroups.some((group) => samePortablePath(group.path, targetProject)
+        || group.worktrees.some((path) => samePortablePath(path, targetProject)));
+      if (!projectVisible) return;
+      openProject(targetProject);
+    } else if (targetView === "teams" && manualLocate) {
+      // 团队成员不在会话树里，手动定位要等视图挂载后直接滚到该行。
+      requestAnimationFrame(() => {
+        const row = listScrollRef.current?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(targetSession.id)}"]`);
+        row?.scrollIntoView({ block: "center", behavior: "auto" });
+      });
     }
-    if (!projectVisible) return;
-    handledProjectLocateRevisionRef.current = locateSessionRequest.revision;
-    openProject(targetProject);
-  }, [locateSessionRequest, openProject, projectGroups, topPinnedIds, teamMemberSessionIds, railView, visibleSessions]);
+    handledProjectLocateRevisionRef.current = effectiveLocateRequest.revision;
+  }, [effectiveLocateRequest, manualLocate, openProject, preferencesReady, projectGroups, topPinnedIds, teamMemberSessionIds, railView, visibleSessions]);
 
   // 双击导轨红点：在该视图的未读会话里依次打开下一个，到底回到第一个。
   // 游标按视图分开记，切换视图不会串到别人的序列上。
@@ -934,20 +934,9 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
 
   const handleLocateCurrentSession = useCallback(() => {
     if (!selectedSessionId) return;
-    const target = visibleSessions.find((session) => session.id === selectedSessionId);
-    if (!target) return;
-    const targetView: SidebarRailView = resolveMessageBucket(target.id);
-    if (targetView !== railView) setRailView(targetView);
-    if (targetView === "projects") openProject(sidebarProjectPath(target));
-    setManualLocate({ sessionId: target.id, revision: Date.now() });
-    if (targetView === "teams") {
-      // 团队视图的成员列表不参与树定位，挂载后直接滚到那一行。
-      requestAnimationFrame(() => {
-        const row = listScrollRef.current?.querySelector<HTMLElement>(`[data-session-id="${CSS.escape(target.id)}"]`);
-        row?.scrollIntoView({ block: "center", behavior: "auto" });
-      });
-    }
-  }, [selectedSessionId, visibleSessions, resolveMessageBucket, railView, openProject]);
+    // 和通知共用定位流程，首份偏好还在路上时也保留这次点击。
+    setManualLocate({ sessionId: selectedSessionId, revision: Date.now() });
+  }, [selectedSessionId]);
 
   const handleRemoveProject = useCallback(async () => {
     if (!projectPendingRemoval || projectRemovalBusy) return;
@@ -1241,7 +1230,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             const collapsed = collapsedProjects.has(projectIdentity);
             const projectSessions = sessionsForProject(visibleSessions, project);
             const unpinnedProjectSessions = projectSessions.filter((session) => (
-              !topPinnedSectionIds.has(session.id) && !teamMemberSessionIds.has(session.id)
+              !topPinnedIds.has(session.id) && !teamMemberSessionIds.has(session.id)
             ));
             const active = samePortablePath(project, selectedProject ?? "") || projectGroups.some((group) => samePortablePath(group.path, project) && group.worktrees.some((path) => samePortablePath(path, selectedProject ?? "")));
             const paths = [project, ...(projectGroups.find((group) => group.path === project)?.worktrees ?? [])];

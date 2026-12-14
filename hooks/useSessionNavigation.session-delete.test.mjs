@@ -19,6 +19,7 @@ function runSessionDeleted(captured, active) {
   const state = { selected: [], cwd: [], keyBumps: 0, replaced: null, refreshed: false };
   const context = vm.createContext({
     selectedSession: captured,
+    draftTopPinIntentRef: { current: { topPin: true, consumed: false } },
     selectedSessionRef: { current: active },
     activeSessionIdRef: { current: active?.id ?? null },
     invalidateWorkspaceRestore() {},
@@ -36,6 +37,7 @@ function runSessionDeleted(captured, active) {
   vm.runInContext(stripTypeScriptTypes(`${sessionDeletedBody()}
     sessionDeleted("gone-session");
   `), context);
+  state.topPin = context.draftTopPinIntentRef.current.topPin;
   return state;
 }
 
@@ -59,6 +61,7 @@ test("仍停留在被删除会话时回到该目录的空白新会话", () => {
   const session = { id: "gone-session", cwd: "/a" };
   const state = runSessionDeleted(session, session);
   assert.deepEqual(state.selected, [null]);
+  assert.equal(state.topPin, false, "删除后打开的是普通空白会话");
   assert.deepEqual(state.cwd, ["/a"]);
   assert.equal(state.keyBumps, 1);
   assert.equal(state.replaced, "/");

@@ -7,7 +7,10 @@ import type { QueuedMessage, QueuedMessages } from "./queued-messages";
  * 因而不会把已经 drain、但尚未广播 message_start 的消息错误地移回。
  * SDK 升级必须复核此边界；结构不兼容时在清空前报错，禁止静默丢附件。
  */
-export function readAgentMessageQueue(agent: object): QueuedMessages {
+export function readAgentMessageQueue(
+  agent: object,
+  observe?: (source: object, group: keyof QueuedMessages, row: QueuedMessage) => void,
+): QueuedMessages {
   const queues = agent as {
     steeringQueue?: { messages?: AgentMessage[] };
     followUpQueue?: { messages?: AgentMessage[] };
@@ -15,24 +18,33 @@ export function readAgentMessageQueue(agent: object): QueuedMessages {
   if (!Array.isArray(queues.steeringQueue?.messages) || !Array.isArray(queues.followUpQueue?.messages)) {
     throw new Error("Pi SDK 队列结构不兼容，无法安全读取或移回附件");
   }
-  const project = (messages: AgentMessage[]): QueuedMessage[] => messages.flatMap((message) => {
+  const project = (group: keyof QueuedMessages, messages: AgentMessage[]): QueuedMessage[] => messages.flatMap((message) => {
     if (message.role !== "user") return [];
     const content = typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content;
-    return [{
+    const row = {
       text: content.filter((block) => block.type === "text").map((block) => block.text).join("\n"),
       images: content.filter((block) => block.type === "image").map((block) => ({ data: block.data, mimeType: block.mimeType })),
-    }];
+    };
+    // SDK 批量出队后沿用同一消息对象。保留引用供落盘确认，不能按文字或时间戳猜是哪一条。
+    observe?.(message, group, row);
+    return [row];
   });
   return {
-    steering: project(queues.steeringQueue.messages),
-    followUp: project(queues.followUpQueue.messages),
+    steering: project("steering", queues.steeringQueue.messages),
+    followUp: project("followUp", queues.followUpQueue.messages),
   };
 }
 
 /** 同步读取再清空，中间不 await，确保移回的是清空时仍待处理的完整消息。 */
-export function recallAgentMessageQueue(session: { agent: object; clearQueue(): unknown }): QueuedMessages {
-  const queue = readAgentMessageQueue(session.agent);
+export function recallAgentMessageQueue(
+  session: { agent: object; clearQueue(): unknown },
+  onRecalled?: (source: object) => void,
+): QueuedMessages {
+  const recalled: object[] = [];
+  const queue = readAgentMessageQueue(session.agent, (source) => recalled.push(source));
   session.clearQueue();
+  // 只移除这次真正取回的对象，已经出队等待写入历史的消息不在其中。
+  if (onRecalled) recalled.forEach(onRecalled);
   return queue;
 }
 

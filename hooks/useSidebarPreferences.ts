@@ -28,6 +28,9 @@ import type { SessionInfo } from "@/lib/types";
 export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: boolean) {
   const [preferences, setPreferences] = useState<SidebarPreferences>(initialSidebarPreferences);
   const [initialized, setInitialized] = useState(false);
+  // 首份偏好（含旧偏好迁移）落地或明确失败之前，置顶集合还是空的：定位不能按它判定归属，
+  // 否则会把顶部置顶会话当成普通项目会话，并且永久消费掉这次定位请求。
+  const [preferencesReady, setPreferencesReady] = useState(false);
   const preferencesRef = useRef(preferences);
   const revisionRef = useRef(preferences.revision);
   const confirmedTopPinnedIdsRef = useRef(preferences.topPinnedSessionIds);
@@ -96,6 +99,9 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
         if (!cancelled) setInitialized(true);
       } catch (error) {
         if (!cancelled) console.error("初始化侧边栏偏好失败", error);
+      } finally {
+        // 失败也要放行：没有服务端偏好时按当前空集合定位，总比让定位请求一直悬着好。
+        if (!cancelled) setPreferencesReady(true);
       }
     };
     operationChainRef.current = operationChainRef.current.then(loadAndMigrate);
@@ -349,6 +355,7 @@ export function useSidebarPreferences(sessions: SessionInfo[], sessionsReady: bo
   }, [enqueue]);
 
   return {
+    preferencesReady,
     sessionOrder,
     pinnedSessionIds,
     topPinnedSessionIds,

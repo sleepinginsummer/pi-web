@@ -15,7 +15,9 @@ const ast = ts.createSourceFile("useAgentSession.ts", source, ts.ScriptTarget.La
 function findNode(name) {
   function visit(node) {
     if (ts.isClassDeclaration(node) && node.name?.text === name) return node;
-    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === name) return node.initializer.arguments[0];
+    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === name) {
+      return ts.isArrowFunction(node.initializer) ? node.initializer : node.initializer.arguments[0];
+    }
     return ts.forEachChild(node, visit);
   }
   const node = visit(ast);
@@ -101,6 +103,9 @@ for (const fromStash of [false, true]) for (const navigateAway of [false, true])
   Object.assign(env.context, {
     newSessionCwd: "/a", message: "first prompt", piImages: undefined, displayModel: null,
     fromStash, capturedTransfer,
+    editEntryId: null, stopEpochRef: { current: 0 }, stopEpochAtSend: 0,
+    connectForSubmission: compile("connectForSubmission", env.context),
+    assertCanSubmit: compile("assertCanSubmit", env.context),
     currentNewSessionSettings: () => ({ model: null, thinkingLevel: null, shadowMindEnabled: false, thinkingLevelExplicit: false }),
     currentNewSessionToolNames: () => ["read"], setPendingModel() {}, fastEnabled: false, displayModelFastAvailable: false,
     createNewSessionRuntime: async () => "a", onPendingNewSessionEvent: (_cwd, event) => events.push(event),

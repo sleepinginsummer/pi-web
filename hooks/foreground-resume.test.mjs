@@ -14,6 +14,7 @@ const { renderHook } = await import(pathToFileURL(shimPath).href);
 const { useAgentSession } = await jiti.import("./useAgentSession.ts");
 const { resetSessionContextCacheForTests } = await jiti.import("@/lib/session-load-client");
 const { resetSessionViewCacheForTests } = await jiti.import("@/lib/session-view-cache");
+const { clearDraft, getDraft, setDraft, subscribeRecalledDraft } = await jiti.import("@/lib/draft-store");
 
 const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
 globalThis.document = page;
@@ -38,7 +39,7 @@ function goOnline() {
   globalThis.window.dispatchEvent(new Event("online"));
 }
 
-async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stallFull = false } = {}) {
+async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stallFull = false, materialized = false } = {}) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   // 首屏缓存是模块级的：同一进程里的用例必须从同一份空白状态开始。
   resetSessionContextCacheForTests();
@@ -52,6 +53,8 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stal
     hold: new Set(hold),
     held: [],
     failPrompt: false,
+    failPromptNetwork: false,
+    prompts: [],
     // 页面离开太久时 runtime 已被回收：`/state` 说没有活着的 session，只有建连才会拉起。
     alive: true,
     failContext: false,
@@ -138,10 +141,14 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stal
     }
     if (url.pathname === "/api/agent/A" && init.body) {
       const command = JSON.parse(init.body);
-      if (command.type === "prompt") {
-        return answer("prompt", () => (server.failPrompt
-          ? new Response(JSON.stringify({ error: "prompt failed" }), { status: 500, headers: { "Content-Type": "application/json" } })
-          : { success: true, data: { accepted: true } }));
+      if (command.type === "prompt" || command.type === "steer" || command.type === "follow_up") {
+        server.prompts.push(command.message);
+        return answer("prompt", () => {
+          if (server.failPromptNetwork) throw new TypeError("Failed to fetch");
+          return server.failPrompt
+            ? new Response(JSON.stringify({ error: "prompt failed" }), { status: 500, headers: { "Content-Type": "application/json" } })
+            : { success: true, data: { accepted: true } };
+        });
       }
       return json({ success: true, data: null });
     }
@@ -149,7 +156,13 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stal
     if (url.pathname === "/api/agent/A") return json({ alive: server.alive, busy: server.busy, state: { isStreaming: server.busy, isPromptRunning: server.busy } });
     return json({ running: false, state: { isStreaming: false, isPromptRunning: false } });
   };
-  const hook = renderHook(useAgentSession, forkAgentHookOptions({ session: { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" }, newSessionCwd: null, newSessionDraftKey: null, t: (key) => key }));
+  let navigationActive = true;
+  const hook = renderHook(useAgentSession, forkAgentHookOptions({
+    session: materialized ? null : { id: "A", cwd: "/project", path: "/A.jsonl", name: "A" },
+    newSessionCwd: materialized ? "/project" : null, newSessionDraftKey: null, t: (key) => key,
+    ...(materialized ? { pendingNewSessionControl: { kind: "materialized", sessionId: "A" } } : {}),
+    isNavigationActive: () => navigationActive,
+  }));
   const flush = async () => { await settle(); hook.flush(); };
   await flush();
   for (const source of sources) if (source.readyState === 0) source.emit({ type: "connected", sessionId: "A", isStreaming: false });
@@ -171,7 +184,8 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stal
     mock.timers.reset();
     page.visibilityState = "visible";
   };
-  return { hook, server, sources, flush, texts, append, emit, release, teardown };
+  const deactivateNavigation = () => { navigationActive = false; };
+  return { hook, server, sources, flush, texts, append, emit, release, deactivateNavigation, teardown };
 }
 
 test("回到前台追加离开期间新增的一条扩展消息，不重读整页", async () => {
@@ -309,6 +323,93 @@ test("首屏和运行状态都还在路上时切走，旧状态返回不能重�
     await env.release("state");
     await env.release("full");
     assert.equal(env.sources.length, 0);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("已有会话等待建连时切走，仍用捕获的 sid 后台提交一次", async () => {
+  const env = await setup();
+  try {
+    // 让下一次发送重新建连：旧连接已经失效。
+    env.sources.at(-1).close();
+    const before = env.sources.length;
+    const sending = env.hook.result.handleSend("切走后仍要发送");
+    await env.flush();
+    assert.equal(env.sources.length, before + 1, "发送在等新连接");
+    assert.deepEqual(env.server.prompts, [], "建连确认前还不能提交");
+
+    env.deactivateNavigation();
+    env.hook.unmount();
+    await sending;
+    await env.flush();
+
+    assert.deepEqual(env.server.prompts, ["切走后仍要发送"], "用已捕获的会话身份后台提交一次");
+  } finally {
+    env.teardown();
+  }
+});
+
+for (const mode of ["steer", "followUp"]) {
+  test(`已点击${mode}后切走，仍只向原会话提交一次`, async () => {
+    const env = await setup();
+    try {
+      const sending = env.hook.result.handleQueuedSubmit("运行中排队", mode);
+      env.deactivateNavigation();
+      env.hook.unmount();
+      assert.equal(await sending, true);
+      assert.deepEqual(env.server.prompts, ["运行中排队"]);
+    } finally {
+      env.teardown();
+    }
+  });
+}
+test("点击排队后立即 Stop，仍在检查命令的消息不派发", async () => {
+  const env = await setup();
+  try {
+    const sending = env.hook.result.handleQueuedSubmit("这条不要发送", "steer");
+    await env.hook.result.handleAbort();
+    assert.equal(await sending, false);
+    assert.deepEqual(env.server.prompts, []);
+  } finally {
+    env.teardown();
+  }
+});
+test("等待建连时真实启动失败，即使已经切走也不后台补发", async () => {
+  const env = await setup();
+  try {
+    env.sources.at(-1).close();
+    const before = env.sources.length;
+    const sending = env.hook.result.handleSend("真实失败不能发送");
+    await env.flush();
+    assert.equal(env.sources.length, before + 1);
+
+    env.deactivateNavigation();
+    env.sources.at(-1).emit({ type: "startup_error", errorMessage: "真实建连失败", retryable: false });
+    assert.equal(await sending, false);
+    await env.flush();
+    assert.deepEqual(env.server.prompts, [], "启动失败不是切走造成的主动关闭");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("等待建连时按 Stop，切走也只回到草稿，不补发", async () => {
+  const env = await setup();
+  try {
+    env.sources.at(-1).close();
+    const before = env.sources.length;
+    const sending = env.hook.result.handleSend("Stop 后不能发送");
+    await env.flush();
+    assert.equal(env.sources.length, before + 1);
+
+    await env.hook.result.handleAbort();
+    await env.flush();
+    env.deactivateNavigation();
+    env.hook.unmount();
+    assert.equal(await sending, false);
+    await env.flush();
+    assert.deepEqual(env.server.prompts, [], "Stop 代次已经推进，不能用后台提交绕过");
   } finally {
     env.teardown();
   }
@@ -542,6 +643,56 @@ test("首屏补页期间落地的实时消息不会被补页的合并视图覆�
     assert.deepEqual(env.texts(), ["seven"], "实时消息还在，且只出现一次");
     assert.deepEqual(env.hook.result.entryIds, ["e7"]);
   } finally {
+    env.teardown();
+  }
+});
+
+for (const materialized of [false, true]) test(`${materialized ? "已初始化的新会话" : "已有会话"} A→B→A 后旧发送迟到失败，恢复草稿并通知当前挂载的输入框`, async () => {
+  const env = await setup({ materialized });
+  const key = materialized ? "new:/project" : "A";
+  try {
+    env.server.hold.add("prompt");
+    env.server.failPromptNetwork = true;
+    setDraft(key, {
+      value: "回到 A 后输入",
+      images: [{ data: "bmV3", mimeType: "image/png" }],
+      textAttachment: "新附件",
+      references: [{ id: "new-ref", title: "新引用" }],
+    });
+    const received = [];
+    const unsubscribe = subscribeRecalledDraft(key, (draft) => received.push(draft));
+
+    const sending = env.hook.result.handleSend("旧提交", [
+      { data: "b2xk", mimeType: "image/png", previewUrl: "blob:old" },
+    ]);
+    await env.flush();
+    assert.deepEqual(env.server.prompts, ["旧提交"]);
+
+    // 切走会让旧实例卸载；随后回到 A 的输入框已经读过上面的草稿。
+    env.deactivateNavigation();
+    env.hook.unmount();
+    await env.release("prompt");
+    assert.equal(await sending, true, "请求已发出，失败结果不确定时按未确认处理");
+    await env.flush();
+
+    if (materialized) assert.equal(getDraft("A"), null, "未列入侧栏的会话 ID 不能持有恢复的草稿");
+    const restored = getDraft(key);
+    assert.equal(restored.value, "旧提交\n\n回到 A 后输入", "迟到提交并回现有正文之前");
+    assert.deepEqual(restored.images, [
+      { data: "b2xk", mimeType: "image/png" },
+      { data: "bmV3", mimeType: "image/png" },
+    ]);
+    assert.equal(restored.textAttachment, "新附件", "现有 TXT 附件不被覆盖");
+    assert.deepEqual(restored.references, [{ id: "new-ref", title: "新引用" }]);
+    assert.equal(received.length, 1, "当前输入框收到一次迟到恢复");
+    assert.equal(received[0].value, "旧提交");
+    assert.equal(received[0].textAttachment, undefined, "只通知本次失败的提交，当前输入框自己合并");
+    assert.equal(env.server.prompts.length, 1, "不确定的提交绝不自动重发");
+    unsubscribe();
+  } finally {
+    env.server.hold.clear();
+    clearDraft(key);
+    clearDraft("A");
     env.teardown();
   }
 });

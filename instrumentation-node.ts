@@ -61,16 +61,27 @@ export async function registerNodeInstrumentation(): Promise<void> {
     });
 
   // 上一进程未结算的轮次只恢复一次，最多四个会话并发；启动间隔由恢复调度统一控制。
-  import("@/lib/restart-recovery")
-    .then(({ recoverInterruptedSessionRuns }) => recoverInterruptedSessionRuns())
-    .then((result) => {
-      if (result.recovered > 0 || result.failed > 0) {
-        console.info("[pi-web] 重启恢复", result);
-      }
-    })
-    .catch((error: unknown) => {
-      console.warn("[pi-web] restart recovery failed:", error instanceof Error ? error.message : error);
-    });
+  // 同一进程里 instrumentation 被重复登记时共用这一个启动任务，避免两轮恢复同时唤醒同一会话。
+  const restartRecoveryStartupKey = "__piWebRestartRecoveryStartup";
+  const restartRecoveryHost = globalThis as typeof globalThis & {
+    [restartRecoveryStartupKey]?: Promise<void>;
+  };
+  if (!restartRecoveryHost[restartRecoveryStartupKey]) {
+    const startup = import("@/lib/restart-recovery")
+      .then(({ recoverInterruptedSessionRuns }) => recoverInterruptedSessionRuns())
+      .then((result) => {
+        if (result.recovered > 0 || result.failed > 0 || (result.pending ?? 0) > 0) {
+          console.info("[pi-web] 重启恢复", result);
+        }
+      })
+      .catch((error: unknown) => {
+        console.warn("[pi-web] restart recovery failed:", error instanceof Error ? error.message : error);
+      })
+      .finally(() => {
+        delete restartRecoveryHost[restartRecoveryStartupKey];
+      });
+    restartRecoveryHost[restartRecoveryStartupKey] = startup;
+  }
 
   // Scheduled tasks must fire with no page open, including right after a
   // restart (overdue tasks catch up once). The routes and the extension call

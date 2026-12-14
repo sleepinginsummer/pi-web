@@ -16,7 +16,7 @@ import {
   type PendingNewSessionEvent,
 } from "@/lib/pending-new-session";
 import type { SessionInfo } from "@/lib/types";
-import { portablePathIdentity } from "@/lib/path-equality";
+import { samePortablePath } from "@/lib/path-equality";
 
 interface UseSessionNavigationOptions {
   initialSessionId: string | null;
@@ -46,10 +46,13 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
   const activeWorkspaceKeyRef = useRef<string | null>(null);
   const workspaceRestoreTokenRef = useRef(0);
   const suppressCwdBumpRef = useRef(false);
-  // 草稿级、已启动在途、已绑定 sessionId 三段隔离，防止并发普通新建清除正在创建的置顶意图。
-  const draftAutoTopPinCwdsRef = useRef<Set<string>>(new Set());
-  const inFlightAutoTopPinCwdsRef = useRef<Map<string, { restoreDraftOnFail: boolean }>>(new Map());
-  const autoTopPinSessionIdsRef = useRef<Set<string>>(new Set());
+  // 置顶创建意图是一份随草稿实例走的稳定对象：ChatWindow 的创建回调捕获它，
+  // 旧实例在后台完成时用的是自己那份，不会和同目录新开的普通草稿互相污染。
+  // consumed 只防同一份草稿重复上报，不进入任何按 cwd/会话累积的全局表。
+  const draftTopPinIntentRef = useRef<{ topPin: boolean; consumed: boolean }>({ topPin: false, consumed: false });
+  // 初始导航的置顶意图来自本标签页记忆，URL 本身不携带它。先用 layout effect 记下目录，
+  // beginInitialCwd 即使被首帧的旧闭包调用（options 还没带上 pin）也不会把它清掉。
+  const initialDraftTopPinCwdRef = useRef<string | null>(null);
 
   // 导航事件先同步推进代次，再等待 React 提交新界面。旧 ChatWindow 即使仍处于事件队列中，
   // 也会在真正提交消息前发现自己已经失效。
@@ -133,14 +136,10 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     applySessionSelection(session, isRestore);
   }, [applySessionSelection, invalidateNotificationNavigation, invalidateWorkspaceRestore]);
   const newSession = useCallback((_sessionId: string, cwd: string, options?: { topPinOnCreate?: boolean }) => {
-    const pathKey = portablePathIdentity(cwd);
-    if (options?.topPinOnCreate) {
-      draftAutoTopPinCwdsRef.current.add(pathKey);
-    } else {
-      draftAutoTopPinCwdsRef.current.delete(pathKey);
-      const inFlight = inFlightAutoTopPinCwdsRef.current.get(pathKey);
-      if (inFlight) inFlight.restoreDraftOnFail = false;
-    }
+    // 每份草稿拿一份新的意图对象；旧 ChatWindow 的异步回调仍捕获旧对象。
+    draftTopPinIntentRef.current = { topPin: Boolean(options?.topPinOnCreate), consumed: false };
+    // 上一个会话的定位可能还在等偏好，不能让迟到的定位把新草稿带离置顶区。
+    setNotificationSessionLocateRequest(null);
     invalidateWorkspaceRestore();
     invalidateNotificationNavigation();
     activeSessionIdRef.current = null;
@@ -150,7 +149,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
       mirrorPendingNewSessionControl(cwd, DEFAULT_PENDING_NEW_SESSION_CONTROL);
     }
     setNewSessionCwd(cwd);
-    setTabOpenNewSession(cwd);
+    setTabOpenNewSession(cwd, undefined, { topPinOnCreate: Boolean(options?.topPinOnCreate) });
     bumpSessionKey();
     resetSessionViews();
     if (isMobile) onMobileSelect();
@@ -160,15 +159,12 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
   }, [bumpSessionKey, invalidateNotificationNavigation, invalidateWorkspaceRestore, isMobile, onMobileSelect, pendingNewSessions, resetSessionViews]);
 
-  const consumeAutoTopPin = useCallback((session: SessionInfo) => {
-    const pathKey = portablePathIdentity(session.cwd);
-    const shouldPin = autoTopPinSessionIdsRef.current.delete(session.id)
-      || inFlightAutoTopPinCwdsRef.current.delete(pathKey)
-      || draftAutoTopPinCwdsRef.current.delete(pathKey);
-    if (!shouldPin) return;
+  const consumeAutoTopPin = useCallback((session: SessionInfo, intent = draftTopPinIntentRef.current) => {
+    if (!intent.topPin || intent.consumed) return;
+    intent.consumed = true;
     onAutoTopPinSession?.(session.id);
   }, [onAutoTopPinSession]);
-  const sessionCreated = useCallback((session: SessionInfo, options?: { preserveDraft?: boolean }) => {
+  const sessionCreated = useCallback((session: SessionInfo, options?: { preserveDraft?: boolean }, intent = draftTopPinIntentRef.current) => {
     invalidateWorkspaceRestore();
     invalidateNotificationNavigation();
     activeSessionIdRef.current = session.id;
@@ -183,7 +179,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
       return next;
     });
     clearPendingNewSessionControl(session.cwd);
-    consumeAutoTopPin(session);
+    consumeAutoTopPin(session, intent);
     setSelectedSession(session);
     requestSidebarLocate(session.id);
     setTabOpenSession(session.id);
@@ -193,7 +189,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
   }, [consumeAutoTopPin, hydrateSelectedSession, invalidateNotificationNavigation, invalidateWorkspaceRestore, onRefresh, requestSidebarLocate]);
 
   /** 发送途中用户已切走：只收尾和刷新侧栏；如果又回到了这个目录的新会话页，才进入该会话。 */
-  const sessionCreatedInBackground = useCallback((session: SessionInfo) => {
+  const sessionCreatedInBackground = useCallback((session: SessionInfo, intent = draftTopPinIntentRef.current) => {
     releaseNewSessionMaterialization(session.cwd);
     setPendingNewSessions((current) => {
       if (!current.has(session.cwd)) return current;
@@ -202,9 +198,11 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
       return next;
     });
     clearPendingNewSessionControl(session.cwd);
-    consumeAutoTopPin(session);
+    consumeAutoTopPin(session, intent);
     onRefresh();
     if (newSessionCwdRef.current !== session.cwd || activeSessionIdRef.current !== null) return;
+    // 同一目录也可以从不同入口重新新建。旧回执只完成自己的置顶，不能切走新选的视图。
+    if (intent.topPin !== draftTopPinIntentRef.current.topPin) return;
     invalidateWorkspaceRestore();
     invalidateNotificationNavigation();
     applySessionSelection(session);
@@ -242,6 +240,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     if (active?.id !== sessionId) return;
     activeSessionIdRef.current = null;
     setSelectedSession(null);
+    draftTopPinIntentRef.current = { topPin: false, consumed: false };
     setNewSessionCwd(active.cwd ?? null);
     if (active.cwd) setTabOpenNewSession(active.cwd);
     bumpSessionKey();
@@ -254,37 +253,26 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     // 等着，它读不到 state；而 state 的提交时机不确定，切模任务结算与它同在一个微任务链里，
     // 按 state 归约可能接在还没提交的上一份后面。镜像同步推进，两边读到的是同一份。
     const previous = latestPendingNewSessionControl(cwd) ?? DEFAULT_PENDING_NEW_SESSION_CONTROL;
-    const pathKey = portablePathIdentity(cwd);
-    if (event.type === "START") {
-      if (draftAutoTopPinCwdsRef.current.delete(pathKey)) {
-        inFlightAutoTopPinCwdsRef.current.set(pathKey, { restoreDraftOnFail: true });
-      }
-    } else if (event.type === "RUNTIME_CREATED") {
-      if (inFlightAutoTopPinCwdsRef.current.delete(pathKey) || draftAutoTopPinCwdsRef.current.delete(pathKey)) {
-        autoTopPinSessionIdsRef.current.add(event.sessionId);
-      }
-    } else if (event.type === "REQUEST_FAIL") {
-      const inFlight = inFlightAutoTopPinCwdsRef.current.get(pathKey);
-      if (inFlight) {
-        inFlightAutoTopPinCwdsRef.current.delete(pathKey);
-        if (inFlight.restoreDraftOnFail) draftAutoTopPinCwdsRef.current.add(pathKey);
-      }
-    } else if (event.type === "DISCARD") {
-      inFlightAutoTopPinCwdsRef.current.delete(pathKey);
-      if ("sessionId" in previous) autoTopPinSessionIdsRef.current.delete(previous.sessionId);
-    }
     const control = reducePendingNewSession(previous, event);
     mirrorPendingNewSessionControl(cwd, control);
     if (control === previous) return;
     setPendingNewSessions((current) => new Map(current).set(cwd, control));
   }, []);
 
-  const beginInitialCwd = useCallback((cwd: string) => {
+  const markInitialDraftTopPin = useCallback((cwd: string) => {
+    initialDraftTopPinCwdRef.current = cwd;
+    draftTopPinIntentRef.current = { topPin: true, consumed: false };
+  }, []);
+  const beginInitialCwd = useCallback((cwd: string, options?: { topPinOnCreate?: boolean }) => {
     invalidateWorkspaceRestore();
     invalidateNotificationNavigation();
     suppressCwdBumpRef.current = true;
+    const markedInitialCwd = initialDraftTopPinCwdRef.current;
+    const topPinOnCreate = Boolean(options?.topPinOnCreate)
+      || Boolean(markedInitialCwd && samePortablePath(markedInitialCwd, cwd));
+    draftTopPinIntentRef.current = { topPin: topPinOnCreate, consumed: false };
     setNewSessionCwd(cwd);
-    setTabOpenNewSession(cwd);
+    setTabOpenNewSession(cwd, undefined, { topPinOnCreate });
   }, [invalidateNotificationNavigation, invalidateWorkspaceRestore]);
   const consumeCwdSyncSuppression = useCallback(() => {
     if (!suppressCwdBumpRef.current) return false;
@@ -296,6 +284,8 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     invalidateNotificationNavigation();
     activeSessionIdRef.current = null;
     setSelectedSession(null);
+    // 切换项目后的默认空白页不属于原草稿。换对象，原草稿的后台回执仍使用旧选择。
+    if (newSessionCwdRef.current !== cwd) draftTopPinIntentRef.current = { topPin: false, consumed: false };
     setNewSessionCwd((current) => current && current !== cwd ? null : current);
     bumpSessionKey();
     resetSessionViews();
@@ -304,12 +294,24 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     if (newSessionCwdRef.current === cwd) return;
     invalidateWorkspaceRestore();
     invalidateNotificationNavigation();
+    // 新工作树只继承置顶选择。旧草稿的首发可能还在路上，两边各自处理自己的回执。
+    const carriesTopPin = Boolean(cwd && newSessionCwdRef.current
+      && draftTopPinIntentRef.current.topPin && !draftTopPinIntentRef.current.consumed);
+    draftTopPinIntentRef.current = { topPin: carriesTopPin, consumed: false };
     // worktree 是另一份草稿：推进导航代次并重建 ChatWindow，让运行时 ID、切模引用与
     // 所有异步回调仍留在原 cwd。正文和附件沿用按 cwd 的 draft-store 恢复路径。
     bumpSessionKey();
     newSessionCwdRef.current = cwd;
     setNewSessionCwd(cwd);
-    if (cwd) setTabOpenNewSession(cwd);
+    if (cwd) {
+      setTabOpenNewSession(cwd, undefined, { topPinOnCreate: carriesTopPin });
+      // worktree 也是当前空白草稿的 cwd：地址栏跟着走，首条消息前刷新才能回到同一个目录
+      //（否则 URL 还是切 worktree 之前的目录，标签页记忆会被 URL 的显式选择压住）。
+      const url = new URL(window.location.href);
+      url.searchParams.delete("session");
+      url.searchParams.set("cwd", cwd);
+      window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+    }
   }, [bumpSessionKey, invalidateNotificationNavigation, invalidateWorkspaceRestore]);
 
   const restoreWorkspaceContext = useCallback((workspaceKey: string) => {
@@ -347,6 +349,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
   return {
     applyGeneratedTitle,
     beginInitialCwd,
+    draftTopPinIntent: draftTopPinIntentRef.current,
     bumpSessionKey,
     completeInitialRestore,
     consumeCwdSyncSuppression,
@@ -356,6 +359,7 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
     isActiveSession,
     isNavigationActive,
     leaveWorkspace,
+    markInitialDraftTopPin,
     newSession,
     newSessionCwd,
     notificationSessionLocateRequest,

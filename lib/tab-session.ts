@@ -29,7 +29,16 @@ interface StorageLike {
 
 export type TabOpen =
   | { kind: "session"; sessionId: string }
-  | { kind: "new"; cwd: string };
+  | {
+      kind: "new";
+      cwd: string;
+      /** 这个空白草稿是从顶部置顶区发起的：首条消息前刷新仍要按置顶创建。 */
+      topPin?: true;
+    };
+
+export interface SetTabOpenNewSessionOptions {
+  topPinOnCreate?: boolean;
+}
 
 function getBrowserStorage(): StorageLike | null {
   if (typeof window === "undefined") return null;
@@ -46,12 +55,12 @@ function parseTabOpen(raw: string | null): TabOpen | null {
     try {
       const parsed: unknown = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-      const record = parsed as { kind?: unknown; sessionId?: unknown; cwd?: unknown };
+      const record = parsed as { kind?: unknown; sessionId?: unknown; cwd?: unknown; topPin?: unknown };
       if (record.kind === "session" && typeof record.sessionId === "string" && record.sessionId) {
         return { kind: "session", sessionId: record.sessionId };
       }
       if (record.kind === "new" && typeof record.cwd === "string" && record.cwd.trim()) {
-        return { kind: "new", cwd: record.cwd };
+        return { kind: "new", cwd: record.cwd, ...(record.topPin === true ? { topPin: true } : {}) };
       }
       return null;
     } catch {
@@ -92,11 +101,12 @@ export function setTabOpenSession(
 export function setTabOpenNewSession(
   cwd: string,
   storage: StorageLike | null = getBrowserStorage(),
+  options: SetTabOpenNewSessionOptions = {},
 ): void {
   const trimmed = cwd.trim();
   if (!storage || !trimmed) return;
   try {
-    writeTabOpen({ kind: "new", cwd: trimmed }, storage);
+    writeTabOpen({ kind: "new", cwd: trimmed, ...(options.topPinOnCreate ? { topPin: true } : {}) }, storage);
   } catch {
     // storage unavailable — memory is best-effort
   }

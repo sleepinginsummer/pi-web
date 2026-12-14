@@ -83,7 +83,7 @@ test("sidebar forwards the server project identity with cwd changes", () => {
 test("fresh-session drafts remain keyed by cwd across session and workspace navigation", () => {
   assert.match(
     chatWindowSource,
-    /draftKey=\{session\?\.id \?\? \(newSessionCwd \? `new:\$\{newSessionCwd\}` : undefined\)\}/,
+    /draftKey=\{session\?\.id \?\? \(newSessionCwd \? freshDraftKey\(newSessionCwd\) : undefined\)\}/,
   );
 
   const newSessionStart = navigationSource.indexOf("const newSession = useCallback");

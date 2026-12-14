@@ -774,46 +774,59 @@ test("多条队列移回的图片在草稿恢复时不被单次上传数量限�
 });
 
 test("移回入口恢复完整图片预览并保留现有附件和草稿", async () => {
-  const { prependChatDraft } = await jiti.import("../lib/queued-messages.ts");
+  const { prependSubmittedInput } = await jiti.import("../lib/optimistic-input-submission.ts");
   const inputSource = ts.createSourceFile("ChatInput.tsx", readFileSync(new URL("./ChatInput.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  // 移回逻辑现在是一份 `useCallback`，句柄里的 prependDraft 和迟到的取回通知都用它。
-  function findPrependDraft(node) {
+  // 执行实际的移回入口和它复用的提交恢复逻辑。
+  function findCallback(node, name) {
     if (
       ts.isVariableDeclaration(node)
-      && node.name.getText(inputSource) === "prependDraft"
+      && node.name.getText(inputSource) === name
       && node.initializer
       && ts.isCallExpression(node.initializer)
       && node.initializer.expression.getText(inputSource) === "useCallback"
     ) return node.initializer.arguments[0];
-    return ts.forEachChild(node, findPrependDraft);
+    return ts.forEachChild(node, (child) => findCallback(child, name));
   }
-  const callback = new Script(ts.transpileModule(`(${findPrependDraft(inputSource).getText(inputSource)})`, {
+  const callback = new Script(ts.transpileModule(`
+    const restoreSubmittedInput = ${findCallback(inputSource, "restoreSubmittedInput").getText(inputSource)};
+    (${findCallback(inputSource, "prependDraft").getText(inputSource)});
+  `, {
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText);
   const existing = { data: "b3RoZXI=", mimeType: "image/png", previewUrl: "blob:existing" };
+  const existingReference = { id: "existing-ref", title: "已有引用" };
   const valueRef = { current: "当前文字" };
   const attachedImagesRef = { current: [existing] };
+  const attachedReferencesRef = { current: [existingReference] };
   let persisted;
   const prepend = callback.runInNewContext({
-    textareaRef: { current: null }, valueRef, attachedImagesRef,
+    // 两次失败可能在 React 提交前连续到达，输入框 DOM 此时还是旧内容。
+    textareaRef: { current: { value: "当前文字", focus() {}, setSelectionRange() {} } }, valueRef, attachedImagesRef,
     textAttachmentRef: { current: "TXT 附件" }, draftKeyRef: { current: "test-session" },
-    prependChatDraft,
+    attachedReferencesRef, setAttachedReferences(references) { attachedReferencesRef.current = references; },
+    prependSubmittedInput,
     imageToDraftImage: ({ data, mimeType }) => ({ data, mimeType }),
     draftImageToAttachedImage: (image) => ({ ...image, previewUrl: `data:${image.mimeType};base64,${image.data}` }),
     setValue() {}, setAttachedImages(images) { attachedImagesRef.current = images; }, setAtQuery() {},
+    setTextAttachment() {},
     setDraft: (key, draft) => { persisted = { key, draft }; },
     requestAnimationFrame: (callback) => callback(),
     autoGrowTextarea() {},
     scrollTextareaCaretIntoView() {},
   });
-  prepend({ value: "排队文字", images: [{ data: "dGVzdA==", mimeType: "image/png" }] });
+  prepend({ value: "排队文字", images: [{ data: "dGVzdA==", mimeType: "image/png" }], references: [{ id: "new-ref", title: "新引用" }] });
   assert.equal(valueRef.current, "排队文字\n\n当前文字");
   assert.equal(attachedImagesRef.current.length, 2);
   assert.equal(attachedImagesRef.current[0].previewUrl, "data:image/png;base64,dGVzdA==");
   assert.equal(attachedImagesRef.current[1], existing);
+  assert.deepEqual(attachedReferencesRef.current.map(({ id }) => id), ["new-ref", "existing-ref"]);
   assert.equal(persisted.key, "test-session");
   assert.equal(persisted.draft.images.length, 2);
   assert.equal(persisted.draft.textAttachment, "TXT 附件");
+  assert.deepEqual(persisted.draft.references.map(({ id }) => id), ["new-ref", "existing-ref"]);
+  prepend({ value: "更早的提交", images: [], textAttachment: "恢复的附件" });
+  assert.equal(persisted.draft.value, "更早的提交\n\n排队文字\n\n当前文字");
+  assert.equal(persisted.draft.textAttachment, "恢复的附件\n\nTXT 附件");
 });
 
 test("a compact error can be dismissed when the composer is given a handler", () => {

@@ -2,7 +2,7 @@ import type { RequestDiagnostics } from "./request-diagnostics";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAgentSessionFromServices, createAgentSessionServices, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { existsSync, statSync, writeFileSync } from "fs";
 import type { AgentRuntimeSnapshot, AgentRuntimeState } from "./agent-state";
 import { isDeepStrictEqual } from "util";
@@ -10,6 +10,7 @@ import { validateAgentImages } from "./image-attachments";
 import { readAgentMessageQueue, readQueuedCustomMessages, recallAgentMessageQueue, type QueuedCustomMessage } from "./agent-message-queue";
 import { WAKE_MESSAGE_TYPES } from "./wake-message-types";
 import type { QueuedMessage, QueuedMessages } from "./queued-messages";
+import { forgetPendingMessages, PendingMessageStore } from "./pending-message-store";
 import { expandMultiSkillCommand } from "./multi-skill-command";
 import { invalidateModelsCache, updateCachedDefaultModel } from "./models-cache";
 import { PendingPromptTracker } from "./pending-prompt-tracker";
@@ -143,6 +144,7 @@ function closedSessionUiError(): Error {
 
 /** Startup notices kept for later streams: the loader's (capped), the model, then session_start errors. */
 const STARTUP_NOTICE_LIMIT = 20;
+const FIRST_PROMPT_RECEIPT = "pi-web:first-prompt-receipt";
 
 /** A running top-level tool call's start, when this process saw it, and its latest update. */
 interface ActiveToolEvents {
@@ -555,6 +557,7 @@ export class AgentSessionWrapper {
   // closes on session_shutdown, and splicing an array mid-iteration made the
   // next stream miss that same event.
   private listeners = new Set<EventListener>();
+  private lastBroadcastQueue?: QueuedMessages;
   private activeToolEvents = new Map<string, ActiveToolEvents>();
   private completedToolEvents = new Map<string, AgentEvent>();
   private pendingParallelToolCalls = new Set<string>();
@@ -578,6 +581,11 @@ export class AgentSessionWrapper {
   // settled holds none, and must not offset a submission that is genuinely still running
   // (see releaseForcedShutdownOnceStopped).
   private readonly parkedPromptTokens = new Set<symbol>();
+  private pendingMessageStore?: PendingMessageStore;
+  // 暂存消息出队后可能还要等扩展、MCP 或异步 input。SDK 接手后由 PendingMessageStore
+  // 继续保留待发正文，直到历史确认落盘，或由用户主动取回。
+  private readonly handingOff = new Set<ParkedPrompt>();
+  private pendingRecallNotice?: AgentEvent;
   // The extension commands pi is running right now, by their submitted text: they start no run, so
   // nothing else tells the composer what occupies the session (see get_state / abort).
   private runningCommands: string[] = [];
@@ -980,8 +988,7 @@ export class AgentSessionWrapper {
   }
 
   /**
-   * 只等「移回」的队列行。它们不会自己派发，所以不算「运行中」；但正文只存在内存里，空闲回收
-   * 或淘汰会把它连同行一起丢掉，因此它们各算一条继续留活着的理由。
+   * 只等「移回」的队列行不会自己派发，不算「运行中」。快照写入可能失败，仍须保留原实例。
    */
   hasRecallOnlyParkedPrompts(): boolean {
     return this.parkedDuringCompaction.some((entry) => entry.recallOnly === true);
@@ -1014,7 +1021,7 @@ export class AgentSessionWrapper {
   isIdleEvictable(): boolean {
     if (!this._alive || this.forceShutdownOnIdle) return false;
     if (this.isRunning() || this.isAwaitingInput() || this.hasBlockingUiRequest()) return false;
-    // 只等「移回」的行只在内存里，淘汰会话就等于把它丢掉。
+    // 保留取回入口，不能假定每份待发快照都已成功落盘。
     if (this.hasRecallOnlyParkedPrompts()) return false;
     if (getLiveSubagentStatus(this.sessionId) !== undefined) return false;
     if (hasActiveSessionLivenessProvider({
@@ -1049,7 +1056,7 @@ export class AgentSessionWrapper {
   evictIfDiskAhead(): boolean {
     if (!this.isAlive() || this.isRunning() || this.diskFreshness() !== "changed") return false;
     if (this.isRunning()) return false;
-    // 只等「移回」的行只在内存里：销毁实例就等于把它丢掉，等用户取回后再淘汰。
+    // 外部改写不能影响用户移回未发送的消息，等取回后再淘汰。
     if (this.hasRecallOnlyParkedPrompts()) return false;
     console.info("[pi-web] 检测到会话文件外部写入，淘汰空闲会话", { sessionId: this.sessionId });
     this.destroy();
@@ -1175,6 +1182,10 @@ export class AgentSessionWrapper {
   }
 
   start(): void {
+    if (this.sessionFile && !this.subagentSession) {
+      this.pendingMessageStore = new PendingMessageStore(this.sessionId, this.sessionFile);
+      this.restorePendingMessages();
+    }
     this.startedAt = Date.now();
     this.unsubscribe = this.inner.subscribe((event: AgentEvent) => {
       event = sessionToolTimings(this.inner.sessionManager)?.observe(event) ?? event;
@@ -1188,6 +1199,7 @@ export class AgentSessionWrapper {
         return;
       }
       if (event.type === "message_start" && (event.message as { role?: string } | undefined)?.role === "user") {
+        this.pendingMessageStore?.bindStartedMessage(event.message as object);
         // 纯图片消息不会触发 SDK 的文字匹配移除，也必须同步实际 drain 后的队列。
         this.emitQueueUpdate();
       }
@@ -1296,12 +1308,17 @@ export class AgentSessionWrapper {
    * message object the event carried. `timestamp` is the message's, for the page to match it.
    */
   private announceUserMessageEntry(message: unknown): void {
-    if (this.listeners.size === 0 || (message as { role?: unknown } | undefined)?.role !== "user") return;
+    if ((message as { role?: unknown } | undefined)?.role !== "user") return;
+    if (this.listeners.size === 0 && !this.pendingMessageStore) return;
     queueMicrotask(() => {
+      if (!this.isAlive()) return;
       const branch = this.inner.sessionManager.getBranch() as unknown as SessionEntry[];
       for (let i = branch.length - 1; i >= 0; i--) {
         const entry = branch[i];
         if (entry.type !== "message" || (entry as SessionMessageEntry).message !== message) continue;
+        // SDK 在 message_end 的同步回调返回后才 append，写入失败会回滚条目。
+        // 即使页面已经离开，也要等原对象出现在分支里再清理快照。
+        if (this.pendingMessageStore?.confirmPersisted(message as object)) this.savePendingMessages();
         this.emit({
           type: "user_message_entry",
           entryId: entry.id,
@@ -1521,7 +1538,7 @@ export class AgentSessionWrapper {
 
   /** pi's own queue plus the prompts parked during compaction, as the TUI's `getAllQueuedMessages()`. */
   private mergedQueuedMessages(): QueuedMessages {
-    const queue = readAgentMessageQueue(this.inner.agent);
+    const queue = readAgentMessageQueue(this.inner.agent, this.pendingMessageStore?.observeQueued);
     const parked = this.parkedQueueMessages(this.parkedDuringCompaction);
     return {
       steering: [...queue.steering, ...parked.steering],
@@ -1529,8 +1546,60 @@ export class AgentSessionWrapper {
     };
   }
 
+  private restorePendingMessages(): void {
+    // 删除失败时的内存副本与磁盘快照是同一批消息，只能恢复一次。
+    if (globalThis.__piDeletionQueues?.has(deletionQueueKey(this.sessionId, this.sessionFile))) return;
+    try {
+      const queue = this.pendingMessageStore?.read();
+      if (!queue) return;
+      this.pendingRecallNotice = {
+        type: "extension_ui_request", id: randomUUID(), method: "notify", notifyType: "warning",
+        message: "重启前有未确认送达的消息，请用「移回」核对后再发送。",
+      } as ExtensionUiRequest as AgentEvent;
+      this.keepForRecall(queue);
+    } catch (error) {
+      console.warn("[pi-web] 恢复待发消息失败", { sessionId: this.sessionId, error });
+      this.addStartupIssue({ type: "warning", message: "读取重启前的待发消息失败，请检查服务日志。" });
+    }
+  }
+
+  private savePendingMessages(): void {
+    if (!this.isAlive() || !this.pendingMessageStore) return;
+    try {
+      this.pendingMessageStore.save(this.parkedQueueMessages([...this.handingOff, ...this.parkedDuringCompaction]));
+    } catch (error) {
+      // SDK 已经接收的消息不能再退回或重发；告知用户当前队列无法跨重启恢复。
+      console.warn("[pi-web] 保存待发消息失败", { sessionId: this.sessionId, error });
+      this.notifyIssue({ type: "warning", message: "保存待发消息失败，请在重启前移回尚未发送的消息。" });
+    }
+  }
+
   private emitQueueUpdate(): void {
-    this.emit({ type: "queue_update", ...this.mergedQueuedMessages() });
+    const queue = this.mergedQueuedMessages();
+    this.savePendingMessages();
+    // SDK 的 queue_update 和用户 message_start 可能报告同一批图片。
+    // 只跳过重复广播，逐条落盘确认与纯图片出队同步仍照常执行。
+    if (!this.listeners.size || isDeepStrictEqual(queue, this.lastBroadcastQueue)) return;
+    this.lastBroadcastQueue = queue;
+    this.emit({ type: "queue_update", ...queue });
+  }
+
+  private trackStartedPrompt(message: string, images: ParkedPrompt["images"], behavior?: ParkedPrompt["streamingBehavior"]): void {
+    if (!this.pendingMessageStore) return;
+    this.pendingMessageStore.trackStarted(behavior === "followUp" ? "followUp" : "steering", {
+      text: message, images: (images ?? []).map(({ data, mimeType }) => ({ data, mimeType })),
+    });
+  }
+
+  private beginHandoff(index: number, entry: ParkedPrompt): void {
+    this.parkedDuringCompaction.splice(index, 1);
+    this.handingOff.add(entry);
+    this.emitQueueUpdate();
+    this.releaseParkedToken(entry);
+  }
+
+  private endHandoff(entry: ParkedPrompt): void {
+    if (this.handingOff.delete(entry)) this.savePendingMessages();
   }
 
   /**
@@ -1570,7 +1639,7 @@ export class AgentSessionWrapper {
   private recallSdkQueueAfterStop(keepWakes = true): RecalledPrompts {
     const wakes = keepWakes ? this.takeQueuedWakeMessages() : [];
     try {
-      const recalled = recallAgentMessageQueue(this.inner);
+      const recalled = recallAgentMessageQueue(this.inner, this.pendingMessageStore?.forgetRecalled);
       this.keepWakeMessages(wakes, "stop");
       this.emitQueueUpdate();
       return recalled;
@@ -1583,21 +1652,48 @@ export class AgentSessionWrapper {
   /**
    * 新会话的首条消息：扩展绑定可能要很久，等待不能押在页面请求上。这里立即写入会话文件并
    * 返回，消息以队列行的形式由服务端持有，因此切换页面、刷新都不会丢，Stop 和移回也照常可用。
-   * 同一 wrapper 只接受一次，响应丢失后的重试不会重复发送。
+   * 受理凭据跟随会话保存，即使丢失响应后服务重启，相同的首发也只确认一次。
    */
   submitFirstPrompt(input: {
     message: string;
     images?: ParkedPrompt["images"];
     prepare: () => Promise<void>;
   }): void {
-    if (this.firstPromptEntry) {
-      // 响应丢失后只确认原消息，另一条草稿不能借用这条消息的回执。
-      if (input.message !== this.firstPromptEntry.message || !isDeepStrictEqual(input.images ?? [], this.firstPromptEntry.images ?? [])) {
-        throw new Error("This session has already accepted a different first message");
-      }
+    if (this.diskFreshness() !== "current") throw new SessionFileConflictError();
+    const manager = this.inner.sessionManager;
+    const entries = manager.getEntries();
+    // 扩展会改写输入，历史里也可能只有处理命令的结果。受理时只记原提交的摘要，
+    // 绑定会话 ID，避免分叉复制到的记录被当成新会话的回执。
+    const digest = createHash("sha256").update(JSON.stringify([
+      this.sessionId, input.message, (input.images ?? []).map(({ mimeType, data }) => [mimeType, data]),
+    ])).digest("hex");
+    const receipt = entries.find((entry) => entry.type === "custom" && entry.customType === FIRST_PROMPT_RECEIPT);
+    if (receipt?.type === "custom") {
+      if (receipt.data !== digest) throw new Error("This session has already accepted a different first message");
       return;
     }
+    // 旧会话没有受理凭据，不能把普通历史或待移回消息当作一次新的首发。
+    if (this.firstPromptEntry || this.hasRecallOnlyParkedPrompts()
+      || entries.some((entry) => entry.type === "message" && entry.message.role === "user")) {
+      throw new Error("This session already has messages and cannot accept a first prompt");
+    }
     this.persistPendingSession();
+    // 首发在初始化之前就会确认。先保存正文，写盘失败直接拒绝，让客户端保留草稿。
+    if (this.pendingMessageStore) {
+      const queue = this.parkedQueueMessages([...this.handingOff, ...this.parkedDuringCompaction]);
+      queue.steering.push({
+        text: input.message,
+        images: (input.images ?? []).map(({ data, mimeType }) => ({ data, mimeType })),
+      });
+      this.pendingMessageStore.save(queue);
+    }
+    try {
+      manager.appendCustomEntry(FIRST_PROMPT_RECEIPT, digest);
+    } catch (error) {
+      // 凭据没写进去就没有受理，恢复提交前的快照，允许原请求安全重试。
+      this.savePendingMessages();
+      throw error;
+    }
     const token = this.pendingPrompts.begin();
     let settled = false;
     const entry: ParkedPrompt = {
@@ -1637,6 +1733,7 @@ export class AgentSessionWrapper {
       entry.recallOnly = true;
       entry.delivering = false;
       if (!this.parkedDuringCompaction.includes(entry)) this.parkedDuringCompaction.push(entry);
+      this.handingOff.delete(entry);
       this.emitQueueUpdate();
       this.settleParked(entry);
       this.emit({ type: "prompt_error", errorMessage: error instanceof Error ? error.message : String(error) });
@@ -1654,12 +1751,10 @@ export class AgentSessionWrapper {
     }
     const index = this.parkedDuringCompaction.indexOf(entry);
     if (index === -1 || !this._alive) return;
-    this.parkedDuringCompaction.splice(index, 1);
-    this.emitQueueUpdate();
-    // 与 deliverParkedPrompt 一致：出队之后它是一条真正在跑的提交，不再算「排队等待」。
-    this.releaseParkedToken(entry);
+    this.beginHandoff(index, entry);
     try {
-      await this.send({ type: "prompt", message: entry.message, ...(entry.images?.length ? { images: entry.images } : {}) });
+      await this.send({ type: "prompt", message: entry.message, ...(entry.images?.length ? { images: entry.images } : {}) }, undefined, entry);
+      this.endHandoff(entry);
       this.settleParked(entry);
       // 首条消息若被扩展 `input` 钩子直接处理而未开启回合，没有 `agent_settled` 可驱动后续队列；
       // 会话已空闲且无运行中命令时在这里接力派发。
@@ -1682,6 +1777,7 @@ export class AgentSessionWrapper {
    * 已经结算的旧行也不会抵消它。
    */
   private parkDuringCompaction(entry: ParkedPrompt, { beforeFollowUp = false }: { beforeFollowUp?: boolean } = {}): void {
+    this.handingOff.delete(entry);
     // 重新入队时恢复登记：只有仍占着令牌的项算队列行，已结算的项令牌已置空。
     if (entry.token) this.parkedPromptTokens.add(entry.token);
     if (beforeFollowUp) {
@@ -1703,6 +1799,8 @@ export class AgentSessionWrapper {
   /** 结算一个暂存项：先撤登记再交还名额，之后重新入队也不会把旧令牌算成它的。 */
   private settleParked(entry: ParkedPrompt): void {
     this.releaseParkedToken(entry);
+    // 重试核对会话里的回执，已结算的首发无需为此继续持有图片。
+    if (this.firstPromptEntry === entry) this.firstPromptEntry = null;
     entry.token = undefined;
     entry.settle();
   }
@@ -1716,6 +1814,7 @@ export class AgentSessionWrapper {
     const parked = this.parkedDuringCompaction;
     if (parked.length === 0) return { steering: [], followUp: [] };
     this.parkedDuringCompaction = [];
+    this.pendingRecallNotice = undefined;
     for (const entry of parked) this.settleParked(entry);
     this.emitQueueUpdate();
     // A plain prompt's client waits for prompt_done; nothing ran.
@@ -1888,10 +1987,7 @@ export class AgentSessionWrapper {
         });
         return;
       }
-      this.parkedDuringCompaction.splice(index, 1);
-      this.emitQueueUpdate();
-      // 从这一刻起它是一条真正在跑的提交：不再按「排队等待」扣减强制关闭的判定。
-      this.releaseParkedToken(entry);
+      this.beginHandoff(index, entry);
       let disposition: "handled" | "queued" | "started" | undefined;
       let failure: unknown;
       let stopped: "swallowed" | "revived" | null = null;
@@ -1909,13 +2005,18 @@ export class AgentSessionWrapper {
           streamingBehavior: entry.streamingBehavior ?? "steer",
           preflightResult: (result) => {
             disposition = result;
+            if (result === "started") this.trackStartedPrompt(entry.message, entry.images, entry.streamingBehavior);
+            if (!guardTicket?.swallowed) this.endHandoff(entry);
             if (result === "started") this.recordModelOnBranch();
             if (guardTicket) this.submitGuard?.end(guardTicket);
             stopped = this.handleStoppedSubmission(result, stopEpochAtDispatch, guardTicket?.swallowed === true);
             release();
           },
         });
-        if (deliveredCommand) release();
+        if (deliveredCommand) {
+          this.endHandoff(entry);
+          release();
+        }
         await promptPromise;
         const continuation = this.waitForCompactionContinuation();
         if (continuation) await continuation;
@@ -1924,6 +2025,7 @@ export class AgentSessionWrapper {
       }
       if (guardTicket) this.submitGuard?.end(guardTicket);
       this.forgetRunningCommand(deliveredCommand);
+      if (failure === undefined && !stopped) this.endHandoff(entry);
       release();
       if (failure !== undefined && disposition === undefined && isCompactionInProgressError(failure)) {
         // Another compaction started first: wait for that one's end.
@@ -2526,7 +2628,7 @@ export class AgentSessionWrapper {
   private releaseForcedShutdownOnceStopped(): void {
     // 只有 Stop 要停的工作扣着强制关闭。按令牌归属扣掉暂存项与正在跑的扩展命令：两者都不是
     // 被停掉的工作，否则一条排在长命令后面的消息会一直扣着强制关闭，命令到期仍未返回时会话
-    // 被直接销毁，只存在内存里的消息和附件随之丢失。只减真正占着令牌的暂存项
+    // 被直接销毁，导致待发消息无法继续派发。只减真正占着令牌的暂存项
     // （`parkedPromptTokens`）：失败后重新入队的旧行已经结算，不能再抵消一条卡在预检的提交。
     const waitingOnCommands = this.parkedPromptTokens.size + this.runningCommands.length;
     const stoppedWorkRunning = this.pendingPrompts.size > waitingOnCommands
@@ -2617,6 +2719,8 @@ export class AgentSessionWrapper {
       return () => {};
     }
     this.listeners.add(listener);
+    // 重连后的第一个队列事件必须送达新订阅者。
+    this.lastBroadcastQueue = undefined;
     // ask 问卷必须先于逐题 UI 请求重放。
     for (const event of this.activeAskToolStarts.values()) listener(event);
     for (const event of this.pendingUiRequests.values()) listener(event);
@@ -2629,8 +2733,10 @@ export class AgentSessionWrapper {
     }
     for (const event of this.completedToolEvents.values()) listener(event);
     for (const event of this.startupNotices ?? []) listener(event);
+    if (this.pendingRecallNotice) listener(this.pendingRecallNotice);
     return () => {
       this.listeners.delete(listener);
+      if (!this.listeners.size) this.lastBroadcastQueue = undefined;
     };
   }
 
@@ -2698,7 +2804,7 @@ export class AgentSessionWrapper {
     return release;
   }
 
-  async send(command: Record<string, unknown>, diagnostics?: RequestDiagnostics): Promise<unknown> {
+  async send(command: Record<string, unknown>, diagnostics?: RequestDiagnostics, firstPrompt?: ParkedPrompt): Promise<unknown> {
     // `steer` / `follow_up` 就是带 `streamingBehavior` 的提示，在入口一次归一：每条提交只做一次
     // 启动等待、只经过一个提交锁入口。递归回 `send()` 会让它多等一次扩展绑定与模型初始化，
     // 后到的普通提示反而先拿到锁（流式回合里 B 会插到先提交的 A 前面）。
@@ -2961,7 +3067,13 @@ export class AgentSessionWrapper {
               // exception is a submission Stop voided before pi took it: the guard
               // swallows it (handled) and the POST is rejected as unsent.
               preflightResult: (result) => {
-                if (result === "started") this.recordModelOnBranch();
+                if (result === "started") {
+                  this.recordModelOnBranch();
+                  // 首发也经过这里。把交接中的原文转给正在启动的回合，一次写盘，不留空窗。
+                  if (firstPrompt) this.handingOff.delete(firstPrompt);
+                  this.trackStartedPrompt(command.message as string, promptImages, streamingBehavior);
+                  this.savePendingMessages();
+                }
                 if (guardTicket) this.submitGuard?.end(guardTicket);
                 // Stop 落在这条提交「已派发、pi 还没接收」之间：pi 的预检在回合停下后才继续，
                 // 它看到会话已空闲，会为这条消息另起一轮。守闸把它拦在入队/开跑之前，那它就
@@ -3377,9 +3489,12 @@ export class AgentSessionWrapper {
         // races against the agent loop pulling messages mid-flight. Prompts
         // parked during compaction come back too, as the TUI's clearAllQueues().
         const wakes = this.takeQueuedWakeMessages();
-        const cleared = recallAgentMessageQueue(this.inner);
+        const cleared = recallAgentMessageQueue(this.inner, this.pendingMessageStore?.forgetRecalled);
         this.keepWakeMessages(wakes, "clear");
-        if (this.parkedDuringCompaction.length === 0) return cleared;
+        if (this.parkedDuringCompaction.length === 0) {
+          this.emitQueueUpdate();
+          return cleared;
+        }
         const recalled = this.recallParkedPrompts();
         return {
           steering: [...cleared.steering, ...recalled.steering],
@@ -4481,6 +4596,11 @@ function deletionQueueKey(sessionId: string, path: string): string {
 /** 仅在文件操作和外层事务都成功后丢弃，失败时由原路径下一次启动接管。 */
 export function forgetDeletionQueue(sessionId: string, path: string): void {
   globalThis.__piDeletionQueues?.delete(deletionQueueKey(sessionId, path));
+  try {
+    forgetPendingMessages(sessionId, path);
+  } catch (error) {
+    console.warn("[pi-web] 清理已移除会话的待发消息失败", { sessionId, error });
+  }
 }
 
 function getRegistry(): Map<string, AgentSessionWrapper> {
@@ -4928,7 +5048,7 @@ export async function setRpcSessionTools(
   const crossesChatOnlyBoundary = toolNames === undefined
     || !hasCurrentResourcePolicy
     || existing.isChatOnly() !== (toolNames.length === 0);
-  // 只有重建实例会丢掉只存在内存里的队列行（原地更新会保留它），而且要在写入工具选择之前拒绝：
+  // 重建实例时队列必须先移回（原地更新会保留它），而且要在写入工具选择之前拒绝：
   // 先请用户移回，别静默吞掉正文和附件，也别留下一条应用不了的选择记录。
   if (crossesChatOnlyBoundary && existing.hasRecallOnlyParkedPrompts()) {
     throw new Error("Cannot change tools while messages wait for Recall");
@@ -5135,8 +5255,7 @@ export function hasBusyRpcSessionForCwd(cwd: string): boolean {
 }
 
 /**
- * 只等「移回」的消息只存在内存里：销毁这个目录下的会话就等于把它们丢掉，
- * 所以信任项目这类会 `destroyRpcSessionsForCwd()` 的操作用它单独拦一次。
+ * 信任项目会重建整个目录的实例，先让用户移回消息，避免依赖可能写入失败的磁盘快照。
  */
 export function hasRecallOnlyRpcMessagesForCwd(cwd: string): boolean {
   const targetCwd = realPathOrResolved(cwd);

@@ -1,6 +1,7 @@
 "use client";
 import { registerAbortHandler } from "@/hooks/useKeyboardShortcuts";
 import { isHiddenRelation, SIDE_BOUNDARY_MESSAGE_TYPE } from "@/lib/session-family";
+import { freshDraftKey } from "@/lib/draft-store";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AgentMessage, AssistantContentBlock, AssistantMessage, BashExecutionMessage, ExtensionUiRequest, SessionInfo, SessionTreeNode, ToolResultMessage, WorktreeInfo, WorktreeState } from "@/lib/types";
@@ -1392,7 +1393,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       notificationEnabled={notificationEnabled}
       notificationPermission={notificationPermission}
       onNotificationToggle={onNotificationToggle}
-      draftKey={session?.id ?? (newSessionCwd ? `new:${newSessionCwd}` : undefined)}
+      draftKey={session?.id ?? (newSessionCwd ? freshDraftKey(newSessionCwd) : undefined)}
       cwd={session?.cwd ?? newSessionCwd}
       stashSession={session ? { id: session.id, label: session.name || session.firstMessage || session.id } : undefined}
       stashSendDisabled={Boolean(editEntryId)}

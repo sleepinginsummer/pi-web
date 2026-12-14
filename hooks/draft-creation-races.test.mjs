@@ -114,15 +114,32 @@ test("worktree 切换推进导航代次，按新 key 重建运行时引用", asy
   const cwdRef = { current: "/a" };
   let generation = 0;
   let selected;
-  const update = new Function("useCallback", "newSessionCwdRef", "invalidateWorkspaceRestore", "invalidateNotificationNavigation", "bumpSessionKey", "setNewSessionCwd", "setTabOpenNewSession", `${compiled}\nreturn updateDraftCwd;`)(
+  const intent = { current: { topPin: true, consumed: false } };
+  const original = intent.current;
+  let url;
+  const browser = {
+    location: { href: "http://localhost/?cwd=/a" },
+    history: { replaceState(_state, _title, path) { url = path; } },
+  };
+  const update = new Function(
+    "useCallback", "newSessionCwdRef", "invalidateWorkspaceRestore", "invalidateNotificationNavigation",
+    "bumpSessionKey", "setNewSessionCwd", "setTabOpenNewSession", "draftTopPinIntentRef", "window",
+    `${compiled}\nreturn updateDraftCwd;`,
+  )(
     (callback) => callback, cwdRef, () => {}, () => {}, () => { generation += 1; }, (cwd) => { selected = cwd; }, () => {},
+    intent, browser,
   );
   update("/b");
   assert.equal(generation, 1);
   assert.equal(selected, "/b");
   assert.equal(cwdRef.current, "/b");
+  assert.equal(new URL(url, browser.location.href).searchParams.get("cwd"), "/b");
+  assert.notEqual(intent.current, original, "新工作树有独立的创建回执");
+  assert.equal(intent.current.topPin, true);
+  const next = intent.current;
   update("/b");
   assert.equal(generation, 1, "重复选择相同 worktree 不应重建");
+  assert.equal(intent.current, next);
   const app = await readFile(new URL("../components/AppShell.tsx", import.meta.url), "utf8");
   assert.match(app, /<ChatWindow\s+key=\{sessionKey\}/);
 });

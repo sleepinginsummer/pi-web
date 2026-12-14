@@ -141,7 +141,7 @@ async function setup({ fresh = false, context } = {}) {
     unmount();
     for (const source of sources) source.close();
     mock.timers.reset();
-    for (const key of ["A", "B", "s1", "new:draft", "parked-new:/project"]) clearDraft(key);
+    for (const key of ["A", "B", "s1", "new:draft", "new:/project"]) clearDraft(key);
     // A cached view would open the next test's session on this one's messages.
     for (const key of ["A", "s1"]) deleteSessionViewSnapshot(key);
   };
@@ -287,8 +287,8 @@ test("fresh composer: leaving it while the first prompt is out parks the text in
     await env.answer("network");
     await sending;
     await settle();
-    assert.equal(getDraft("parked-new:/project").value, "first submission");
-    assert.deepEqual(getDraft("parked-new:/project").images, restoredImages);
+    assert.equal(getDraft("new:/project").value, "first submission");
+    assert.deepEqual(getDraft("new:/project").images, restoredImages);
     assert.equal(getDraft("s1"), null, "no draft under a session that has no row");
   });
 });
