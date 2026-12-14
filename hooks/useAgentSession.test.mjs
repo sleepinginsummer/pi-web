@@ -1260,7 +1260,7 @@ test("移回请求期间切换会话，图片恢复到原会话草稿而非新�
   const { createJiti } = await import("jiti");
   const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
   const { queuedMessagesToDraft } = await jiti.import("../lib/queued-messages.ts");
-  const { setDraft, getDraft, clearDraft, restoreLateDraftSubmission, subscribeRecalledDraft } = await jiti.import("../lib/draft-store.ts");
+  const { setDraft, getDraft, clearDraft, restoreLateDraftSubmission, subscribeRecalledDraft } = await jiti.import("@/lib/draft-store");
   setDraft("original", { value: "原草稿", images: [] });
   const ast = ts.createSourceFile("useAgentSession.ts", source, ts.ScriptTarget.Latest, true);
   function findRecall(node) {
