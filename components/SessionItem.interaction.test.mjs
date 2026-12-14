@@ -31,7 +31,7 @@ const session = {
   firstMessage: "Stable hover title",
 };
 
-test("桌面操作层与时间卡片并排且悬浮前后几何稳定", () => {
+test("桌面操作层与时间并排且悬浮前后几何稳定", () => {
   render(React.createElement(
     I18nProvider,
     null,
@@ -94,7 +94,7 @@ test("状态图标位于会话行最前面的空白处且两端标题保持单�
   }
 });
 
-test("移动端选中会话在 Pin 后仍显示角标", () => {
+test("移动端选中 Pin 会话时保留色条和图钉", () => {
   render(React.createElement(
     I18nProvider,
     null,
@@ -108,7 +108,9 @@ test("移动端选中会话在 Pin 后仍显示角标", () => {
 
   const row = document.querySelector("[data-session-row]");
   assert.ok(row);
-  assert.ok(row.querySelector("[data-session-pin-marker]"));
+  assert.ok(row.querySelector("[data-session-pin-marker] svg"));
+  assert.ok(row.querySelector("[data-session-pin-stripe]"));
+  assert.match(row.style.background, /--session-selected-bg/);
 });
 
 
@@ -344,13 +346,51 @@ test("确认后显示处理状态，删除失败保留会话，重试归档成�
   assert.deepEqual(deleted, [session.id]);
 });
 
-test("两端的标记卡片只显示时间，点击选色不打开会话", () => {
+test("手机左滑菜单已展开时点击 Pin 只收起菜单", () => {
+  const changes = [];
+  render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+    session,
+    status: { isSelected: false, isPinned: true },
+    mobile: { enabled: true, swipeOpen: true, onSwipeOpenChange: (open) => changes.push(open) },
+    actions: { onClick: () => assert.fail("不应打开会话") },
+  })));
+  fireEvent.click(document.querySelector("[data-session-pin-marker]"));
+  assert.deepEqual(changes, [false]);
+  assert.equal(screen.queryByRole("dialog"), null);
+});
+
+test("手机换色面板可取消，保留标题且不触发切换会话或左滑操作", () => {
+  const calls = [];
+  render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+    session,
+    status: { isSelected: true, isPinned: true, isRunning: true },
+    mobile: { enabled: true, swipeOpen: false, onSwipeOpenChange: (open) => calls.push(open) },
+    actions: { onClick: () => calls.push("open"), onSetPinColor: (color) => calls.push(color) },
+  })));
+  const row = document.querySelector("[data-session-row]");
+  const marker = row.querySelector("[data-session-pin-marker]");
+  for (const close of [".sidebar-sheet-cancel", ".sidebar-sheet-backdrop"]) {
+    fireEvent.pointerDown(marker, { button: 0 });
+    fireEvent.click(marker);
+    const sheet = screen.getByRole("dialog");
+    assert.equal(row.querySelector("[data-session-title]").textContent, session.name);
+    assert.equal(sheet.querySelector("[data-session-pin-colors]").style.gridTemplateColumns, "repeat(4, 1fr)");
+    assert.equal(sheet.querySelector("[data-session-pin-color]").style.height, "56px");
+    fireEvent.click(document.querySelector(close));
+    assert.equal(screen.queryByRole("dialog"), null);
+    assert.deepEqual(calls, []);
+  }
+  fireEvent.click(row);
+  assert.deepEqual(calls, ["open"]);
+});
+
+test("两端的 Pin 底色、色条和图钉跟随颜色，点击时间选色不打开会话", () => {
   for (const enabled of [false, true]) {
     let opened = 0;
     const colors = [];
-    const element = (isPinned) => React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+    const element = (isPinned, pinColor = "orange") => React.createElement(I18nProvider, null, React.createElement(SessionItem, {
       session,
-      status: { isSelected: false, isPinned, pinColor: "orange" },
+      status: { isSelected: false, isPinned, pinColor },
       mobile: { enabled, swipeOpen: false, onSwipeOpenChange() {} },
       actions: { onClick() { opened += 1; }, onSetPinColor(color) { colors.push(color); } },
     }));
@@ -359,26 +399,45 @@ test("两端的标记卡片只显示时间，点击选色不打开会话", () =>
     const capsule = row.querySelector("[data-session-pin-marker]");
     assert.ok(capsule.matches("[data-session-time]"));
     assert.doesNotMatch(capsule.textContent, /·/);
-    assert.equal(capsule.querySelector("svg"), null);
+    const stripe = row.querySelector("[data-session-pin-stripe]");
+    const icon = capsule.querySelector("svg");
+    assert.ok(icon);
+    assert.equal(stripe.style.background, "rgb(249, 115, 22)");
+    assert.equal(icon.style.color, stripe.style.background);
+    assert.match(row.style.background, /color-mix.*11%/);
     assert.equal(capsule.style.flexShrink, "0");
-    assert.equal(capsule.style.height, "18px");
+    assert.equal(capsule.style.height, enabled ? "44px" : "28px");
+    if (enabled) {
+      assert.equal(capsule.style.width, "44px");
+      assert.equal(capsule.style.flexDirection, "column");
+      assert.equal(capsule.getAttribute("aria-haspopup"), "dialog");
+    }
     const timeGeometry = [capsule.style.width, capsule.style.padding, capsule.style.boxSizing, capsule.style.marginLeft];
-    assert.equal(capsule.style.justifyContent, "flex-end");
+    assert.equal(capsule.style.justifyContent, enabled ? "center" : "flex-end");
     assert.equal(row.querySelectorAll("[data-session-time]").length, 1);
     fireEvent.mouseEnter(row);
     assert.notEqual(capsule.style.visibility, "hidden");
     fireEvent.click(capsule);
     assert.equal(opened, 0);
-    fireEvent.click(row.querySelector('[data-session-pin-color="blue"]'));
+    const picker = enabled ? screen.getByRole("dialog") : row;
+    assert.equal(picker.querySelectorAll("[data-session-pin-color]").length, 8);
+    assert.equal(picker.querySelector('[data-session-pin-color="orange"]').getAttribute("aria-pressed"), "true");
+    fireEvent.click(picker.querySelector('[data-session-pin-color="blue"]'));
+    assert.equal(document.querySelector("[data-session-pin-colors]"), null);
     assert.deepEqual(colors, ["blue"]);
     assert.equal(opened, 0);
     assert.ok(row.querySelector("[data-session-title]"));
+    mounted.rerender(element(true, "blue"));
+    assert.equal(stripe.style.background, "rgb(59, 130, 246)");
+    assert.equal(row.querySelector("[data-session-pin-marker] svg").style.color, stripe.style.background);
     mounted.rerender(element(false));
+    assert.equal(row.querySelector("[data-session-pin-stripe]"), null);
+    assert.doesNotMatch(row.style.background, /color-mix/);
     assert.equal(row.querySelector("[data-session-pin-marker]"), null);
     assert.ok(row.querySelector("[data-session-time]").textContent.trim());
     const plainTime = row.querySelector("[data-session-time]");
     assert.deepEqual([plainTime.style.width, plainTime.style.padding, plainTime.style.boxSizing, plainTime.style.marginLeft], timeGeometry);
-    assert.equal(plainTime.style.textAlign, "right");
+    assert.equal(plainTime.style.textAlign, enabled ? "center" : "right");
     mounted.unmount();
   }
 });

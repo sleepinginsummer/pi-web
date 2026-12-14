@@ -28,13 +28,10 @@ test("does not register row-level session deletion shortcuts", () => {
   assert.doesNotMatch(source, /onKeyDown=\{handleKeyDown\}/);
 });
 
-test("彩色时间卡片保留颜色，移除后方图钉", () => {
+test("Pin 行保留标题省略和右侧选色入口", () => {
   assert.match(source, /paddingRight: 8/);
-  assert.match(source, /background: mutations\.confirmDelete \? "color-mix\(in srgb, #ef4444 8%, var\(--bg-panel\)\)" : isSelected/);
   assert.match(source, /data-session-pin-marker data-session-time/);
   assert.match(source, /textOverflow: "ellipsis"/);
-  assert.match(source, /color-mix\(in srgb, \$\{pinColorStyle\.background\} 18%/);
-  assert.doesNotMatch(source, /PinIcon size=\{11\} fill="currentColor"/);
   assert.match(source, /PinIcon size=\{17\}/);
   assert.match(source, /PinIcon size=\{14\}/);
   assert.match(source, /aria-pressed=\{tone === "pin" \|\| tone === "topPin" \? pressed : undefined\}/);
