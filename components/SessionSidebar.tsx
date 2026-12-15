@@ -347,10 +347,16 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   const [customPathValue, setCustomPathValue] = useState("");
   const [customPathError, setCustomPathError] = useState<string | null>(null);
   const [customPathValidating, setCustomPathValidating] = useState(false);
-  const [railView, setRailView] = useState<SidebarRailView>(loadSidebarRailView);
+  // 首屏与服务端都显示项目。null 表示还没读本机偏好，不能把首屏默认值写回去。
+  const [selectedRailView, setRailView] = useState<SidebarRailView | null>(null);
+  const railView = selectedRailView ?? "projects";
   useEffect(() => {
-    saveSidebarRailView(railView);
-  }, [railView]);
+    if (selectedRailView === null) {
+      setRailView(loadSidebarRailView());
+      return;
+    }
+    saveSidebarRailView(selectedRailView);
+  }, [selectedRailView]);
   const [explorerOpen, setExplorerOpen] = useState(false);
   const shellRef = useRef<HTMLDivElement>(null);
   const explorerSectionRef = useRef<HTMLDivElement>(null);
