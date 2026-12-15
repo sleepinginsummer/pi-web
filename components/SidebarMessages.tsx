@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import type { SidebarMessage, SidebarMessageKind } from "@/hooks/useSidebarMessages";
+import { CheckIcon, TrashIcon } from "./SidebarIcons";
 
 /**
  * 侧栏「消息」视图：数据来自 `useSidebarMessages`（事件级记录 + 已读状态），
@@ -138,12 +139,16 @@ export function SidebarMessages({
     <div className="sidebar-messages">
       {(pending.length > 0 || read.length > 0) && (
         <div className="sidebar-msg-toolbar">
-          <div className="sidebar-msg-toolbar-actions">
-            {pending.length > 0 && (
-              <button type="button" onClick={onMarkAllRead}>{t("sidebar.markAllRead")}</button>
-            )}
-            <button type="button" onClick={onClearAll}>{t("sidebar.clearMessages")}</button>
-          </div>
+          {pending.length > 0 && (
+            <button type="button" className="sidebar-msg-mark-read" onClick={onMarkAllRead}>
+              <CheckIcon size={14} />
+              {t("sidebar.markAllRead")}
+            </button>
+          )}
+          <button type="button" className="sidebar-msg-clear" onClick={onClearAll}>
+            <TrashIcon size={14} />
+            {t("sidebar.clearMessages")}
+          </button>
         </div>
       )}
       {pending.length === 0 && read.length === 0 && (

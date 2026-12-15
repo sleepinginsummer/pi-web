@@ -6799,6 +6799,7 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
 
 /* 消息视图 */
 .sidebar-messages {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   padding: 4px 0 8px;
@@ -6806,31 +6807,77 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
 
 .sidebar-msg-toolbar {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 12px 6px;
-  font-size: 11px;
-  color: var(--text-dim);
-}
-
-.sidebar-msg-toolbar-actions {
-  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
+  padding: 4px 10px 8px;
 }
 
-.sidebar-msg-toolbar-actions button {
-  border: 0;
-  background: none;
-  padding: 0;
-  font: inherit;
-  font-size: 11px;
+.sidebar-msg-toolbar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: transparent;
   color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 
-.sidebar-msg-toolbar-actions button:hover {
+.sidebar-msg-toolbar .sidebar-msg-mark-read {
   color: var(--accent);
+  border-color: color-mix(in srgb, currentColor 18%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.sidebar-msg-mark-read:is(:hover, :focus-visible, :active) {
+  background: color-mix(in srgb, currentColor 15%, transparent);
+}
+
+/* 全部已读后，清空按钮留在右侧，避免连续点击误清消息。 */
+.sidebar-msg-clear {
+  margin-inline-start: auto;
+}
+
+.sidebar-msg-clear:is(:hover, :focus-visible, :active) {
+  color: #dc2626;
+  border-color: color-mix(in srgb, currentColor 25%, transparent);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+html.dark .sidebar-msg-clear:is(:hover, :focus-visible, :active) {
+  color: #f87171;
+}
+
+.sidebar-msg-toolbar button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .sidebar-msg-toolbar button {
+    min-height: 44px;
+    padding-inline: 12px;
+    font-size: 13px;
+  }
+}
+
+@container (max-width: 225px) {
+  .sidebar-msg-toolbar {
+    gap: 4px;
+    padding-inline: 5px;
+  }
+
+  .sidebar-msg-toolbar button {
+    gap: 3px;
+    padding-inline: 3px;
+    font-size: 12px;
+  }
 }
 
 .sidebar-msg {
