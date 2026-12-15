@@ -5,9 +5,12 @@ import {
   type ModelRuntime,
 } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { rememberProviderModels } from "./deferred-provider-models";
 import { serializeByKey } from "./key-serializer";
 import { llamaCppExtension } from "./pi-sdk-internals";
+import { getProjectTrustStatus, projectTrustReloadOptions } from "./project-trust";
 
 /**
  * ModelRuntime that also includes providers registered by extensions (an
@@ -27,7 +30,71 @@ export async function createModelRuntimeWithExtensions(): Promise<ModelRuntime> 
   const services = await createAgentSessionServices({
     cwd: agentDir,
     agentDir,
-    resourceLoaderOptions: { extensionFactories: [llamaCppExtension] },
+    resourceLoaderOptions: {
+      extensionFactories: [llamaCppExtension],
+      // 这里只需要 ModelRuntime，跳过 skills/prompts/themes/context files 扫描。
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    },
+  });
+  await rememberProviderModels(services.modelRuntime);
+  return services.modelRuntime;
+}
+
+/**
+ * 按项目信任决定构建 `cwd` 的 SettingsManager，不加载扩展，也不扫描
+ * skills/prompts/themes。是否信任与会话启动时读取的决策一致。
+ */
+export function createSettingsManagerForCwd(cwd: string, agentDir = getAgentDir()): SettingsManager {
+  return SettingsManager.create(cwd, agentDir, { projectTrusted: getProjectTrustStatus(cwd, agentDir).trusted });
+}
+
+/**
+ * `cwd` 是否已信任并声明了项目级扩展或 package；这种目录必须单独加载
+ * 扩展，不能复用共享 runtime。
+ */
+export function hasProjectExtensionOverrides(cwd: string, settingsManager: SettingsManager): boolean {
+  if (!cwd || !settingsManager.isProjectTrusted()) return false;
+  const project = settingsManager.getProjectSettings();
+  return Boolean(
+    (project.extensions && project.extensions.length > 0)
+    || (project.packages && project.packages.length > 0)
+    || existsSync(join(cwd, ".pi", "extensions")),
+  );
+}
+
+/**
+ * 返回 `cwd` 使用的扩展已加载 ModelRuntime。
+ *
+ * 没有受信任项目级扩展或 package 的目录复用进程共享 runtime
+ * （`getModelRuntimeWithExtensions()`）：每次调用都会离线刷新 models.json、
+ * auth.json 与 models-store.json，无需重新导入扩展，也不会清掉 SDK 的单
+ * cwd 扩展缓存。只有存在受信任项目级扩展时才按 cwd 单独构建，且只复用
+ * ModelRuntime，不跨会话缓存整个 services。
+ */
+export async function getModelRuntimeForCwd(
+  cwd: string,
+  settingsManager: SettingsManager,
+  agentDir = getAgentDir(),
+): Promise<ModelRuntime> {
+  if (!hasProjectExtensionOverrides(cwd, settingsManager)) {
+    return getModelRuntimeWithExtensions();
+  }
+  const trustReloadOptions = projectTrustReloadOptions(cwd, agentDir);
+  const services = await createAgentSessionServices({
+    cwd,
+    agentDir,
+    settingsManager,
+    resourceLoaderOptions: {
+      extensionFactories: [llamaCppExtension],
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    },
+    ...(trustReloadOptions ? { resourceLoaderReloadOptions: trustReloadOptions } : {}),
   });
   await rememberProviderModels(services.modelRuntime);
   return services.modelRuntime;

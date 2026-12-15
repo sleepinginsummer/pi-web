@@ -1,13 +1,10 @@
 import { NextResponse } from "next/server";
 import { readFile, stat, writeFile } from "fs/promises";
-import { homedir } from "os";
-import path from "path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import type { SkillToggleResult } from "@/lib/api-types";
+import type { SkillInfo, SkillToggleResult } from "@/lib/api-types";
 import { loadSkillsWithInstallInfo } from "@/lib/skills-service";
 import { setDisableModelInvocation } from "@/lib/skill-frontmatter";
-import { cwdAccessRefusal, getAllowedFileRoots, isExistingFilePathAllowed } from "@/lib/file-access";
-import { errorMessage } from "@/lib/errors";
+import { cwdAccessRefusal } from "@/lib/file-access";
+import { errorCode, errorMessage } from "@/lib/errors";
 
 export const dynamic = "force-dynamic";
 
@@ -27,77 +24,82 @@ export async function GET(req: Request) {
   }
 }
 
-async function getSkillEditRoots(): Promise<Set<string>> {
-  const allowedRoots = new Set(await getAllowedFileRoots());
-  allowedRoots.add(getAgentDir());
-  // Globally installed skills live in ~/.agents/skills and are symlinked into
-  // the agent's skills dir; isExistingFilePathAllowed resolves the symlink, so
-  // the real target sits outside getAgentDir(). Allow the global skills root
-  // too (the SDK always treats ~/.agents/skills as trusted).
-  const globalSkillsDir = path.join(homedir(), ".agents", "skills");
-  try {
-    // 只在打开了才加入：这里做的是「目录存在吗」的一次性探测。
-    const stats = await stat(globalSkillsDir);
-    if (stats.isDirectory()) allowedRoots.add(globalSkillsDir);
-  } catch {
-    // 没有全局技能目录。
-  }
-  return allowedRoots;
-}
+type ToggleRefusal = Omit<SkillToggleResult, "filePath"> & { status: number; error: string };
 
-/** Edits one SKILL.md, or returns the status and message that refused it. */
+const READ_ONLY_CODES = new Set(["EACCES", "EPERM", "EROFS"]);
+
+/** 编辑加载器列出的某个技能文件；拒绝时返回状态与原因。 */
 async function toggleSkillFile(
   filePath: string,
   disableModelInvocation: boolean,
-  allowedRoots: Set<string>,
-): Promise<{ status: number; error: string } | null> {
-  // Skills are SKILL.md or *.md files. The allowed roots also hold settings,
-  // auth.json and project files, whose top a frontmatter edit would break.
-  if (path.extname(filePath).toLowerCase() !== ".md") return { status: 400, error: "Not a skill file" };
-  // 先确认文件存在（必要时才给 404），再走允许根校验，最后才读内容：
-  // 顺序不能反过来，否则未授权的文件也会被读进内存。
+  skills: SkillInfo[],
+): Promise<ToggleRefusal | null> {
+  // 以资源加载器列出的技能为准，和 /api/skills/content 一致：只有加载器为当前 cwd
+  // 加载的技能文件才能修改，无论符号链接指向哪个目录（链接目录或链接文件都一样），
+  // 写入落在 pi 读取技能的同一个文件上。这样的文件以带 description 的 frontmatter
+  // 开头，这里只改写其中一个键；auth.json、settings.json 或技能目录旁的普通 Markdown
+  // 不在列表里，不会被误写 frontmatter。
+  if (!skills.some((item) => item.filePath === filePath)) {
+    return { status: 404, error: "Skill not found" };
+  }
+  // 先确认路径仍然存在，再读取内容，避免把已删除的技能当作可编辑文件。
   try {
     await stat(filePath);
   } catch {
-    return { status: 404, error: "file not found" };
-  }
-  if (!isExistingFilePathAllowed(filePath, allowedRoots)) {
-    return { status: 403, error: "Access denied" };
+    return { status: 404, error: "Skill not found" };
   }
   const content = await readFile(filePath, "utf8");
   const updated = setDisableModelInvocation(content, disableModelInvocation);
-  // A skill already in the requested state keeps its file and mtime.
-  if (updated !== content) await writeFile(filePath, updated, "utf8");
+  // 已经是目标状态的技能不改写文件，保持 mtime 不变。
+  if (updated === content) return null;
+  try {
+    await writeFile(filePath, updated, "utf8");
+  } catch (e) {
+    const code = errorCode(e);
+    if (code && READ_ONLY_CODES.has(code)) {
+      return { status: 409, error: "Skill file is read-only", code: "read_only" };
+    }
+    throw e;
+  }
   return null;
 }
 
 // PATCH /api/skills — toggle disable-model-invocation on SKILL.md files.
-// Body: { filePath, disableModelInvocation } for one skill, or
-// { filePaths, disableModelInvocation } for the panel's "Enable all" /
-// "Disable all". A batch edits each file on its own and reports every one, so
-// a skill the route refuses does not stop the rest.
+// Body: { cwd, filePath, disableModelInvocation } for one skill, or
+// { cwd, filePaths, disableModelInvocation } for the panel's "Enable all" /
+// "Disable all". `cwd` is the folder the panel lists skills for. A batch edits
+// each file on its own and reports every one, so a skill the route refuses
+// does not stop the rest.
 export async function PATCH(req: Request) {
   try {
     const body = await req.json() as {
-      filePath?: string;
+      cwd?: unknown;
+      filePath?: unknown;
       filePaths?: unknown;
-      disableModelInvocation: boolean;
+      disableModelInvocation?: unknown;
     };
-    const { filePath, filePaths, disableModelInvocation } = body;
+    const { cwd, filePath, filePaths, disableModelInvocation } = body;
+    if (cwd !== undefined && typeof cwd !== "string") {
+      return NextResponse.json({ error: "cwd must be a path" }, { status: 400 });
+    }
+    if (typeof disableModelInvocation !== "boolean") {
+      return NextResponse.json({ error: "disableModelInvocation must be a boolean" }, { status: 400 });
+    }
 
     if (filePaths !== undefined) {
       if (!Array.isArray(filePaths) || !filePaths.every((item) => typeof item === "string" && item)) {
         return NextResponse.json({ error: "filePaths must be a list of paths" }, { status: 400 });
       }
-      if (typeof disableModelInvocation !== "boolean") {
-        return NextResponse.json({ error: "disableModelInvocation must be a boolean" }, { status: 400 });
-      }
-      const allowedRoots = await getSkillEditRoots();
+      const refusedCwd = await cwdAccessRefusal(cwd);
+      if (refusedCwd) return refusedCwd;
+      const { skills } = await loadSkillsWithInstallInfo(cwd!);
       const results: SkillToggleResult[] = [];
       for (const target of new Set(filePaths as string[])) {
         try {
-          const refused = await toggleSkillFile(target, disableModelInvocation, allowedRoots);
-          results.push(refused ? { filePath: target, error: refused.error } : { filePath: target });
+          const refused = await toggleSkillFile(target, disableModelInvocation, skills);
+          if (!refused) results.push({ filePath: target });
+          else if (refused.code) results.push({ filePath: target, error: refused.error, code: refused.code });
+          else results.push({ filePath: target, error: refused.error });
         } catch (e) {
           results.push({ filePath: target, error: errorMessage(e) });
         }
@@ -105,9 +107,17 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ results });
     }
 
-    if (!filePath) return NextResponse.json({ error: "filePath required" }, { status: 400 });
-    const refused = await toggleSkillFile(filePath, disableModelInvocation, await getSkillEditRoots());
-    if (refused) return NextResponse.json({ error: refused.error }, { status: refused.status });
+    if (typeof filePath !== "string" || !filePath) {
+      return NextResponse.json({ error: "filePath required" }, { status: 400 });
+    }
+    const refusedCwd = await cwdAccessRefusal(cwd);
+    if (refusedCwd) return refusedCwd;
+    const { skills } = await loadSkillsWithInstallInfo(cwd!);
+    const refused = await toggleSkillFile(filePath, disableModelInvocation, skills);
+    if (refused) {
+      const { status, ...answer } = refused;
+      return NextResponse.json(answer, { status });
+    }
     return NextResponse.json({ success: true });
   } catch (e) {
     return NextResponse.json({ error: String(e) }, { status: 500 });

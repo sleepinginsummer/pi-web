@@ -131,3 +131,11 @@ test("the provider switch is locked when it would empty the scope or the file is
     { checked: false, blocked: true, reason: "project-scope" },
   );
 });
+
+test("开关请求先读取 JSON 响应体，非 JSON 响应显示 HTTP 状态", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("./EnabledModelsSection.tsx", import.meta.url), "utf8");
+  assert.match(source, /import \{ readJsonBody, readJsonOrThrow \} from "@\/lib\/fetch-json"/);
+  assert.match(source, /const data = await readJsonBody<EnabledModelsView & \{ error\?: string; reason\?: string \}>\(res\);/);
+  assert.match(source, /setFailure\(\{ message: errorMessage\(error\) \}\);/);
+});

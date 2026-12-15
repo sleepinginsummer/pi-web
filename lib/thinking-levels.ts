@@ -44,25 +44,28 @@ export function parseThinkingLevelOption(
 }
 
 /**
+ * 按 pi-ai `clampThinkingLevel` 的规则，把 `level` 落到模型提供的 `supported`
+ * 档位（即 `getSupportedThinkingLevels` 的结果）：本身支持则原样返回，否则先往
+ * 更高档位找，再往更低档位找，都没有时回退到 `off`。
+ */
+export function clampThinkingLevel(level: ThinkingLevel, supported: readonly string[]): ThinkingLevel {
+  if (supported.includes(level)) return level;
+  const index = THINKING_LEVELS.indexOf(level);
+  return THINKING_LEVELS.slice(index + 1).find((candidate) => supported.includes(candidate))
+    ?? THINKING_LEVELS.slice(0, index).findLast((candidate) => supported.includes(candidate))
+    ?? "off";
+}
+
+/**
  * 把档位落进模型支持的列表：规则与 pi 的 `clampThinkingLevel` 一致——先往上找（更高的档位），
- * 再往下找，都没有就用第一个支持的档位。`supported` 未知（null/空）时原样返回。
+ * 再往下找，都没有就用 `off`。`supported` 未知（null/空）时原样返回。
  */
 export function clampThinkingLevelToSupported(
   level: ThinkingLevel,
   supported: readonly ThinkingLevel[] | null | undefined,
 ): ThinkingLevel {
-  if (!supported || supported.length === 0 || supported.includes(level)) return level;
-  const requested = THINKING_LEVELS.indexOf(level);
-  if (requested === -1) return supported[0];
-  for (let index = requested; index < THINKING_LEVELS.length; index += 1) {
-    const candidate = THINKING_LEVELS[index];
-    if (supported.includes(candidate)) return candidate;
-  }
-  for (let index = requested - 1; index >= 0; index -= 1) {
-    const candidate = THINKING_LEVELS[index];
-    if (supported.includes(candidate)) return candidate;
-  }
-  return supported[0];
+  if (!supported || supported.length === 0) return level;
+  return clampThinkingLevel(level, supported);
 }
 
 export interface PreferredThinkingLevelArgs {
@@ -86,15 +89,17 @@ export function resolvePreferredThinkingLevel(args: PreferredThinkingLevelArgs):
 }
 
 /**
- * 新会话界面显示的档位：内部 `auto` 时显示 settings 的默认档位，但要按当前模型限幅——
- * 否则默认档位是 `max`、模型最高只到 `high` 时，选择器会显示一个这个模型做不到的档位。
+ * 新会话界面显示的档位：显式选择与 settings 默认档位都要按当前模型限幅，
+ * 否则会显示一个 pi 启动时不会采用、模型做不到或映射为 null 的档位。
+ * 限幅只影响界面显示，真正提交的选择仍保留用户传入的原值，由 pi 启动时
+ * 按同一规则落档。
  */
 export function resolveDisplayedThinkingLevel(args: {
   level: ThinkingLevelOption;
   fallback?: ThinkingLevelOption | null;
   supported?: readonly ThinkingLevel[] | null;
 }): ThinkingLevelOption {
-  if (args.level !== "auto") return args.level;
+  if (args.level !== "auto") return clampThinkingLevelToSupported(args.level, args.supported);
   if (!args.fallback) return "auto";
   return isThinkingLevel(args.fallback) ? clampThinkingLevelToSupported(args.fallback, args.supported) : args.fallback;
 }

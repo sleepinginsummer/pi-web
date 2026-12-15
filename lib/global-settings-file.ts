@@ -9,6 +9,15 @@ import { errorMessage } from "./errors";
 // SettingsManager has no setter for (`defaultTools`). The lock is the one
 // SettingsManager takes on the same path, so neither overwrites the other.
 
+// pi 的 SettingsManager 与这里的辅助函数只在读写一个小文件期间持有锁，通常仅几毫秒。
+// 只传 retries: 10 会使用 retry 默认退避 1s、2s、4s……，设置页并发读取该文件时会
+// 排队到 7 秒；pi 自己每 20ms 重试一次，这里也从 20ms 起步，最长间隔 500ms，
+// 对较慢的持锁者总等待仍有数秒。
+const LOCK_OPTIONS = {
+  realpath: false,
+  retries: { retries: 10, factor: 2, minTimeout: 20, maxTimeout: 500 },
+};
+
 export function getGlobalSettingsPath(agentDir = getAgentDir()): string {
   return join(agentDir, "settings.json");
 }
@@ -52,7 +61,7 @@ export async function readGlobalSettings<T>(
   read: (settings: Record<string, unknown>) => T,
 ): Promise<T> {
   if (!existsSync(settingsPath)) return read({});
-  const release = await lockfile.lock(settingsPath, { realpath: false, retries: 10 });
+  const release = await lockfile.lock(settingsPath, LOCK_OPTIONS);
   try {
     return read(parseSettings(settingsPath));
   } finally {
@@ -74,7 +83,7 @@ export async function updateGlobalSettings<T>(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
-  const release = await lockfile.lock(settingsPath, { realpath: false, retries: 10 });
+  const release = await lockfile.lock(settingsPath, LOCK_OPTIONS);
   try {
     const settings = parseSettings(settingsPath);
     const result = update(settings);

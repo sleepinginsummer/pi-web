@@ -2,13 +2,17 @@
 
 import { FormEvent, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { useI18n } from "@/hooks/useI18n";
+import { EyeIcon, EyeOffIcon } from "@/components/PasswordIcons";
 import { getSafeInternalPath } from "@/lib/web-auth-redirect";
 import styles from "./login.module.css";
 
 export function LoginForm() {
+  const { t } = useI18n();
   const searchParams = useSearchParams();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [remember, setRemember] = useState(true);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -37,6 +41,8 @@ export function LoginForm() {
       setSubmitting(false);
     }
   }
+
+  const visibilityLabel = showPassword ? t("auth.hidePassword") : t("auth.showPassword");
 
   return (
     <main className={styles.page}>
@@ -69,19 +75,36 @@ export function LoginForm() {
 
           <div className={styles.field}>
             <label htmlFor="password">密码</label>
-            <input
-              id="password"
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              required
-              maxLength={256}
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              disabled={submitting}
-              aria-invalid={Boolean(error)}
-              aria-describedby={error ? "login-error" : undefined}
-            />
+            <div className={styles.passwordControl}>
+              <input
+                id="password"
+                name="password"
+                type={showPassword ? "text" : "password"}
+                autoComplete="current-password"
+                required
+                maxLength={256}
+                value={password}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  if (!event.target.value) setShowPassword(false);
+                }}
+                disabled={submitting}
+                aria-invalid={Boolean(error)}
+                aria-describedby={error ? "login-error" : undefined}
+              />
+              <button
+                type="button"
+                className={styles.passwordReveal}
+                aria-label={visibilityLabel}
+                title={visibilityLabel}
+                aria-controls="password"
+                onPointerDown={(event) => event.preventDefault()}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => setShowPassword((visible) => !visible)}
+              >
+                {showPassword ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
+              </button>
+            </div>
           </div>
 
           <div className={styles.formMeta}>

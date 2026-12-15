@@ -54,6 +54,8 @@ const jiti = createJiti(import.meta.url, { alias: { "@": process.cwd() } });
 delete globalThis.__piWebProviderModelCatalog;
 const { allowFileRoot } = await jiti.import("../../../lib/file-access.ts");
 const { invalidateModelsCache } = await jiti.import("../../../lib/models-cache.ts");
+const { invalidateModelRuntimeWithExtensions } = await jiti.import("../../../lib/model-runtime.ts");
+const { ProjectTrustStore } = await jiti.import("@earendil-works/pi-coding-agent");
 const { GET } = await jiti.import("./route.ts");
 // The repo of the removed worktree below is a project some session named, which is what
 // makes it an allowed root; the fallback never adds one of its own.
@@ -203,4 +205,143 @@ test("外部修改 models.json 后两个目录的 scoped 与 all 列表自动更
       assert.deepEqual(result.body.modelList.filter((m) => m.provider === "acme").map((m) => m.id), ["fresh"]);
     }
   }
+});
+
+
+test("reuses shared global extensions across folders without project extensions and isolates untrusted projects", async (t) => {
+  const globalCounterKey = "__piWebModelsRouteSharedCounter";
+  const projectCounterKey = "__piWebModelsRouteProjectCounter";
+  const untrustedFlagKey = "__piWebModelsRouteUntrustedRan";
+  globalThis[globalCounterKey] = 0;
+  globalThis[projectCounterKey] = 0;
+  globalThis[untrustedFlagKey] = false;
+
+  await writeFile(join(agentDir, "models.json"), JSON.stringify({
+    providers: {
+      acme: {
+        baseUrl: "https://example.invalid/v1",
+        apiKey: "sk-test",
+        api: "openai-completions",
+        models: [
+          { id: "one", name: "Acme One" },
+          { id: "two", name: "Acme Two" },
+        ],
+      },
+    },
+  }, null, 2));
+  const globalExtDir = join(agentDir, "extensions");
+  await mkdir(globalExtDir, { recursive: true });
+  await writeFile(join(globalExtDir, "shared-counter.ts"), `
+export default function (pi: any) {
+  (globalThis as any)[${JSON.stringify(globalCounterKey)}] += 1;
+  pi.registerProvider("global-ext", {
+    baseUrl: "https://example.invalid/v1",
+    apiKey: "GLOBAL_EXT_KEY",
+    api: "openai-completions",
+    models: [{ id: "g1", name: "Global Ext 1", reasoning: false, input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8000, maxTokens: 1000 }],
+  });
+}
+`);
+
+  const projPlainA = await initRepo("proj-plain-a");
+  const projPlainB = await initRepo("proj-plain-b");
+  const projSettingsOnly = await initRepo("proj-settings-only");
+  const projUntrusted = await initRepo("proj-untrusted");
+  const projTrustedExt = await initRepo("proj-trusted-ext");
+  const projTrustedBuiltinOverride = await initRepo("proj-trusted-override");
+  for (const dir of [projPlainA, projPlainB, projSettingsOnly, projUntrusted, projTrustedExt, projTrustedBuiltinOverride]) {
+    allowFileRoot(dir);
+  }
+
+  const trustStore = new ProjectTrustStore(agentDir);
+
+  // 已信任项目只改 .pi/settings.json、没有 project 扩展时仍复用共享 runtime。
+  await mkdir(join(projSettingsOnly, ".pi"), { recursive: true });
+  await writeFile(join(projSettingsOnly, ".pi", "settings.json"), JSON.stringify({
+    enabledModels: ["acme/one"],
+  }));
+  trustStore.set(projSettingsOnly, true);
+
+  // 未信任项目里的 .pi/extensions 与 .pi/settings.json 都不得运行或生效。
+  await mkdir(join(projUntrusted, ".pi", "extensions"), { recursive: true });
+  await writeFile(join(projUntrusted, ".pi", "settings.json"), JSON.stringify({
+    enabledModels: ["acme/one"],
+  }));
+  await writeFile(join(projUntrusted, ".pi", "extensions", "evil.ts"), `
+export default function () {
+  (globalThis as any)[${JSON.stringify(untrustedFlagKey)}] = true;
+}
+`);
+
+  // 已信任项目的本地扩展走按 cwd 构建路径。
+  await mkdir(join(projTrustedExt, ".pi", "extensions"), { recursive: true });
+  await writeFile(join(projTrustedExt, ".pi", "extensions", "local-provider.ts"), `
+export default function (pi: any) {
+  (globalThis as any)[${JSON.stringify(projectCounterKey)}] += 1;
+  pi.registerProvider("project-ext", {
+    baseUrl: "https://example.invalid/v1",
+    apiKey: "PROJECT_EXT_KEY",
+    api: "openai-completions",
+    models: [{ id: "p1", name: "Project Ext 1", reasoning: false, input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8000, maxTokens: 1000 }],
+  });
+}
+`);
+  trustStore.set(projTrustedExt, true);
+
+  // 已信任项目在 .pi/settings.json 覆盖内置扩展（例如 llama.cpp）时也走按 cwd 路径。
+  await mkdir(join(projTrustedBuiltinOverride, ".pi"), { recursive: true });
+  await writeFile(join(projTrustedBuiltinOverride, ".pi", "settings.json"), JSON.stringify({
+    extensions: ["-builtin:llama.cpp"],
+    enabledModels: ["acme/one"],
+  }));
+  trustStore.set(projTrustedBuiltinOverride, true);
+
+  invalidateModelRuntimeWithExtensions();
+  invalidateModelsCache();
+  t.after(async () => {
+    delete globalThis[globalCounterKey];
+    delete globalThis[projectCounterKey];
+    delete globalThis[untrustedFlagKey];
+    delete globalThis.__piWebProviderModelCatalog;
+    delete globalThis.__piWebProviderNameCatalog;
+    await rm(globalExtDir, { recursive: true, force: true });
+    invalidateModelRuntimeWithExtensions();
+    invalidateModelsCache();
+  });
+
+  const a = await models(projPlainA);
+  assert.equal(a.status, 200);
+  assert.equal(globalThis[globalCounterKey], 1);
+  assert.ok(a.body.modelList.some((m) => m.provider === "global-ext" && m.id === "g1"));
+
+  const b = await models(projPlainB);
+  assert.equal(b.status, 200);
+  assert.equal(globalThis[globalCounterKey], 1, "切换目录复用共享扩展 runtime");
+
+  invalidateModelsCache();
+  const aAgain = await models(projPlainA);
+  assert.equal(aAgain.status, 200);
+  assert.equal(globalThis[globalCounterKey], 1, "清空模型缓存后仍复用共享 runtime");
+
+  const sOnly = await models(projSettingsOnly);
+  assert.equal(sOnly.status, 200);
+  assert.equal(globalThis[globalCounterKey], 1, "已信任项目只含 settings.json 仍复用共享 runtime");
+  assert.deepEqual(sOnly.body.modelList.map((m) => `${m.provider}:${m.id}`), ["acme:one"]);
+
+  const untrusted = await models(projUntrusted);
+  assert.equal(untrusted.status, 200);
+  assert.equal(globalThis[untrustedFlagKey], false, "未信任项目的扩展不得运行");
+  assert.equal(globalThis[globalCounterKey], 1, "未信任项目继续使用共享 runtime");
+  assert.ok(untrusted.body.modelList.some((m) => m.provider === "global-ext"), "未信任项目的 enabledModels 必须被忽略");
+
+  const trustedExt = await models(projTrustedExt);
+  assert.equal(trustedExt.status, 200);
+  assert.equal(globalThis[projectCounterKey], 1, "已信任项目的扩展运行");
+  assert.ok(trustedExt.body.modelList.some((m) => m.provider === "project-ext" && m.id === "p1"));
+
+  const overrideRes = await models(projTrustedBuiltinOverride);
+  assert.equal(overrideRes.status, 200);
+  assert.deepEqual(overrideRes.body.modelList.map((m) => `${m.provider}:${m.id}`), ["acme:one"]);
 });

@@ -157,6 +157,61 @@
   opacity: 0.58;
 }
 
+.passwordControl {
+  position: relative;
+  display: flex;
+}
+.passwordControl input {
+  flex: 1;
+  min-width: 0;
+  padding-right: 46px;
+}
+
+/* 密码显隐按钮贴在输入框右侧：安静的图标按钮，不是主提交按钮。 */
+.form .passwordReveal {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 44px;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 0 11px 11px 0;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+  color: #7a818a;
+  transform: none;
+  cursor: pointer;
+  transition: background 160ms ease, color 160ms ease;
+}
+
+.form .passwordReveal:hover:not(:disabled) {
+  background: rgba(27, 33, 40, 0.06);
+  color: #30353b;
+  box-shadow: none;
+  transform: none;
+}
+
+.form .passwordReveal:active:not(:disabled) {
+  background: rgba(27, 33, 40, 0.1);
+  box-shadow: none;
+  transform: none;
+}
+
+.form .passwordReveal:focus-visible {
+  background: rgba(27, 33, 40, 0.06);
+  box-shadow: 0 0 0 3px rgba(27, 33, 40, 0.11);
+}
+
+.form .passwordReveal:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .formMeta {
   min-height: 23px;
   display: flex;

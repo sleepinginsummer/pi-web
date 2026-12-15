@@ -45,6 +45,7 @@ import { HttpProxyForm } from "./HttpProxyForm";
 import { readJsonOrThrow } from "@/lib/fetch-json";
 import { errorMessage } from "@/lib/errors";
 
+
 interface Props {
   cwd: string | null;
   sessionId: string | null;
@@ -867,6 +868,14 @@ export function SettingsPanel({
   const headerRef = useRef<HTMLDivElement>(null);
   const backdropPressRef = useRef(false);
   const mainRef = useRef<HTMLElement>(null);
+  /** 已报告存在未保存草稿的分区；面板变干净或卸载时移除。 */
+  const dirtySectionsRef = useRef(new Set<SettingsSection>());
+  const reportDirty = useCallback((section: SettingsSection, dirty: boolean) => {
+    if (dirty) dirtySectionsRef.current.add(section);
+    else dirtySectionsRef.current.delete(section);
+  }, []);
+  const reportModelsDirty = useCallback((dirty: boolean) => reportDirty("models", dirty), [reportDirty]);
+  const reportAgentsDirty = useCallback((dirty: boolean) => reportDirty("agents", dirty), [reportDirty]);
   const shownPhoneLevelRef = useRef(phone.level);
   // Before paint, so the new level never shows in place first.
   useLayoutEffect(() => {
@@ -875,9 +884,10 @@ export function SettingsPanel({
     if (isPhone && from !== phone.level) animatePhoneLevelChange(mainRef.current, headerRef.current, from, phone.level);
   }, [isPhone, phone.level]);
   const onClose = useCallback(() => {
+    if (dirtySectionsRef.current.size > 0 && !window.confirm(t("settings.discardChanges"))) return;
     dropHistory();
     closeSettings();
-  }, [closeSettings, dropHistory]);
+  }, [closeSettings, dropHistory, t]);
   const sectionLabel = sections.find((item) => item.id === section)?.label ?? t("settings.title");
   // Named by the detail's active row (ConfigSidebarItem); none until one reports.
   const [detailTitle, setDetailTitle] = useState<string | null>(null);
@@ -1037,10 +1047,10 @@ export function SettingsPanel({
           )}
           <ConfigDetailNavigationContext.Provider value={detailNavigation}>
           {sectionHost("general", <GeneralSettings sessionId={sessionId} onSessionReloaded={onSessionReloaded} quoteSelectionEnabled={quoteSelectionEnabled} onQuoteSelectionChange={onQuoteSelectionChange} />)}
-          {sectionHost("models", <ModelsConfig embedded cwd={cwd} onClose={onClose} onModelsChanged={onModelsChanged} />)}
+          {sectionHost("models", <ModelsConfig embedded cwd={cwd} onClose={onClose} onDirtyChange={reportModelsDirty} onModelsChanged={onModelsChanged} />)}
           {/* 已访问页保持挂载，信任状态变化后在原页重新加载。 */}
           {cwd && sectionHost("skills", <SkillsConfig embedded key={cwd} cwd={cwd} trust={projectTrust} onClose={onClose} />)}
-          {cwd && sectionHost("agents", <AgentsConfig embedded key={cwd} cwd={cwd} sessionId={sessionId} trust={projectTrust} onClose={onClose} onReloaded={onSessionReloaded} />)}
+          {cwd && sectionHost("agents", <AgentsConfig embedded key={cwd} cwd={cwd} sessionId={sessionId} trust={projectTrust} onClose={onClose} onReloaded={onSessionReloaded} onDirtyChange={reportAgentsDirty} />)}
           {cwd && sectionHost("plugins", <PluginsConfig embedded key={cwd} cwd={cwd} sessionId={sessionId} trust={projectTrust} onClose={onClose} onReloaded={onSessionReloaded} />)}
           {sectionHost("mcp", <McpConfig embedded key={cwd ?? ""} cwd={cwd} trust={projectTrust} onTrustProject={onOpenTrustDialog} onProjectTrustChanged={onProjectTrustChanged} onClose={onClose} />)}
           {sectionHost("vault", <SecretVaultConfig onClose={onClose} />)}

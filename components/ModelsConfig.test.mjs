@@ -30,6 +30,13 @@ const {
 
 const source = await readFile(new URL("./ModelsConfig.tsx", import.meta.url), "utf8");
 
+test("模型设置把当前草稿和上次成功保存的内容比较，并向设置面板报告", () => {
+  assert.match(source, /setConfig\(normalized\);\s*setSavedConfig\(normalized\);/);
+  assert.match(source, /setSavedOk\(true\);\s*setSavedConfig\(draft\);/);
+  assert.match(source, /return !sameModelsConfigDraft\(config, savedConfig\);/);
+  assert.match(source, /onDirtyChange\?\.\(dirty\)/);
+});
+
 test("ignores malformed auth provider responses", () => {
   assert.match(
     source,
@@ -45,6 +52,22 @@ test("保存模型配置后立即刷新当前模型选择列表", () => {
   assert.match(source, /catalogRefreshed\?: boolean/);
   assert.match(source, /if \(d\.catalogRefreshed === false\) setSaveWarning\(t\("models\.catalogRefreshFailed"\)\)/);
   assert.match(source, /onModelsChanged\?\.\(\);\s*setSavedOk\(true\)/);
+});
+
+test("设置页响应经统一 JSON 读取，非 JSON 错误显示 HTTP 状态", () => {
+  assert.match(source, /import \{ readJsonBody, readJsonOrThrow \} from "@\/lib\/fetch-json"/);
+  assert.match(source, /const d = await readJsonBody<\{/);
+  assert.match(source, /const data = await readJsonOrThrow<\{ models\?: DiscoveredModel\[\]/);
+  assert.match(source, /const data = await readJsonOrThrow<\{ recommendation\?: ModelCatalogRecommendation \}>\(res\)/);
+  assert.match(source, /const d = await readJsonOrThrow<\{ catalog\?: \{ completed: boolean; reason\?: string \} \}>\(res\)/);
+  assert.match(source, /const d = await readJsonOrThrow<\{ catalogRefreshed\?: boolean \}>\(res\)/);
+  assert.match(source, /await readJsonOrThrow\(res\);\s*onRefresh\(\);/);
+  assert.match(source, /setSaveError\(errorMessage\(error\)\)/);
+});
+
+test("Save refuses sampling params pi would refuse before writing models.json (#2007)", async () => {
+  assert.match(source, /checkSamplingParams\(draft\);\s*const res = await fetch\("\/api\/models-config"/);
+  assert.match(source, /e instanceof SamplingParamsError/);
 });
 
 test("custom model config exposes provider-level request headers", () => {

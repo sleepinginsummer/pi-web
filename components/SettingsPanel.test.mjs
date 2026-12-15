@@ -16,6 +16,19 @@ const enSource = await readFile(new URL("../lib/i18n/messages/en.ts", import.met
 const zhSource = await readFile(new URL("../lib/i18n/messages/zh-CN.ts", import.meta.url), "utf8");
 const stackedDialogSource = await readFile(new URL("../lib/stacked-dialog.ts", import.meta.url), "utf8");
 
+test("closing Settings asks before discarding a model or sub-agent draft", () => {
+  // Every close path reaches onClose, which confirms while a mounted section is dirty.
+  assert.match(
+    panelSource,
+    /if \(dirtySectionsRef\.current\.size > 0 && !window\.confirm\(t\("settings\.discardChanges"\)\)\) return;/,
+  );
+  assert.match(panelSource, /<ModelsConfig embedded cwd=\{cwd\} onClose=\{onClose\} onDirtyChange=\{reportModelsDirty\}/);
+  assert.match(panelSource, /<AgentsConfig embedded[^>]*onDirtyChange=\{reportAgentsDirty\}/);
+  // 本地保管库入口与 MCP 完整设置保留。
+  assert.match(panelSource, /sectionHost\("vault", <SecretVaultConfig onClose=\{onClose\} \/>\)/);
+  assert.match(panelSource, /<McpConfig embedded key=\{cwd \?\? ""\} cwd=\{cwd\} trust=\{projectTrust\} onTrustProject=\{onOpenTrustDialog\} onProjectTrustChanged=\{onProjectTrustChanged\} onClose=\{onClose\} \/>/);
+});
+
 test("opens one settings panel from the sidebar gear", () => {
   assert.match(shellSource, /<SettingsPanel/);
   assert.match(shellSource, /setSettingsSection\(section\)/);
@@ -136,7 +149,7 @@ test("trusting from Settings › MCP reloads, in place, the other mounted sectio
   // Agents: only the model list (GET /api/models leaves out an untrusted project's extensions).
   assert.match(agents, /const response = await fetch\(`\/api\/models\?cwd=\$\{encodeURIComponent\(cwd\)\}`[\s\S]*?\}, \[cwd, trustKey\]\);/);
   // Models reads models.json, auth and enabledModels, none of which follows trust.
-  assert.match(panelSource, /sectionHost\("models", <ModelsConfig embedded cwd=\{cwd\} onClose=\{onClose\} onModelsChanged=\{onModelsChanged\} \/>\)/);
+  assert.match(panelSource, /sectionHost\("models", <ModelsConfig embedded cwd=\{cwd\} onClose=\{onClose\} onDirtyChange=\{reportModelsDirty\} onModelsChanged=\{onModelsChanged\} \/>\)/);
 });
 
 test("offers five palettes and system theme selection with native radios", () => {
@@ -237,7 +250,13 @@ test("保留本地用户名、密码和退出入口", () => {
   const formSource = readFile(new URL("../app/login/LoginForm.tsx", import.meta.url), "utf8");
   return formSource.then((form) => {
     assert.match(form, /name="username"/);
-    assert.match(form, /type="password"/);
+    assert.match(form, /type=\{showPassword \? "text" : "password"\}/);
+    assert.match(form, /setShowPassword\(false\)/);
+    assert.match(form, /aria-label=\{visibilityLabel\}/);
+    assert.match(form, /onPointerDown=\{\(event\) => event\.preventDefault\(\)\}/);
+    assert.match(form, /onMouseDown=\{\(event\) => event\.preventDefault\(\)\}/);
+    assert.match(form, /auth\.showPassword/);
+    assert.match(form, /auth\.hidePassword/);
     assert.match(form, /autoComplete="current-password"/);
     assert.match(form, /getSafeInternalPath\(searchParams\.get\("next"\)\)/);
     assert.match(panelSource, /fetch\("\/api\/web-auth\/session", \{ method: "DELETE" \}\)/);

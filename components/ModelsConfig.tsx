@@ -1,15 +1,18 @@
 "use client";
 
 import { LLAMA_CPP_PROVIDER_ID } from "@/lib/provider-listing";
-import { useState, useEffect, useCallback, useId, useRef, type ButtonHTMLAttributes, type DragEvent } from "react";
+import { useState, useEffect, useCallback, useId, useMemo, useRef, type ButtonHTMLAttributes, type DragEvent } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import type { ModelCatalogPreset, ModelCatalogRecommendation } from "@/lib/model-catalog";
 import type { ThinkingLevelMap } from "@/lib/model-types";
 import { THINKING_LEVELS, type ThinkingLevel } from "@/lib/thinking-levels";
 import type { DiscoveredModel } from "@/lib/model-discovery";
 import { ContextWindowError, normalizeContextWindowOverrides, withContextWindowOverride } from "@/lib/model-context";
+import { sameModelsConfigDraft } from "@/lib/settings-draft";
 import { checkProviderEntries, ProviderEntryError, type ProviderEntryProblem } from "@/lib/model-provider-check";
 import { checkImageMaxBytes, DEFAULT_IMAGE_MAX_BYTES, formatImageBytes, ImageMaxBytesError, imageMaxBytes, parseImageMaxBytes, withImageMaxBytes } from "@/lib/model-image-limits";
+import { checkSamplingParams, parseSamplingParamsText, samplingParamsApply, SamplingParamsError, samplingParamsText, syncSamplingParamsText, validSamplingParams, type SamplingParamsField } from "@/lib/model-sampling-params";
+import { isRecord } from "@/lib/is-record";
 import type { ModelContextSettings } from "./ModelContextWindow";
 import {
   getLastSettingsSelection,
@@ -78,7 +81,7 @@ import { providerBadgeLabel } from "./enabled-models-helpers";
 import { OAuthPastePanel } from "./OAuthPastePanel";
 import { ProviderIcon } from "./ProviderIcon";
 import { ProviderUsageSummary } from "./ProviderUsageSummary";
-import { readJsonOrThrow } from "@/lib/fetch-json";
+import { readJsonBody, readJsonOrThrow } from "@/lib/fetch-json";
 import { errorMessage } from "@/lib/errors";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -128,6 +131,9 @@ interface ModelConfigEntry {
   contextWindow?: number;
   maxTokens?: number;
   cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; tiers?: unknown };
+  /** 对象，或尚未解析为对象时的输入文本（保存时拒绝）。 */
+  samplingParams?: unknown;
+  samplingParamsByThinkingLevel?: unknown;
   headers?: Record<string, string>;
   compat?: Record<string, unknown>;
 }
@@ -385,10 +391,10 @@ function ProviderDetail({ name, editingName, fallbackLabel, provider, onChange, 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ providerName: name, provider: { ...provider, models: undefined } }),
       });
-      const data = await res.json() as { models?: DiscoveredModel[]; endpoint?: string; error?: string };
+      const data = await readJsonOrThrow<{ models?: DiscoveredModel[]; endpoint?: string }>(res);
       if (requestId !== discoveryRequestIdRef.current) return;
-      if (!res.ok || data.error || !data.models) {
-        setDiscoveryState({ phase: "error", message: data.error ?? `HTTP ${res.status}` });
+      if (!data.models) {
+        setDiscoveryState({ phase: "error", message: `HTTP ${res.status}` });
         return;
       }
       setDiscoveryState({ phase: "success", models: data.models, endpoint: data.endpoint ?? provider.baseUrl ?? "" });
@@ -733,6 +739,66 @@ function ThinkingLevelMapEditor({
   );
 }
 
+// ── Sampling params editor ────────────────────────────────────────────────────
+
+// `samplingParams` / `samplingParamsByThinkingLevel` 的 JSON 文本输入框。
+// 文本在仍解析为存储对象时保持本地原样，输入过程不会被重新格式化；外部变化
+// （清空、目录撤销、切换模型）才替换文本。
+function SamplingParamsEditor({ field, label, placeholder, value, onChange }: {
+  field: SamplingParamsField;
+  label: string;
+  placeholder: string;
+  value: unknown;
+  onChange: (v: unknown) => void;
+}) {
+  const { t } = useI18n();
+  const id = useId();
+  const [text, setText] = useState(() => samplingParamsText(value));
+  const [shown, setShown] = useState(value);
+  if (shown !== value) {
+    setShown(value);
+    setText(syncSamplingParamsText(text, value));
+  }
+  const invalid = !validSamplingParams(field, value);
+
+  return (
+    <div className="config-field">
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+        <label htmlFor={id} className="config-field-label">{label}</label>
+        {value !== undefined && (
+          <button
+            type="button"
+            onClick={() => onChange(undefined)}
+            style={{ fontSize: 10, padding: "2px 5px", background: "none", border: "none", color: "var(--text-dim)", cursor: "pointer" }}
+          >
+            {t("models.clearAll")}
+          </button>
+        )}
+      </div>
+      <textarea
+        id={id}
+        value={text}
+        onChange={(e) => {
+          setText(e.target.value);
+          onChange(parseSamplingParamsText(e.target.value));
+        }}
+        placeholder={placeholder}
+        spellCheck={false}
+        rows={Math.min(10, Math.max(3, text.split("\n").length))}
+        aria-invalid={invalid || undefined}
+        style={{
+          ...inputStyle,
+          fontFamily: "var(--font-mono)",
+          fontSize: 11,
+          resize: "vertical",
+          ...(invalid ? { borderColor: "var(--danger)" } : {}),
+        }}
+      />
+      <code style={{ fontSize: 10, color: "var(--text-dim)", fontFamily: "var(--font-mono)" }}>{field}</code>
+    </div>
+  );
+}
+
 // ── Model detail ──────────────────────────────────────────────────────────────
 
 const DEEPSEEK_COMPAT = {
@@ -949,13 +1015,14 @@ function ModelDetail({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ providerName, provider, model }),
       });
-      const d = await res.json() as {
+      // 失败的测试会在响应体里返回自己的字段（延迟、provider 状态）及 `ok: false`。
+      const d = await readJsonBody<{
         ok?: boolean;
         error?: string;
         latencyMs?: number;
         status?: number;
         responseText?: string;
-      };
+      }>(res);
       if (requestId !== testRequestIdRef.current) return;
       if (!res.ok || !d.ok) {
         setTestState({
@@ -987,10 +1054,10 @@ function ModelDetail({
       const params = new URLSearchParams({ q: query, provider: providerName, limit: "50" });
       if (effectiveBaseUrl?.trim()) params.set("baseUrl", effectiveBaseUrl.trim());
       const res = await fetch(`/api/models-config/catalog?${params}`);
-      const data = await res.json() as { recommendation?: ModelCatalogRecommendation; error?: string };
+      const data = await readJsonOrThrow<{ recommendation?: ModelCatalogRecommendation }>(res);
       if (requestId !== catalogRequestIdRef.current) return;
-      if (!res.ok || data.error || !data.recommendation) {
-        setCatalogState({ phase: "error", message: data.error ?? `HTTP ${res.status}` });
+      if (!data.recommendation) {
+        setCatalogState({ phase: "error", message: `HTTP ${res.status}` });
         return;
       }
       const filled = fillEmptyModelFields(model, data.recommendation.preset);
@@ -1087,10 +1154,21 @@ function ModelDetail({
     parsedImageLimit !== undefined
       ? t("models.imageMaxBytesSummary", { size: formatImageBytes(parsedImageLimit) })
       : null,
+    isRecord(model.samplingParams) && Object.keys(model.samplingParams).length
+      ? t("models.samplingSummary", { count: Object.keys(model.samplingParams).length })
+      : null,
+    isRecord(model.samplingParamsByThinkingLevel) && Object.keys(model.samplingParamsByThinkingLevel).length
+      ? t("models.samplingByLevelSummary", { count: Object.keys(model.samplingParamsByThinkingLevel).length })
+      : null,
   ].filter((part): part is string => Boolean(part));
   const advancedSummary = advancedSummaryParts.length
     ? advancedSummaryParts.join(" · ")
     : t("models.providerDefaults");
+
+  // pi 只在 OpenAI-compatible API 上发送采样参数；已设置的值仍可编辑。
+  // 分等级覆盖只在 models.json 已设置后显示，因此通常只呈现一个输入框。
+  const showSampling = samplingParamsApply(model.api ?? provider.api) || model.samplingParams !== undefined;
+  const showSamplingByLevel = model.samplingParamsByThinkingLevel !== undefined;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -1383,6 +1461,25 @@ function ModelDetail({
                   />
                 </div>
               </div>
+            )}
+
+            {showSampling && (
+              <SamplingParamsEditor
+                field="samplingParams"
+                label={t("models.samplingParams")}
+                placeholder={'{ "temperature": 0.7, "top_p": 0.8 }'}
+                value={model.samplingParams}
+                onChange={(v) => set("samplingParams", v)}
+              />
+            )}
+            {showSamplingByLevel && (
+              <SamplingParamsEditor
+                field="samplingParamsByThinkingLevel"
+                label={t("models.samplingByLevel")}
+                placeholder={'{ "off": { "temperature": 0.7 }, "high": { "top_k": 20 } }'}
+                value={model.samplingParamsByThinkingLevel}
+                onChange={(v) => set("samplingParamsByThinkingLevel", v)}
+              />
             )}
           </div>
         )}
@@ -1681,22 +1778,18 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ apiKey: apiKey.trim(), ...(llama ? { serverUrl: serverUrl.trim() } : {}) }),
       });
-      const d = await res.json() as { error?: string; catalog?: { completed: boolean; reason?: string } };
-      if (!res.ok || d.error) {
-        setError(d.error ?? `HTTP ${res.status}`);
-      } else {
-        setApiKey("");
-        if (llama) {
-          setServerUrl("");
-          enabledModels.refresh();
-          if (!d.catalog?.completed) setError(t(d.catalog?.reason === "offline" ? "models.catalogOffline" : "models.catalogUnreachable"));
-        }
-        setSavedOk(true);
-        setTimeout(() => setSavedOk(false), 2000);
-        onRefresh();
+      const d = await readJsonOrThrow<{ catalog?: { completed: boolean; reason?: string } }>(res);
+      setApiKey("");
+      if (llama) {
+        setServerUrl("");
+        enabledModels.refresh();
+        if (!d.catalog?.completed) setError(t(d.catalog?.reason === "offline" ? "models.catalogOffline" : "models.catalogUnreachable"));
       }
+      setSavedOk(true);
+      setTimeout(() => setSavedOk(false), 2000);
+      onRefresh();
     } catch (e) {
-      setError(String(e));
+      setError(errorMessage(e));
     } finally {
       setSaving(false);
     }
@@ -1707,11 +1800,10 @@ function ApiKeyDetail({ provider, onRefresh, enabledModels, contextSettings }: {
     setError(null);
     try {
       const res = await fetch(`/api/auth/api-key/${encodeURIComponent(provider.id)}`, { method: "DELETE" });
-      const d = await res.json() as { success?: boolean; error?: string };
-      if (!res.ok || d.error) setError(d.error ?? `HTTP ${res.status}`);
-      else onRefresh();
+      await readJsonOrThrow(res);
+      onRefresh();
     } catch (e) {
-      setError(String(e));
+      setError(errorMessage(e));
     } finally {
       setRemoving(false);
     }
@@ -1958,11 +2050,12 @@ function AddProviderPicker({
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function ModelsConfig({ onClose, onModelsChanged, embedded = false, cwd = null }: {
+export function ModelsConfig({ onClose, onModelsChanged, embedded = false, cwd = null, onDirtyChange }: {
   onClose: () => void;
   onModelsChanged?: () => void;
   embedded?: boolean;
   cwd?: string | null;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const { t } = useI18n();
   const { openDetail, closeDetail } = useConfigDetailNavigation();
@@ -1970,6 +2063,7 @@ export function ModelsConfig({ onClose, onModelsChanged, embedded = false, cwd =
   // apply immediately instead of waiting for this panel's Save button.
   const enabledModels = useEnabledModels(cwd);
   const [config, setConfig] = useState<ModelsJson>({ providers: {} });
+  const [savedConfig, setSavedConfig] = useState<ModelsJson | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -2018,6 +2112,18 @@ export function ModelsConfig({ onClose, onModelsChanged, embedded = false, cwd =
    */
   const [providerNameDraft, setProviderNameDraft] = useState<{ provider: string; name: string } | null>(null);
 
+  // 保存时会一并提交尚未点击“重命名”的输入，关闭设置时也要把它计入草稿。
+  const dirty = useMemo(() => {
+    if (loading || loadError || !savedConfig) return false;
+    const name = providerNameDraft?.name.trim();
+    if (providerNameDraft && name && name !== providerNameDraft.provider && config.providers?.[providerNameDraft.provider]) return true;
+    return !sameModelsConfigDraft(config, savedConfig);
+  }, [config, loadError, loading, providerNameDraft, savedConfig]);
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
+
   /** Resolves true once the lists and runtime names have been replaced. */
   const refreshAuthProviders = useCallback(() => fetch("/api/auth/providers")
     .then((r) => r.json())
@@ -2036,6 +2142,7 @@ export function ModelsConfig({ onClose, onModelsChanged, embedded = false, cwd =
       .then((d) => {
         const normalized = d.providers ? d : { ...d, providers: {} };
         setConfig(normalized);
+        setSavedConfig(normalized);
         savedProvidersRef.current = new Set(Object.keys(normalized.providers ?? {}));
         savedModelIdsRef.current = savedModelIds(normalized);
         setSavedNames(savedProviderNames(normalized));
@@ -2100,7 +2207,7 @@ export function ModelsConfig({ onClose, onModelsChanged, embedded = false, cwd =
         setSavedOk(false);
         setSaveError(null);
       } catch (error) {
-        setSaveError(String(error));
+        setSaveError(errorMessage(error));
       }
     },
   });
@@ -2360,36 +2467,37 @@ export function ModelsConfig({ onClose, onModelsChanged, embedded = false, cwd =
       draft = normalizeContextWindowOverrides(draft);
       checkProviderEntries(draft);
       checkImageMaxBytes(draft);
+      checkSamplingParams(draft);
       const res = await fetch("/api/models-config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(draft),
       });
-      const d = await res.json() as { success?: boolean; catalogRefreshed?: boolean; error?: string };
-      if (!res.ok || d.error) setSaveError(d.error ?? `HTTP ${res.status}`);
-      else {
-        if (d.catalogRefreshed === false) setSaveWarning(t("models.catalogRefreshFailed"));
-        onModelsChanged?.();
-        setSavedOk(true);
-        setTimeout(() => setSavedOk(false), 2000);
-        const renames = [...renamesRef.current].map(([from, to]) => ({ from, to }));
-        const modelRenames = collectModelRenames(draft, savedModelIdsRef.current, renamesRef.current);
-        savedProvidersRef.current = new Set(Object.keys(draft.providers ?? {}));
-        savedModelIdsRef.current = savedModelIds(draft);
-        renamesRef.current.clear();
-        enabledModels.resync(renames, modelRenames);
-        // Runtime names follow the saved ids and `name`s. Until they arrive, the old runtime
-        // name still equals the old saved `name`, so both move together.
-        const nextSavedNames = savedProviderNames(draft);
-        void refreshAuthProviders().then((refreshed) => { if (refreshed) setSavedNames(nextSavedNames); });
-      }
+      const d = await readJsonOrThrow<{ catalogRefreshed?: boolean }>(res);
+      if (d.catalogRefreshed === false) setSaveWarning(t("models.catalogRefreshFailed"));
+      onModelsChanged?.();
+      setSavedOk(true);
+      setSavedConfig(draft);
+      setTimeout(() => setSavedOk(false), 2000);
+      const renames = [...renamesRef.current].map(([from, to]) => ({ from, to }));
+      const modelRenames = collectModelRenames(draft, savedModelIdsRef.current, renamesRef.current);
+      savedProvidersRef.current = new Set(Object.keys(draft.providers ?? {}));
+      savedModelIdsRef.current = savedModelIds(draft);
+      renamesRef.current.clear();
+      enabledModels.resync(renames, modelRenames);
+      // Runtime names follow the saved ids and `name`s. Until they arrive, the old runtime
+      // name still equals the old saved `name`, so both move together.
+      const nextSavedNames = savedProviderNames(draft);
+      void refreshAuthProviders().then((refreshed) => { if (refreshed) setSavedNames(nextSavedNames); });
     } catch (e) {
       if (e instanceof ProviderEntryError) {
         setSaveError(t(PROVIDER_ENTRY_MESSAGES[e.problem], { provider: e.provider }));
         // pi would not load the entry: show it, to be filled in or deleted.
         setSelection({ type: "provider", name: e.provider });
       } else if (e instanceof ContextWindowError) setSaveError(t("models.contextInvalid", { model: e.model }));
-      else setSaveError(e instanceof ImageMaxBytesError ? t("models.imageMaxBytesInvalid", { model: e.model }) : String(e));
+      else if (e instanceof SamplingParamsError) {
+        setSaveError(t(e.field === "samplingParams" ? "models.samplingParamsInvalid" : "models.samplingByLevelInvalid", { model: e.model }));
+      } else setSaveError(e instanceof ImageMaxBytesError ? t("models.imageMaxBytesInvalid", { model: e.model }) : errorMessage(e));
     } finally {
       setSaving(false);
     }

@@ -119,6 +119,8 @@ export interface SkillContentResponse {
 export interface SkillToggleResult {
   filePath: string;
   error?: string;
+  /** `read_only`：技能加载来源的文件无法写入。 */
+  code?: "read_only";
 }
 
 export interface ProjectTrustStatus {
