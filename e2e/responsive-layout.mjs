@@ -196,7 +196,9 @@ async function checkTypingAndSlash(page, tag) {
   await checkComposer(page, `${tag} 单行打字`, empty);
   await input.fill("多行草稿和自动折行需要保持光标可见。".repeat(100));
   const tall = await checkComposer(page, `${tag} 长草稿`);
-  assert.ok(tall.input.height <= 201 && tall.input.height > empty.input.height);
+  const cap = Math.max(200, tall.height * 0.3);
+  assert.ok(Math.abs(tall.input.height - cap) <= 1 && tall.input.height > empty.input.height,
+    `${tag} 长草稿应撑到 ${cap}px，实际 ${tall.input.height}px`);
   await input.press("ControlOrMeta+End");
   await page.keyboard.type("tail");
   await checkComposer(page, `${tag} 满高继续打字`, tall);
@@ -284,7 +286,7 @@ async function checkLongDraftCompletion(page, tag) {
     assert.ok(await input.evaluate(el => el.clientHeight < 200), `${tag} 补全打开时临时缩小草稿`);
     assert.equal(await page.locator(".slash-palette").count(), 0, "文件补全期间不能渲染第二个限高写入者");
   };
-  const option = palette.getByRole("button").filter({ hasText: "preview.html" });
+  const option = palette.getByRole("button", { name: "preview.html", exact: true });
   await checkTarget(option, "长草稿补全");
   await option.tap();
   await palette.waitFor({ state: "hidden" });
@@ -323,7 +325,8 @@ async function checkLongDraftCompletion(page, tag) {
   await geometry(page);
   await setKeyboard(page, false);
   await geometry(page);
-  assert.equal(await input.evaluate(el => el.clientHeight), 200, "键盘收起后补全仍打开也应恢复草稿高度");
+  const restoredHeight = Math.round(Math.max(200, page.viewportSize().height * 0.3));
+  assert.equal(await input.evaluate(el => el.clientHeight), restoredHeight, "键盘收起后补全仍打开也应恢复草稿高度");
   await input.press("Escape");
   assert.equal(await input.inputValue(), draft + "@pre");
   await setKeyboard(page, true);
@@ -346,7 +349,7 @@ async function checkResizeAndKeyboard(page, tag) {
       Object.assign(copy.style, { position: "fixed", visibility: "hidden", height: "auto", width: `${el.getBoundingClientRect().width}px` });
       copy.value = el.value;
       document.body.append(copy);
-      const expected = Math.min(copy.scrollHeight, 200);
+      const expected = Math.min(copy.scrollHeight, Math.max(200, window.visualViewport.height * 0.3));
       copy.remove();
       return { actual: el.clientHeight, expected };
     });
@@ -483,7 +486,7 @@ async function checkDialogs(page, tag, artifacts) {
   await dismissCompletion(page);
   await input.fill("@pre");
   const files = page.locator(".file-mention-palette");
-  await files.getByRole("button").filter({ hasText: "preview.html" }).waitFor();
+  await files.getByRole("button", { name: "preview.html", exact: true }).waitFor();
   await checkPopup(page, files, `${tag} 文件提及`);
   await input.press("Tab");
   assert.match(await input.inputValue(), /preview\.html/);
