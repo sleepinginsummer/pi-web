@@ -323,7 +323,8 @@ export function createForkedSession(
   const entries = context.entries ?? sourceManager!.getEntries();
   const { role, leafId } = forkLeafFor(entries, entryId);
   const entry = entries.find((candidate) => candidate.id === entryId) as SessionMessageEntry;
-  const sessionDir = sourceManager ? sourceManager.getSessionDir() : dirname(sourceSessionFile);
+  // Pi 1.8 起 getSessionDir() 默认跟随 cwd，分叉仍应与源文件放在同一目录。
+  const sessionDir = dirname(sourceSessionFile);
   const stagingDir = mkdtempSync(join(sessionDir, ".pi-web-fork-"));
   try {
     let stagedSessionFile: string;
@@ -379,7 +380,7 @@ export function createClonedSession(
   }
   if (!options.allowUnfinishedToolCalls) assertCompleteToolCallHistory(getCloneValidationBranch(branch));
 
-  const sessionDir = sourceManager ? sourceManager.getSessionDir() : dirname(sourceSessionFile);
+  const sessionDir = dirname(sourceSessionFile);
   const stagingDir = mkdtempSync(join(sessionDir, ".pi-web-clone-"));
   try {
     const staged = branchStagedSession({

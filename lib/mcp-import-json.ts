@@ -254,9 +254,13 @@ export function mapServerEntry(name: string | undefined, entry: unknown, context
       draft.note("invalid-exposure-dropped", { value: "toolExposure" });
     }
   }
-  if (!rawPi && (exposure !== undefined || toolExposure !== undefined)) draft.note("looks-like-pi-config");
-  // pi lists the server with its description in the system prompt. Only pi syntax, which the
-  // user writes, carries it: another client's text would reach the prompt unseen in the preview.
+  // pi 1.8：要使用的 MCP 协议修订版本，`"auto"`（默认）或 `"2026-07-28"`。
+  const protocol = take("protocol");
+  if (protocol === "auto" || protocol === "2026-07-28") draft.protocol = protocol;
+  else if (protocol !== undefined) draft.note("dropped-key", { key: "protocol" });
+  if (!rawPi && (exposure !== undefined || toolExposure !== undefined || draft.protocol !== undefined)) draft.note("looks-like-pi-config");
+  // pi 会把服务器的 description 放进系统提示。只有用户自己写的 pi 语法才携带它：
+  // 其它客户端的文本会未经预览直接进入提示。
   if (rawPi) {
     const description = take("description");
     if (typeof description === "string") draft.description = description;

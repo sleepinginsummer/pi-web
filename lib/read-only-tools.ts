@@ -12,7 +12,7 @@ const FORBIDDEN_TOOLS = new Set([
   "bash", "powershell", "edit", "write", "replace", "replace_match", "insert", "copy", "move", "undo_last_change",
   "server_start", "server_stop", "bash_background", "bash_background_stop",
   "schedule_create", "schedule_update", "schedule_delete", "sec_request", "sec_remark",
-  "review_session", "js", "js_reset", "Agent", "get_subagent_result", "steer_subagent",
+  "review_session", "js", "js_reset", "Agent", "get_subagent_result", "steer_subagent", "stop_subagent",
 ]);
 const MAGPIE_READ_TARGETS = new Set([
   "magpie_web_search__web_search", "magpie_web_search__web_fetch",
@@ -166,8 +166,7 @@ export class ReadOnlyToolPolicy {
                   : definition.description);
               },
               get parameters() { return isReadOnly() && gatewayParameters ? gatewayParameters : definition.parameters; },
-              prepareLoadout: definition.prepareLoadout ? (loadout) =>
-                (isReadOnly() && safeCodemode ? safeCodemode : definition).prepareLoadout?.(loadout) : undefined,
+              // 保留原扩展的 prepareLoadout，复用它在本轮开始时记录的工具列表。
               execute: (id, params, signal, update, ctx) => {
                 if (isReadOnly() && (!isAllowedReadOnlyTool(info)
                   || (isReadOnlyGateway(info) && !isAllowedReadOnlyGatewayCall(info, params as Record<string, unknown>, this.session.getAllTools())))) {
@@ -219,14 +218,18 @@ export class ReadOnlyToolPolicy {
     if (next.length !== active.length) this.setActive(next);
   }
 
-  private readOnlyCodemode(runtime: Pick<ExtensionAPI, "getSettings" | "getAllTools" | "appendEntry">): ToolDefinition {
+  private readOnlyCodemode(runtime: ReturnType<AgentSession["resourceLoader"]["getExtensions"]>["runtime"]): ToolDefinition {
     let definition: ToolDefinition | undefined;
-    createCodemodeExtension({ models: false })({
+    const api: Pick<ExtensionAPI, "on" | "getPendingNamespaces" | "getSettings" | "getAllTools" | "appendEntry" | "registerTool"> = {
+      // 原扩展已注册 before_agent_start。这里仅取禁止模型调用的执行器，避免重复写提示词。
+      on: () => () => undefined,
+      getPendingNamespaces: () => [...runtime.pendingNamespaces.values()],
       getSettings: () => runtime.getSettings(),
       getAllTools: () => runtime.getAllTools(),
       appendEntry: (type, data) => runtime.appendEntry(type, data),
       registerTool: (tool) => { definition = tool as unknown as ToolDefinition; },
-    } as ExtensionAPI);
+    };
+    createCodemodeExtension({ models: false })(api as ExtensionAPI);
     if (!definition) throw new Error("无法创建只读 codemode");
     return definition;
   }

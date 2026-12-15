@@ -61,9 +61,10 @@ export interface CodemodeSelfTestOptions {
 }
 
 /**
- * The SDK's codemode tool definition, taken from its public extension factory.
- * Only `registerTool` is used while loading; the stubs cover what a script
- * without tool calls, store writes, or `models` reaches at run time.
+ * 从 SDK 的公开扩展工厂取得 codemode 工具定义。
+ * 加载时还会注册一个写入系统提示 `codemode` 段的 `before_agent_start` 处理器，
+ * 自检用不到它，因此用空实现顶替；其余桩覆盖不调用工具、不写 store、不使用
+ * `models` 的脚本在运行时能触达的入口。
  */
 async function sdkCodemodeDefinition(): Promise<ToolDefinition> {
   let definition: ToolDefinition | undefined;
@@ -71,8 +72,10 @@ async function sdkCodemodeDefinition(): Promise<ToolDefinition> {
     registerTool: (tool: ToolDefinition) => {
       definition = tool;
     },
+    on: () => {},
     getSettings: () => ({}),
     getAllTools: () => [],
+    getActiveTools: () => [],
     appendEntry: () => {},
   } as unknown as ExtensionAPI;
   await createCodemodeExtension({ models: false })(pi);
@@ -120,7 +123,7 @@ export async function runCodemodeSelfTest(options: CodemodeSelfTestOptions = {})
     const run = (async () => {
       const definition = await (options.createDefinition ?? sdkCodemodeDefinition)();
       // Without a session context the script reaches no tools, store, or models.
-      return await definition.execute("pi-web-self-test", { code: SELF_TEST_SCRIPT }, controller.signal, undefined, undefined as never);
+      return definition.execute("pi-web-self-test", { code: SELF_TEST_SCRIPT }, controller.signal, undefined, undefined as never);
     })();
     // A run that settles after the timeout must not surface as an unhandled rejection.
     run.catch(() => {});

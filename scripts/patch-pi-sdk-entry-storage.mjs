@@ -3,8 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { patchPiSdkEntryStorage, patchPiSdkEntryStatistics } from "../lib/pi-sdk-entry-storage-patch.mjs";
 
-// 存储生命周期和 AgentSession 统计循环均只对照 1.7.0 复核，升级时必须重新审核。
-const reviewed = new Set(["1.7.0"]);
+// 存储生命周期和 AgentSession 统计循环均已对照 1.10.0 复核，升级时必须重新审核。
+const reviewed = new Set(["1.10.0"]);
 const root = dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"))));
 const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 if (!reviewed.has(version)) throw new Error("Unsupported Pi SDK entry storage version: " + version);

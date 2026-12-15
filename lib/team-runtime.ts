@@ -1,4 +1,5 @@
-import { existsSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
+import { dirname } from "node:path";
 import { getSupportedThinkingLevels, uuidv7 } from "@earendil-works/pi-ai";
 import { createAgentSessionServices, getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
 import { findDeferredStartupModel, rememberProviderModels, withDeferredProviderModels } from "./deferred-provider-models";
@@ -358,6 +359,8 @@ function publishTeamMemberSession(
   if (!sessionFile || !header) throw new Error("无法创建成员会话文件");
   const fileHeader = requiresTeamRebuildCommit ? { ...header, requiresTeamRebuildCommit: true } : header;
   const lines = [fileHeader, ...sessionManager.getEntries()].map((entry) => JSON.stringify(entry));
+  // Pi 1.8 起延迟创建目录，团队成员在第一轮对话之前就要原子发布会话。
+  mkdirSync(dirname(sessionFile), { recursive: true, mode: 0o700 });
   writePrivateFileCreateAtomicSync(sessionFile, `${lines.join("\n")}\n`);
   invalidateSessionListCache();
   return sessionFile;

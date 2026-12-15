@@ -35,7 +35,7 @@ import {
 } from "./subagents";
 import type { SessionEntry } from "./types";
 import type { DebugParentNotification, DebugSubagentRun } from "./debug-types";
-import { buildSubagentPromptPlan } from "./subagent-prompt";
+import { buildSubagentPromptPlan, serializeParentContext, subagentPromptLoaderOptions } from "./subagent-prompt";
 import { createSubagentSkillsBinding } from "./subagent-skills";
 import { appendSubagentInputFiles, loadSubagentInputFiles, subagentInputLimits } from "./subagent-input";
 import { getProjectTrustStatus } from "./project-trust";
@@ -50,7 +50,8 @@ import { sessionPathKey } from "./session-path";
 import { attachRuntimeEntryStorage } from "./runtime-entry-storage";
 import { addWorktree, removeWorktree } from "./worktree";
 import { randomUUID } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { writeUnflushedSession } from "./session-file-write";
 import { isThinkingLevel } from "./thinking-levels";
 
 interface HostSession {
@@ -74,7 +75,8 @@ export interface SubagentRuntimeDependencies {
     inner: AgentSessionLike,
     options?: { exactSystemPrompt?: () => string; chatOnly?: boolean; mcpHost?: McpHost },
   ): HostSession | void;
-  reopenSession(sessionId: string, sessionFile: string): Promise<HostSession>;
+  /** `parentModelRuntime`：父会话的模型运行时，使子代理重开时仍运行在创建时的运行时上。 */
+  reopenSession(sessionId: string, sessionFile: string, options?: { parentModelRuntime?: ModelRuntime }): Promise<HostSession>;
   resolveSessionPath(sessionId: string): Promise<string | null>;
   invalidateSessionList(): void;
   isBuiltInSubagentsEnabled?(): boolean;
@@ -534,10 +536,7 @@ function expectedSubagentModel(
 }
 
 function parentContextText(parent: HostSession): string {
-  const messages = parent.inner.sessionManager.buildSessionContext().messages;
-  const serialized = JSON.stringify(messages);
-  if (serialized.length <= SUBAGENT_CONTEXT_LIMIT) return serialized;
-  return `${serialized.slice(0, SUBAGENT_CONTEXT_LIMIT)}\n[Parent context truncated]`;
+  return serializeParentContext(parent.inner.sessionManager.buildSessionContext().messages, SUBAGENT_CONTEXT_LIMIT);
 }
 
 /**
@@ -550,10 +549,7 @@ function parentContextText(parent: HostSession): string {
  */
 function persistChildSession(sessionManager: SessionManager): void {
   const sessionFile = sessionManager.getSessionFile();
-  const header = sessionManager.getHeader();
-  if (!sessionFile || !header || existsSync(sessionFile)) return;
-  const lines = [header, ...sessionManager.getEntries()].map((entry) => JSON.stringify(entry));
-  writeFileSync(sessionFile, `${lines.join("\n")}\n`, { flag: "wx" });
+  if (!sessionFile || existsSync(sessionFile) || !writeUnflushedSession(sessionManager, sessionFile)) return;
   sessionManager.setSessionFile(sessionFile);
 }
 
@@ -591,6 +587,14 @@ function recordResult(sessionManager: SessionManager, run: SubagentRunInfo): Sub
   return recorded;
 }
 
+/**
+ * 子代理运行在父会话的模型运行时上：即使某个 provider 只由父会话的扩展注册，
+ * 不加载扩展的子代理也能找到父会话的模型。创建时使用它，重开恢复时也传递它。
+ */
+function childModelRuntime(parent: HostSession): ModelRuntime {
+  return (parent.inner as unknown as { modelRuntime: ModelRuntime }).modelRuntime;
+}
+
 export function createSubagentController(
   dependencies: SubagentRuntimeDependencies,
 ): SubagentController {
@@ -609,7 +613,7 @@ export function createSubagentController(
 
       const runInBackground = request.runInBackground ?? profile.runInBackground;
       const isolation = profile.isolation === "off" ? undefined : request.isolation ?? profile.isolation;
-      const parentModelRuntime = (parent.inner as unknown as { modelRuntime: ModelRuntime }).modelRuntime;
+      const parentModelRuntime = childModelRuntime(parent);
       // Sized by the window of the model expected to read the copy, and refused before a worktree
       // or child session exists.
       const inputFiles = loadSubagentInputFiles(parent.cwd, request.inputFiles ?? [], subagentInputLimits(
@@ -694,16 +698,10 @@ export function createSubagentController(
           ...subagentExtensionLoaderOptions({ ...profile, mcp: mcpEnabled }, configuredPackageRoots(childCwd, agentDir, settingsManager)),
           ...skillsBinding.loaderOptions,
           ...(extensionFactories.length > 0 ? { extensionFactories } : {}),
-          noPromptTemplates: true,
-          noThemes: true,
-          noContextFiles: true,
-          ...(chatOnly || promptPlan.exactSystemPrompt !== undefined
-            ? {
-                systemPrompt: " ",
-                systemPromptOverride: () => undefined,
-              }
-            : {}),
-          appendSystemPrompt,
+          ...subagentPromptLoaderOptions({
+            appendSystemPrompt,
+            exactSystemPrompt: promptPlan.exactSystemPrompt,
+          }),
         },
       });
 
@@ -977,9 +975,14 @@ export function createSubagentController(
     const sessionPath = existing.sessionPath || await dependencies.resolveSessionPath(request.sessionId);
     if (!sessionPath) throw new Error(`Subagent session file not found: ${request.sessionId}`);
     let wrapper = dependencies.getSession(request.sessionId);
-    if (!wrapper?.isAlive()) wrapper = await dependencies.reopenSession(request.sessionId, sessionPath);
+    if (!wrapper?.isAlive()) {
+      wrapper = await dependencies.reopenSession(request.sessionId, sessionPath, { parentModelRuntime: childModelRuntime(parent) });
+    }
     if (!wrapper.isAlive()) throw new Error("Subagent session is no longer available");
     if (wrapper.isRunning()) throw new Error("Subagent is already running");
+    // 上面的 await 之后再次检查：两个并行 resume 可能都读到子代理已结束，
+    // 后一个会覆盖前一个的运行记录并再次向同一子代理发送 prompt。此后在写入运行表前不再 await。
+    if (getSubagentRuns().has(request.sessionId)) throw new Error("Subagent is already running");
     // The run prompts the SDK session directly, past the wrapper's `send()`, so refuse here as
     // `send()` does: an isolated child's worktree is removed when its run ends, and a run in the
     // missing folder would only let the model's tools fail (and `write` recreate it outside git).
@@ -1284,7 +1287,7 @@ export function createSubagentController(
   }
 
   return {
-    extensionRuntime: { start, resume, get, steer, notifyParent, markResultConsumed },
+    extensionRuntime: { start, resume, get, steer, abort, notifyParent, markResultConsumed },
     get,
     steer,
     abort,

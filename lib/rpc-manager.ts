@@ -3,7 +3,9 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAgentSessionFromServices, createAgentSessionServices, getAgentDir, initTheme, SessionManager, SettingsManager, Theme, type ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { createHash, randomUUID } from "crypto";
-import { existsSync, statSync, writeFileSync } from "fs";
+import { existsSync, statSync } from "fs";
+import { writeUnflushedSession } from "./session-file-write";
+import { sessionNotFoundError } from "./errors";
 import type { AgentRuntimeSnapshot, AgentRuntimeState } from "./agent-state";
 import { isDeepStrictEqual } from "util";
 import { validateAgentImages } from "./image-attachments";
@@ -89,6 +91,7 @@ import { createSubagentExtension, preferPiWebSubagentExtension } from "./subagen
 import {
   listSubagentProfiles,
   hasSubagentResourceSnapshot,
+  readSubagentParentSessionId,
   readSubagentRun,
   subagentMetadataData,
   readSubagentSessionResources,
@@ -121,6 +124,7 @@ import { mcpPromptPreparation, promptCommandName, type McpCommandCandidate } fro
 import { createReadOnlyMcpPolicyExtension, createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
 import { ReadOnlyToolPolicy } from "./read-only-tools";
 import { createSubagentSkillsBinding } from "./subagent-skills";
+import { subagentPromptLoaderOptions } from "./subagent-prompt";
 import { isNestedToolExecutionEvent, liveToolExecutionEvent, parallelToolCallIds } from "./agent-event-wire";
 import { collectStartupIssues, extensionErrorMessage, limitStartupNotices, type StartupIssue } from "./startup-issues";
 import { collectLiveAssistantNotices, readNoticeSettings, shownNotices, withSessionPrices } from "./transcript-notices-server";
@@ -406,6 +410,8 @@ const SESSION_SHUTDOWN_DEADLINE_MS = resolveSessionShutdownDeadlineMs();
 const MODEL_REFRESH_TIMEOUT_MS = 15_000;
 
 export interface RpcSessionStartOptions {
+  /** 仅在恢复子代理时共享父会话已注册的模型，加载器和扩展实例仍各自独立。 */
+  parentModelRuntime?: ModelRuntime;
   toolNames?: string[];
   initialModel?: { provider: string; modelId: string };
   allowInitialModelFallback?: boolean;
@@ -2698,17 +2704,10 @@ export class AgentSessionWrapper {
     const sessionFile = manager.getSessionFile();
     if (!sessionFile || existsSync(sessionFile)) return;
 
-    const header = manager.getHeader();
-    if (!header) return;
+    if (!writeUnflushedSession(manager, sessionFile)) return;
 
-    const content = [header, ...manager.getEntries()]
-      .map((entry) => JSON.stringify(entry))
-      .join("\n") + "\n";
-    writeFileSync(sessionFile, content, { encoding: "utf8", flag: "wx" });
-
-    // Pi 默认延迟到首条 assistant 消息才落盘。这里写入 SDK 已生成的 entry 后标记
-    // 为已刷新，使紧随当前回调的用户消息或仅包含 bash 的会话继续采用追加写入。
-    (manager as unknown as { flushed: boolean }).flushed = true;
+    // 让 SDK 通过公开入口认领刚写入的会话，后续追加不再依赖内部 flushed 标记。
+    manager.setSessionFile(sessionFile);
     cacheSessionPath(this.inner.sessionId, sessionFile);
     invalidateSessionListCache();
   }
@@ -2864,8 +2863,11 @@ export class AgentSessionWrapper {
         // passed or failed preflight, the SDK can atomically decide whether
         // this submission starts a run or joins its streaming queue.
         diagnostics?.stage("admission_lock");
-        const releaseAdmission = await this.acquirePromptAdmission();
+        // 等锁、展开引用时还没有 pendingPrompts 令牌。到预检结束前都不能让 ! 命令插队。
+        this.preparingPrompts += 1;
+        let releaseAdmission: (() => void) | undefined;
         try {
+          releaseAdmission = await this.acquirePromptAdmission();
           // Stop 落在等待期间（启动、提交锁）时，这条提交是 Stop 之前发的，不该再当作新提交开一轮：
           // 否则它会在旧回合结束、锁释放后才读到新代次，被正常接收并发出去。
           if (this.stopEpoch !== stopEpochAtArrival) {
@@ -3157,7 +3159,8 @@ export class AgentSessionWrapper {
           await preflight;
           return parked ? { queued: true } : null;
         } finally {
-          releaseAdmission();
+          this.preparingPrompts -= 1;
+          releaseAdmission?.();
         }
       }
 
@@ -3509,8 +3512,7 @@ export class AgentSessionWrapper {
         if (command.summary === true) {
           return all.map((tool) => ({ name: tool.name, description: "", active: active.has(tool.name) }));
         }
-        // The definition's description is not always what the model gets: `prepareLoadout`
-        // hooks rewrite the declared ones (codemode lists its nested tools and the MCP types).
+        // 扩展可能通过 prepareLoadout 改写工具描述。Pi 1.10 的 codemode 列表单独写入系统提示。
         const declared = new Map((this.inner.agent.state?.tools ?? []).map((t) => [t.name, t.description]));
         // Active and callable, but requests leave the declaration out: codemode's "only" mode
         // does this to active `direct` tools. The set is private to pi 0.99's AgentSession.
@@ -4811,8 +4813,8 @@ const SUBAGENT_CONTROLLER = createSubagentController({
     registerRpcWrapper(wrapper);
     return wrapper;
   },
-  reopenSession: async (sessionId, sessionFile) => (
-    await startRpcSession(sessionId, sessionFile, undefined)
+  reopenSession: async (sessionId, sessionFile, options) => (
+    await startRpcSession(sessionId, sessionFile, undefined, options)
   ).session,
   resolveSessionPath,
   invalidateSessionList: invalidateSessionListCache,
@@ -5015,7 +5017,7 @@ export async function setRpcSessionTools(
     if (!existsSync(sessionFile)) {
       invalidateSessionPathCache(sessionId);
       invalidateSessionListCache();
-      throw Object.assign(new Error("Session not found"), { status: 404 });
+      throw sessionNotFoundError();
     }
     const manager = SessionManager.open(sessionFile, undefined);
     if (new SessionDiskInspector(manager, true).inspect(sessionFile) !== "current") {
@@ -5536,7 +5538,7 @@ export async function startRpcSession(
     if (!existsSync(sessionFile)) {
       invalidateSessionPathCache(sessionId);
       invalidateSessionListCache();
-      throw Object.assign(new Error("Session not found"), { status: 404 });
+      throw sessionNotFoundError();
     }
     sessionManager = openRuntimeSessionManager(sessionFile);
   } else {
@@ -5554,6 +5556,12 @@ export async function startRpcSession(
   if (hasPersistedSubagentSnapshot && !subagentResources) {
     throw new Error("Invalid subagent resource snapshot");
   }
+  // 侧栏直接打开子代理时没有传入父运行时，优先使用仍存活的父会话。
+  const parentId = subagentResources ? readSubagentParentSessionId(sessionEntries) : null;
+  const parent = parentId ? registry.get(parentId) : undefined;
+  const parentModelRuntime = subagentResources
+    ? options.parentModelRuntime ?? (parent?.isAlive() ? parent.inner.modelRuntime as ModelRuntime : undefined)
+    : undefined;
   const persistedToolNames = subagentResources
     ? undefined
     : readSessionToolSelection(sessionEntries);
@@ -5651,14 +5659,16 @@ export async function startRpcSession(
           codemode: subagentResources.codemode === true,
         })
       : undefined;
+    const subagentExactPrompt = subagentResources
+      ? subagentResources.exactSystemPrompt ?? (chatOnly ? subagentResources.appendSystemPrompt[0] ?? "" : undefined)
+      : undefined;
     const skillsBinding = subagentResources ? createSubagentSkillsBinding({
       loadSkills: subagentResources.loadSkills,
       skills: subagentResources.skills,
-      exactSystemPrompt: subagentResources.exactSystemPrompt
-        ?? (chatOnly ? subagentResources.appendSystemPrompt[0] ?? "" : undefined),
+      exactSystemPrompt: subagentExactPrompt,
     }) : undefined;
     const subagentExtensionFactories = [
-      llamaCppExtension,
+      ...(parentModelRuntime ? [] : [llamaCppExtension]),
       ...(subagentCodemode ? [subagentCodemode] : []),
       ...(subagentMcp && subagentResources
         ? [...subagentMcp.extensions, createSubagentMcpPolicyExtension(() => subagentResources)]
@@ -5670,19 +5680,17 @@ export async function startRpcSession(
     const services = await createAgentSessionServices({
       cwd: sessionCwd,
       agentDir,
+      ...(parentModelRuntime ? { modelRuntime: parentModelRuntime } : {}),
       settingsManager,
       resourceLoaderOptions: subagentResources
         ? {
             ...subagentExtensionLoaderOptions(subagentResources, configuredPackageRoots(sessionCwd, agentDir, settingsManager)),
             ...skillsBinding!.loaderOptions,
             extensionFactories: subagentExtensionFactories,
-            noPromptTemplates: true,
-            noThemes: true,
-            noContextFiles: true,
-            ...(chatOnly
-              ? { systemPrompt: " ", systemPromptOverride: () => undefined }
-              : {}),
-            appendSystemPrompt: subagentResources.appendSystemPrompt,
+            ...subagentPromptLoaderOptions({
+              appendSystemPrompt: subagentResources.appendSystemPrompt,
+              exactSystemPrompt: subagentExactPrompt,
+            }),
           }
         : chatOnly
           ? { ...CHAT_ONLY_RESOURCE_LOADER_OPTIONS, extensionFactories: [exactSystemPromptExtension] }

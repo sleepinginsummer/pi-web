@@ -323,12 +323,54 @@ function maskConnectionString(value: string, isReference: ReferenceTest, hidden?
   return { value: result.join(";"), masked };
 }
 
+/** 任意深度的一个 JSON 字符串成员 `"name": "value"`。 */
+const JSON_STRING_MEMBER = /"((?:[^"\\]|\\.)*)"(\s*:\s*)"((?:[^"\\]|\\.)*)"/g;
+
 /**
- * One value on its own: a `Name: value` header, a connection string, a
- * `NAME=value` pair, a phrase of several words (`Bearer …`, a whole command
- * line), a URL, or a bare token.
+ * 一个 JSON 对象或数组（例如 Smithery 的 `--config '{"braveApiKey":"…"}'` 或
+ * `--headers` 对象）：每个字符串成员按环境变量或请求头的规则掩码，其余文本原样保留。
+ */
+function maskJson(value: string, isReference: ReferenceTest, hidden?: HiddenParts): MaskedValue | undefined {
+  if (!/^\s*[[{]/.test(value)) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (typeof parsed !== "object" || parsed === null) return undefined;
+  } catch {
+    return undefined;
+  }
+  let masked = false;
+  const result = value.replace(JSON_STRING_MEMBER, (match, rawName: string, colon: string, rawValue: string) => {
+    let name: string;
+    let memberValue: string;
+    try {
+      name = JSON.parse(`"${rawName}"`) as string;
+      memberValue = JSON.parse(`"${rawValue}"`) as string;
+    } catch {
+      return match;
+    }
+    if (memberValue === "" || isReference(memberValue)) return match;
+    let replacement: string;
+    if (isSecretName(name)) {
+      hide(hidden, memberValue);
+      replacement = SECRET_MASK;
+    } else {
+      const inner = maskValue(memberValue, isReference, hidden);
+      if (!inner.masked) return match;
+      replacement = inner.value;
+    }
+    masked = true;
+    return `"${rawName}"${colon}${JSON.stringify(replacement)}`;
+  });
+  return { value: result, masked };
+}
+
+/**
+ * 单个值：JSON 对象、`Name: value` 请求头、连接字符串、`NAME=value` 键值对、
+ * 多词短语（`Bearer …` 或整条命令行）、URL，或无上下文的裸 token。
  */
 function maskValue(value: string, isReference: ReferenceTest, hidden?: HiddenParts): MaskedValue {
+  const json = maskJson(value, isReference, hidden);
+  if (json) return json;
   const header = /^([A-Za-z0-9_-]+):(\s*)([\s\S]*)$/.exec(value);
   if (header && header[3] !== "" && !header[3].startsWith("//") && isSecretName(header[1])) {
     const [, name, space, headerValue] = header;

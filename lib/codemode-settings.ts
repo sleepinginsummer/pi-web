@@ -9,6 +9,7 @@ import {
 } from "./global-settings-file";
 import { isToolModifier, resolveDefaultToolEntries } from "./powershell-settings";
 import { PROJECT_SETTINGS_MAX_BYTES, readRegularFileText } from "./regular-file";
+import { shortenText } from "./text-cut";
 
 // Code mode offers one choice (ADR 0006, "Code mode"):
 // - "automatic" writes nothing: `codemode` registers inactive, and the MCP
@@ -171,8 +172,7 @@ const INVALID_VALUE_MAX_CHARS = 60;
 
 /** A value pi does not use, as JSON shortened for a notice. */
 function invalidValueText(raw: unknown): string {
-  const json = JSON.stringify(raw) ?? String(raw);
-  return json.length > INVALID_VALUE_MAX_CHARS ? `${json.slice(0, INVALID_VALUE_MAX_CHARS - 1)}…` : json;
+  return shortenText(JSON.stringify(raw) ?? String(raw), INVALID_VALUE_MAX_CHARS);
 }
 
 /** Both global `codemode` settings, in one read. */
@@ -320,12 +320,11 @@ export function readProjectCodemodeMode(cwd: string): ProjectCodemodeMode | unde
 // ---------------------------------------------------------------------------
 
 /**
- * pi's `DEFAULT_CODEMODE_INLINE_BUDGET`: the estimated tokens (characters / 4)
- * the codemode tool's description spends on tool declarations when the
- * setting is unset or ignored. The SDK root does not export it;
- * `lib/codemode-settings.test.mjs` pins it to the SDK's value.
+ * pi 的 `SETTINGS_DEFAULTS.codemode.inlineBudget`：未设置或值无效时，系统提示的
+ * `codemode` 段用于列出工具声明的估算 token 数（字符数 / 4）。SDK 根入口不导出该值，
+ * 由 `lib/codemode-settings.test.mjs` 与 SDK 的默认值对照。
  */
-export const CODEMODE_INLINE_BUDGET_DEFAULT = 3000;
+export const CODEMODE_INLINE_BUDGET_DEFAULT = 0;
 /** The largest budget Settings saves. pi itself takes any finite number of 0 or more. */
 export const CODEMODE_INLINE_BUDGET_MAX = 1_000_000;
 

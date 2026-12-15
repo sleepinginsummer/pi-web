@@ -81,6 +81,9 @@ async function waitForSubagent<T>(
   }
 }
 
+/** `stop_subagent` 等待被中止的运行完成收尾（含工作树清理）的最长时间。 */
+export const SUBAGENT_STOP_WAIT_MS = 60_000;
+
 const SUBAGENT_CANDIDATE_LIMIT = 10;
 
 /**
@@ -167,6 +170,8 @@ export interface SubagentExtensionRuntime {
   resume(request: ResumeSubagentRequest): Promise<SubagentExecution>;
   get(sessionId: string): Promise<SubagentRunInfo | null>;
   steer(sessionId: string, message: string): Promise<void>;
+  /** 与 Stop 按钮相同的停止路径：取消排队、结束 MCP 等待或中止正在执行的回合。 */
+  abort(sessionId: string): Promise<void>;
   notifyParent(run: SubagentRunInfo): Promise<void>;
   markResultConsumed(run: Pick<SubagentRunInfo, "sessionId" | "completedAt">): void;
 }
@@ -488,6 +493,65 @@ export function createSubagentExtension(
             return { content: [{ type: "text", text: `Steering message sent to ${params.agent_id}.` }], details: undefined };
           } catch (error) {
             return { content: [{ type: "text", text: errorMessage(error) }], details: undefined, isError: true };
+          }
+        },
+      }));
+
+      pi.registerTool(defineTool({
+        name: "stop_subagent",
+        label: "Stop agent",
+        description: "Stop a queued or running subagent this session started, when its work is no longer needed. Its session is kept and can be continued later with Agent resume.",
+        exposure: SUBAGENT_TOOL_EXPOSURE,
+        parameters: Type.Object({
+          agent_id: Type.String({ description: "Subagent session ID." }),
+        }),
+        async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+          try {
+            const found = await runtime.get(params.agent_id);
+            if (!found) throw new Error(`Subagent not found: ${params.agent_id}`);
+            // 只有启动该运行的会话可以停止它，与其他会话的 Stop 按钮边界一致。
+            const callerId = ctx?.sessionManager?.getSessionId?.();
+            if (!callerId || found.parentSessionId !== callerId) {
+              throw new Error(`Subagent ${params.agent_id} was not started by this session.`);
+            }
+            let run = found;
+            if (!TERMINAL_SUBAGENT_STATUSES.has(run.status)) {
+              try {
+                await runtime.abort(params.agent_id);
+              } catch (error) {
+                // 查找与中止之间运行已结束：按最新状态返回，而不是把停止失败抛给模型。
+                const latest = await runtime.get(params.agent_id);
+                if (!latest || !TERMINAL_SUBAGENT_STATUSES.has(latest.status)) throw error;
+              }
+              const settled = await waitForSubagent(async (pollSignal) => {
+                for (;;) {
+                  const latest = await runtime.get(params.agent_id);
+                  pollSignal.throwIfAborted();
+                  if (!latest || TERMINAL_SUBAGENT_STATUSES.has(latest.status)) return latest ?? run;
+                  await pollDelay(pollSignal);
+                }
+              }, SUBAGENT_STOP_WAIT_MS, signal);
+              if (!settled) {
+                return {
+                  content: [{ type: "text", text: `Stop requested for subagent ${params.agent_id}; it has not ended yet. Its report will arrive on its own when it does.` }],
+                  details: subagentToolDetails(run),
+                };
+              }
+              run = settled;
+            }
+            // 调用方已知运行结果：标记已消费，避免随后再收到完成通知。
+            if (TERMINAL_SUBAGENT_STATUSES.has(run.status)) runtime.markResultConsumed(run);
+            return {
+              content: [{ type: "text", text: subagentFinalText(run) }],
+              details: subagentToolDetails(run),
+              ...(run.status === "failed" ? { isError: true } : {}),
+            };
+          } catch (error) {
+            return {
+              content: [{ type: "text", text: withSubagentCandidates(errorMessage(error), ctx?.sessionManager) }],
+              details: undefined,
+              isError: true,
+            };
           }
         },
       }));

@@ -77,6 +77,8 @@ const PROMPT_WAIT_MS = 10_000;
  */
 const REPLACE_WAIT_MS = 5_000;
 const LIST_METHODS = new Set(["tools/list"]);
+/** MCP 2026-07-28 无状态修订版本（pi-mcp 的 `STATELESS_PROTOCOL_VERSION`）。 */
+const STATELESS_PROTOCOL_VERSION = "2026-07-28";
 
 /**
  * PI_WEB_MCP_IDLE_MS: how long a session's MCP servers stay connected after its
@@ -158,7 +160,8 @@ export function untrustedProjectServerEntries(cwd: string): [name: string, value
       length += read;
     }
     if (length > stats.size) return [];
-    const parsed: unknown = JSON.parse(buffer.toString("utf8", 0, length));
+    // 丢掉开头的 UTF-8 BOM，与 SDK 的 `loadMcpConfig()` 一致。
+    const parsed: unknown = JSON.parse(buffer.toString("utf8", 0, length).replace(/^\uFEFF/, ""));
     return isRecord(parsed) && isRecord(parsed.mcpServers) ? Object.entries(parsed.mcpServers) : [];
   } catch {
     // Missing, unreadable, swapped for a link, or not JSON: there are no names to report.
@@ -203,15 +206,13 @@ interface ObservedTransport {
 }
 
 /**
- * Report when a connection is ready, meaning the extension has registered its
- * tools, or when its transport closed first. The client sends `initialize`,
- * then `notifications/initialized`, then lists tools when the server's
- * capabilities offer them, a page at a time (resources only when a resource
- * tool asks, since pi 1.2); the extension registers the tools in the same
- * microtask chain that settles the last list. So once every list request is
- * answered and a macrotask passed without another one, the tools are
- * registered. Listening adds a listener and an own `send` on the
- * instance; the transport keeps its class, which the SDK checks.
+ * 报告连接何时就绪（即扩展已注册其工具），或传输层先关闭。
+ * 客户端先发 `initialize`，再发 `notifications/initialized`；在 MCP 2026-07-28
+ * （pi 1.8 起）中两者被对 `server/discover` 的应答取代。随后若服务器能力提供
+ * 工具则分页列举（自 pi 1.2 起仅当资源工具请求时才列资源）；扩展在解析最后一个
+ * 列表应答的同一条微任务链中注册工具。因此每个列表请求都获得应答、且经过一个
+ * 宏任务仍没有新请求后，工具已注册。监听会给实例增加监听器以及实例自身的 `send`
+ * 属性；传输对象保持其类不变，SDK 会检查 `instanceof`。
  */
 export function watchConnection(transport: ObservedTransport, done: (outcome: "ready" | "closed") => void): void {
   let finished = false;
@@ -219,6 +220,7 @@ export function watchConnection(transport: ObservedTransport, done: (outcome: "r
   let expectsLists: boolean | undefined;
   let listsSent = 0;
   const pending = new Set<unknown>();
+  const discoverIds = new Set<unknown>();
   const finish = (outcome: "ready" | "closed") => {
     if (finished) return;
     finished = true;
@@ -237,6 +239,8 @@ export function watchConnection(transport: ObservedTransport, done: (outcome: "r
       if (message.id !== undefined && LIST_METHODS.has(message.method)) {
         pending.add(message.id);
         listsSent += 1;
+      } else if (message.id !== undefined && message.method === "server/discover") {
+        discoverIds.add(message.id);
       } else if (message.id === undefined && message.method === "notifications/initialized") {
         initialized = true;
         check();
@@ -246,6 +250,7 @@ export function watchConnection(transport: ObservedTransport, done: (outcome: "r
   };
   transport.onMessage((message) => {
     if (!isRecord(message) || message.method !== undefined || message.id === undefined) return;
+    if (discoverIds.delete(message.id) && isRecord(message.result)) initialized = true;
     if (expectsLists === undefined && isRecord(message.result) && isRecord(message.result.capabilities)) {
       const { capabilities } = message.result;
       // As the SDK decides: tools when the capability is set.
@@ -261,8 +266,11 @@ export function watchConnection(transport: ObservedTransport, done: (outcome: "r
 /** What one transport of a server did, as `watchTransport()` reports it. */
 export type McpTransportEvent =
   | { type: "ready" }
-  /** It closed before the server was ready: the connection failed, or the server asked for a sign-in. */
-  | { type: "failed"; authRequired: boolean; error?: unknown; stderr?: string }
+  /**
+   * 在服务器就绪前关闭：连接失败，或服务器要求登录。`restarts`：服务器拒绝了
+   * `initialize`，SDK 会用 MCP 2026-07-28 再启动它一次（见 `watchTransport()`）。
+   */
+  | { type: "failed"; authRequired: boolean; error?: unknown; stderr?: string; restarts?: boolean }
   /**
    * It closed after it was ready: `dropped` when it closed by itself (a stdio
    * server that exited), not when the client closed it (a session ending, a
@@ -289,28 +297,42 @@ function asksForSignIn(error: unknown, usesOAuth: boolean): boolean {
 }
 
 /**
- * Follow one transport for its whole life: ready or failed, as
- * `watchConnection()` decides, then whether it closes afterwards. Like that,
- * it adds listeners and own `start`, `send` and `close` properties on the
- * instance, never a wrapper object. What it notes along the way:
- * - the first error `start` or a request's `send` rejected with (a spawn
- *   failure, an HTTP error), or the server's error answer to `initialize`; a
- *   request on a transport already closed says nothing and is skipped;
- * - whether one of those asked for a sign-in;
- * - whether anything called `close()`: a transport closing on its own is a
- *   drop, one the client closed is not news;
- * - a stdio server's stderr, read when it closes.
+ * 跟踪一个传输对象的完整生命周期：按 `watchConnection()` 判定就绪或失败，之后跟踪
+ * 是否关闭。与它一样，只给实例添加监听器和自有 `start`、`send`、`close` 属性，从不
+ * 包装成别的对象。沿途记录：
+ * - `start` 或请求 `send` 首个拒绝的错误（启动失败、HTTP 错误），或服务器对
+ *   `initialize` / `server/discover`（MCP 2026-07-28 无 `initialize`）的错误应答；
+ *   已关闭传输上的请求不说什么并跳过；
+ * - 这些错误中是否有要求登录的；
+ * - 是否调用过 `close()`：传输自行关闭算掉线，客户端关闭不算新消息；
+ * - stdio 服务器关闭时读取的 stderr。
+ *
+ * `mayRestart` 适用于未配置 `protocol` 的 stdio 服务器。SDK（pi 1.8）会对以错误
+ * 应答 `initialize` 的服务器再请求 `server/discover`，若后者也未超时地失败，则用
+ * 2026-07-28 再启动服务器一次，因为该修订版本的部分服务器会在拒绝 `initialize` 后
+ * 退出。这种失败带 `restarts`；下一传输代表该服务器。客户端放弃（在请求未应答时
+ * 关闭传输）的 `server/discover` 算超时，SDK 报告失败；但写请求失败不算——服务器
+ * 已退出，客户端可能在传输自身的关闭事件到达前就关闭了传输。
  */
 export function watchTransport(
   transport: ObservedTransport,
   usesOAuth: boolean,
   report: (event: McpTransportEvent) => void,
+  mayRestart = false,
 ): void {
   let ready = false;
   let authRequired = false;
   let failure: unknown;
   let closeCalled = false;
   let initializeId: unknown;
+  let initializeRejected = false;
+  let discoverId: unknown;
+  /** 在 `server/discover` 应答前为 undefined，之后表示该应答是否为 result。 */
+  let discovered: boolean | undefined;
+  /** 写 `server/discover` 失败：服务器已退出（EPIPE），属于连接丢失而非超时。 */
+  let discoverLost = false;
+  const restarts = () => mayRestart && initializeRejected && discovered !== true
+    && !(closeCalled && discoverId !== undefined && discovered === undefined && !discoverLost);
   const note = (error: unknown) => {
     if (asksForSignIn(error, usesOAuth)) authRequired = true;
     else if (failure === undefined && errorName(error) !== "McpConnectionClosedError") failure = error;
@@ -324,7 +346,13 @@ export function watchTransport(
       ready = true;
       report({ type: "ready" });
     } else {
-      report({ type: "failed", authRequired, ...(failure === undefined ? {} : { error: failure }), ...stderr() });
+      report({
+        type: "failed",
+        authRequired,
+        ...(failure === undefined ? {} : { error: failure }),
+        ...stderr(),
+        ...(restarts() ? { restarts: true } : {}),
+      });
     }
   });
   if (typeof transport.start === "function") {
@@ -334,11 +362,15 @@ export function watchTransport(
       throw error;
     });
   }
-  // watchConnection's own `send`, which this one calls in turn.
+  // 调用的是 watchConnection 包装过的 send，因此这里包在它外层。
   const send = transport.send;
   transport.send = (message: unknown) => {
-    if (isRecord(message) && message.method === "initialize" && message.id !== undefined) initializeId = message.id;
+    if (isRecord(message) && message.id !== undefined) {
+      if (message.method === "initialize") initializeId = message.id;
+      else if (message.method === "server/discover" && discoverId === undefined) discoverId = message.id;
+    }
     return send.call(transport, message).catch((error: unknown) => {
+      if (isRecord(message) && message.id !== undefined && message.id === discoverId) discoverLost = true;
       note(error);
       throw error;
     });
@@ -351,10 +383,16 @@ export function watchTransport(
     };
   }
   transport.onMessage((message) => {
-    if (failure !== undefined || initializeId === undefined || !isRecord(message) || message.id !== initializeId) return;
-    if (isRecord(message.error) && typeof message.error.message === "string") failure = message.error.message;
+    if (!isRecord(message) || message.method !== undefined || message.id === undefined) return;
+    const handshake = message.id === initializeId || message.id === discoverId;
+    if (!handshake) return;
+    // 无状态修订版本上的 result 也算拒绝：该修订版本没有握手。
+    if (message.id === initializeId && (message.error !== undefined
+      || (isRecord(message.result) && message.result.protocolVersion === STATELESS_PROTOCOL_VERSION))) initializeRejected = true;
+    if (message.id === discoverId) discovered = message.error === undefined;
+    if (failure === undefined && isRecord(message.error) && typeof message.error.message === "string") failure = message.error.message;
   });
-  // After watchConnection's listener, which reports a close before ready itself.
+  // 排在 watchConnection 的监听器之后；后者会在就绪前自行报告关闭。
   transport.onClose(() => {
     if (ready) report({ type: "closed", dropped: !closeCalled, authRequired, ...stderr() });
   });
@@ -541,6 +579,11 @@ class ConnectAttempt {
   current: object | undefined;
   /** What this attempt last wrote to the status store. */
   recorded: McpSessionStatus | undefined;
+  /**
+   * 服务器拒绝 `initialize` 后、SDK 再次启动它期间，该传输的失败信息
+   * （`watchTransport()`）：若重启后仍失败，attempt 按 SDK 的方式读取该拒绝信息。
+   */
+  rejection: { error: string; stderr?: string } | undefined;
   private readonly startedListeners = new Set<() => void>();
   private readonly settledListeners = new Set<() => void>();
 
@@ -739,19 +782,27 @@ class HostInstance {
       return redactor(text);
     };
     const stderr = (text: string | undefined) => (text === undefined ? {} : { stderr: maskStatusStderr(text, redact) });
+    const mayRestart = !("url" in entry.config) && entry.config.protocol === undefined;
     watchTransport(transport as unknown as ObservedTransport, usesOAuth, (event) => {
       // An attempt the host let go still settles, for a prompt still waiting on it; `update()` records nothing for it.
       if (attempt.current !== transport) return;
       if (event.type === "ready") {
+        attempt.rejection = undefined;
         // Before the update, which lets a waiting prompt go on.
         if (!attempt.released) this.restoreLoadedTools(entry.name, attempt);
         this.update(attempt, "ready");
       } else if (event.type === "failed") {
-        if (event.authRequired) this.update(attempt, "needs-auth");
-        else {
-          const error = event.error === undefined ? NOT_READY_MESSAGE : errorMessage(event.error);
-          this.update(attempt, "failed", { error: maskStatusError(error, redact), ...stderr(event.stderr) });
+        const error = event.error === undefined ? NOT_READY_MESSAGE : errorMessage(event.error);
+        const failure = { error: maskStatusError(error, redact), ...stderr(event.stderr) };
+        if (event.restarts && !event.authRequired && !attempt.released) {
+          // 仍保持 connecting：SDK 会再次启动服务器，若仍失败则报告本次拒绝信息。
+          attempt.rejection = failure;
+          return;
         }
+        const rejection = attempt.rejection;
+        attempt.rejection = undefined;
+        if (event.authRequired) this.update(attempt, "needs-auth");
+        else this.update(attempt, "failed", rejection ? { ...rejection, ...(failure.stderr ? { stderr: failure.stderr } : {}) } : failure);
       } else if (event.authRequired) {
         // A later request asked for a sign-in, and the SDK dropped the client to wait for one.
         this.update(attempt, "needs-auth");
@@ -759,7 +810,7 @@ class HostInstance {
         this.update(attempt, "disconnected", stderr(event.stderr));
       }
       // Closed by the client otherwise: a reconnect opens the next transport, and a session that ends lets go first.
-    });
+    }, mayRestart);
   }
 
   sync(): Promise<void> {

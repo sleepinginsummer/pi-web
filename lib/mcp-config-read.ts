@@ -268,12 +268,13 @@ function readProjectFile(cwd: string, allowedRoots: Set<string>): { info: McpCon
 
 /** The file's `mcpServers` entries, parsed as the SDK's `loadMcpConfig()` parses them. */
 function parseConfigText(info: McpConfigFileInfo, text: string): [name: string, value: unknown][] {
+  // 剥离开头的 UTF-8 BOM，与 SDK 的 `loadMcpConfig()` 一致。
+  const source = text.replace(/^\uFEFF/, "");
   let parsed: unknown;
   try {
-    // No byte-order mark is stripped: the SDK does not strip one either.
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(source);
   } catch (error) {
-    problem(info, "unparsable", jsonErrorMessage(error, text));
+    problem(info, "unparsable", jsonErrorMessage(error, source));
     return [];
   }
   if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
@@ -306,6 +307,7 @@ function readAuthState(agentDir: string): McpAuthState | undefined {
   const state: McpAuthState = new Map();
   if (!existsSync(path)) return state;
   try {
+    // 不剥离开头的 BOM：SDK 凭据存储也不剥离，带 BOM 的文件读不出 token，状态保持未知。
     const text = readFileSync(path, "utf8");
     if (!text.trim()) return state;
     const parsed: unknown = JSON.parse(text);

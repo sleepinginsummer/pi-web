@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fsyncSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { readJsonlByteLines } from "./jsonl-byte-lines";
@@ -27,7 +27,7 @@ interface AdaptedManager extends SessionManager {
   replaceEntryReferences(entries: Entry[]): void;
 }
 interface AdaptedFactory {
-  openWithPreloadedEntries(path: string, entries: Entry[]): AdaptedManager;
+  openWithPreloadedEntries(path: string, entries: Entry[], sessionDir?: string, cwdOverride?: string): AdaptedManager;
 }
 const KEY = Symbol.for("pi-web:runtime-entry-storage:v1");
 export const RUNTIME_ENTRY_STORAGE_MIN_BYTES = 32 * 1024 * 1024;
@@ -215,14 +215,33 @@ export class RuntimeEntryStorage {
       id = typeof record.view.parentId === "string" ? record.view.parentId : null;
     }
     branch.reverse();
-    const compaction = branch.findLast((record) => record.view.type === "compaction");
+    let compactionIndex = -1;
+    for (let index = branch.length - 1; index >= 0; index--) {
+      if (branch[index].view.type === "compaction") {
+        compactionIndex = index;
+        break;
+      }
+    }
     // 没有压缩的旧分支仍需完整输入；必须实际保热并计入容量预算。
-    const fullBranch = () => new Set(branch.map((record) => record.view.id as string));
-    if (!compaction) return fullBranch();
+    if (compactionIndex < 0) return new Set(branch.map((record) => record.view.id as string));
+    // 与 SDK 的 buildContextEntries() 保持同一保留口径：最新压缩条目、它之前的
+    // firstKeptEntryId 起非 system 条目，以及压缩之后的全部条目。
+    const hot = new Set<string>();
+    const compaction = branch[compactionIndex];
+    hot.add(compaction.view.id as string);
     const firstKept = compaction.view.firstKeptEntryId;
-    const start = firstKept === null ? branch.indexOf(compaction)
-      : typeof firstKept === "string" ? branch.findIndex((record) => record.view.id === firstKept) : -1;
-    return start < 0 ? fullBranch() : new Set(branch.slice(start).map((record) => record.view.id as string));
+    let foundFirstKept = false;
+    for (let index = 0; index < compactionIndex; index++) {
+      const view = branch[index].view;
+      if (view.id === firstKept) foundFirstKept = true;
+      const message = view.message;
+      const isSystem = view.type === "message" && object(message) && message.role === "system";
+      if (foundFirstKept && !isSystem) hot.add(view.id as string);
+    }
+    for (let index = compactionIndex + 1; index < branch.length; index++) {
+      hot.add(branch[index].view.id as string);
+    }
+    return hot;
   }
 
   bind(manager: AdaptedManager): void {
@@ -315,6 +334,8 @@ export class RuntimeEntryStorage {
     const targetVersion = version(target);
     const mode = statSync(target, { throwIfNoEntry: false })?.mode;
     const temporary = join(dirname(target), "." + randomUUID() + ".session-storage-tmp");
+    // SDK 1.8 起 _rewriteFile() 会按需创建目录；适配器接管后必须保留同样的行为。
+    mkdirSync(dirname(target), { recursive: true });
     const fd = openSync(temporary, "wx", 0o600);
     try {
       try {
@@ -394,22 +415,32 @@ export function attachRuntimeEntryStorage(manager: SessionManager, threshold = R
   new RuntimeEntryStorage(manager.getSessionFile() ?? "", threshold).bind(adapted);
 }
 
-export function openRuntimeSessionManager(filePath: string, threshold = RUNTIME_ENTRY_STORAGE_MIN_BYTES): SessionManager {
+export function openRuntimeSessionManager(
+  filePath: string,
+  threshold = RUNTIME_ENTRY_STORAGE_MIN_BYTES,
+  sessionDir?: string,
+  cwdOverride?: string,
+): SessionManager {
   if (statSync(filePath).size < threshold) {
-    const manager = SessionManager.open(filePath);
+    const manager = SessionManager.open(filePath, sessionDir, cwdOverride);
     attachRuntimeEntryStorage(manager, threshold);
     return manager;
   }
   const storage = new RuntimeEntryStorage(filePath, threshold);
   const loaded = storage.load();
   if (!loaded) {
-    const manager = SessionManager.open(filePath);
+    const manager = SessionManager.open(filePath, sessionDir, cwdOverride);
     attachRuntimeEntryStorage(manager, threshold);
     return manager;
   }
   const factory = SessionManager as unknown as AdaptedFactory;
   if (typeof factory.openWithPreloadedEntries !== "function") throw new Error("SDK 存储补丁未安装，请运行 npm install 并重启服务");
-  const manager = factory.openWithPreloadedEntries(filePath, [loaded.header, ...loaded.entries]);
+  const manager = factory.openWithPreloadedEntries(
+    filePath,
+    [loaded.header, ...loaded.entries],
+    sessionDir,
+    cwdOverride,
+  );
   storage.bind(manager);
   return manager;
 }

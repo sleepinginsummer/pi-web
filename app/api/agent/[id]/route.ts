@@ -15,7 +15,7 @@ import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
 import { syncTeamMemberToolsFromSession } from "@/lib/team-runtime";
 import { EXTENSION_REPORTED_CODE } from "@/lib/agent-client";
 import { readSessionMcpSnapshot } from "@/lib/session-mcp";
-import { errorMessage } from "@/lib/errors";
+import { errorMessage, sessionRequestErrorStatus } from "@/lib/errors";
 import { traceRequest, type RequestDiagnostics } from "@/lib/request-diagnostics";
 
 /**
@@ -171,7 +171,6 @@ export async function POST(
     }
     // Read by its fields: the wrapper that threw may come from another route's bundle.
     const missingCwd = missingCwdFromBody(error);
-    const status = (error as { status?: number })?.status;
     return NextResponse.json({
       error: errorMessage(error),
       ...(missingCwd ? cwdMissingBody(missingCwd) : {}),
@@ -180,7 +179,7 @@ export async function POST(
       ...(commandType && getSubmitMode(commandType) && !promptAccepted
         ? { code: "prompt_rejected", accepted: false }
         : {}),
-    }, { status: status === 404 ? status : 500 });
+    }, { status: sessionRequestErrorStatus(error) });
   } finally {
     diagnostics?.finish("rejected");
   }
