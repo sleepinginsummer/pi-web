@@ -11,7 +11,7 @@ const jiti = createJiti(import.meta.url, {
   jsx: { runtime: "automatic" },
   tsconfigPaths: true,
 });
-const { CompactionSummaryDetails, MessageView, ThinkingBlock, formatToolDuration, getTokenEstimateText, getToolCallInputText, replaceUserMessageText } = await jiti.import("./MessageView.tsx");
+const { CompactionSummaryDetails, MessageView, ThinkingBlock, formatToolDuration, getTokenEstimateText, getToolCallInputText, replaceUserMessageText, customMessagePreview } = await jiti.import("./MessageView.tsx");
 const { I18nContext } = await jiti.import("@/hooks/useI18n");
 const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
 const I18nProvider = createEnglishTestProvider(I18nContext);
@@ -479,6 +479,9 @@ test("offers compaction on an unanswered truncation and keeps its error with the
   assert.match(html, /Compact context/);
   assert.match(html, /generation hit the token cap/);
   assert.equal(compacted, 0);
+  // 点击事件不能被当作压缩提示词传给 handleCompact(customInstructions)。
+  const status = readFileSync(new URL("./AssistantMessageStatus.tsx", import.meta.url), "utf8");
+  assert.match(status, /onClick=\{\(\) => onCompact\(\)\}/);
 });
 
 test("renders the provider error card before partial assistant content", () => {
@@ -1171,4 +1174,45 @@ test("折叠态的工具调用仍保留状态边框（成功绿 / 失败红 / �
   assert.match(running, /rgba\(245,158,11,0\.45\)/, "运行中的折叠行用琥珀框");
   assert.match(running, /rgba\(245,158,11,0\.05\)/, "运行中的折叠行保留淡琥珀底");
   assert.match(running, /background:#f59e0b/, "运行中的状态点是琥珀色");
+});
+
+test("工具卡片在拿到最终结果前保持待定态，与 pi 的 TUI 一致（#2064）", () => {
+  const block = { type: "toolCall", toolCallId: "call-bash-state", toolName: "bash", input: { command: "sleep 5" } };
+  const message = { role: "assistant", provider: "anthropic", model: "claude-test", content: [block] };
+  const stateOf = (props) => renderMessage(message, props).match(/data-tool-state="(\w+)"/)?.[1];
+  const output = (isError) => ({ role: "toolResult", toolCallId: block.toolCallId, toolName: "bash", content: [{ type: "text", text: "out" }], isError });
+
+  assert.equal(stateOf({ toolResults: new Map() }), "pending", "还没有结果");
+  // shell 的实时输出只是部分结果，计时器仍在走时还是待定态。
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]), toolClocks: new Map([[block.toolCallId, { startedAt: 0 }]]) }), "pending");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]), toolClocks: new Map([[block.toolCallId, { durationMs: 5000 }]]) }), "done");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(false)]]) }), "done");
+  assert.equal(stateOf({ toolResults: new Map([[block.toolCallId, output(true)]]) }), "error");
+  // 中止的消息不会执行它的工具调用：没有结果也不会变成待定态。
+  assert.equal(stateOf({ toolResults: new Map(), message: { ...message, stopReason: "aborted", errorMessage: "stop" } }), "done");
+});
+
+test("折叠自定义消息预览不会以半个 emoji 结尾（#2052）", () => {
+  // 299 个字母后跟一个 emoji，其两个 UTF-16 码元跨过第 300 个位置。
+  const preview = customMessagePreview(`${"a".repeat(299)}\u{1F680} and more`);
+  assert.equal(preview, "a".repeat(299));
+  assert.equal(preview.isWellFormed(), true);
+  assert.equal(customMessagePreview(`${"a".repeat(298)}\u{1F680} and more`), `${"a".repeat(298)}\u{1F680}`);
+});
+
+test("apply_patch 头部的文件列表不会以半个 emoji 结尾（#2052）", () => {
+  // 拼接后的路径在第 120 个码元处截断：119 个字母后紧跟 emoji。
+  const html = renderMessage({
+    role: "assistant",
+    provider: "openai",
+    model: "gpt-test",
+    content: [{
+      type: "toolCall",
+      toolCallId: "call-patch-emoji",
+      toolName: "apply_patch",
+      input: { input: `*** Begin Patch\n*** Add File: ${"a".repeat(119)}\u{1F680}.md\n+x\n*** End Patch` },
+    }],
+  });
+  assert.match(html, new RegExp(`${"a".repeat(119)}<`));
+  assert.doesNotMatch(html, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
 });

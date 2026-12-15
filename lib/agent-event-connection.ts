@@ -55,6 +55,11 @@ export interface AgentEventConnectionOptions {
    */
   staleAfterMs?: number;
   onUnexpectedError?(error: unknown): void;
+  /**
+   * 曾经就绪的流断开后又连上（在它的 `connected` 事件之后）：期间发出的事件已经丢了，
+   * 页面要补读漏掉的内容。主动关闭之后不回调（#2070）。
+   */
+  onResumed?(sessionId: string): void;
 }
 
 const EVENT_SOURCE_OPEN = 1;
@@ -65,6 +70,8 @@ export class AgentEventConnection {
   private retry: { sessionId: string; timer: ReturnType<typeof setTimeout>; dueAt: number } | null = null;
   private retryGeneration = 0;
   private endedSessionId: string | null = null;
+  /** 曾经存活过、随后断开的会话；它下一次 `connected` 要触发 `onResumed`（#2070）。 */
+  private lostSessionId: string | null = null;
   // Bookkeeping for snapshot() only: nothing here decides what the connection does.
   private opens = 0;
   private retries = 0;
@@ -82,6 +89,8 @@ export class AgentEventConnection {
     if (this.current || this.retry || openError) this.lastClose = { reason: reason ?? null, at: Date.now() };
     this.stopRetrying();
     if (this.current) this.discard(this.current, new AgentEventConnectionError("closed"));
+    // 主动关闭（切会话、释放、会话结束）后调用方自己会读，不触发重连补读。
+    this.lostSessionId = null;
   }
 
   /** What the connection holds now, as a plain copy. Reads fields only: it opens, closes and arms nothing. */
@@ -151,6 +160,7 @@ export class AgentEventConnection {
     if (this.current) {
       this.lastClose = { reason: "replaced", at: Date.now() };
       this.discard(this.current, new AgentEventConnectionError("closed"));
+      if (this.lostSessionId !== sessionId) this.lostSessionId = null;
     }
 
     let source: AgentEventSourceLike;
@@ -245,6 +255,10 @@ export class AgentEventConnection {
       }
       connection.events += 1;
       this.options.onEvent(event);
+      if (event.type === "connected" && this.lostSessionId === sessionId && this.current === connection) {
+        this.lostSessionId = null;
+        this.options.onResumed?.(sessionId);
+      }
     };
     source.onerror = () => {
       this.fail(connection, new AgentEventConnectionError("closed"), "error");
@@ -262,6 +276,8 @@ export class AgentEventConnection {
   }
 
   private discard(connection: Connection, error: AgentEventConnectionError): void {
+    // 已经就绪过的流被丢弃（断网、看门狗、重试耗尽）：记住会话，等下次 connected 补读。
+    if (connection.attempt.ready && this.current === connection) this.lostSessionId = connection.sessionId;
     if (connection.watchdog !== null) clearInterval(connection.watchdog);
     connection.watchdog = null;
     connection.attempt.fail(error);

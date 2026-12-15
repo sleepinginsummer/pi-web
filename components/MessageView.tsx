@@ -13,12 +13,13 @@ import { createDraftFromUserMessage, type ChatDraft } from "@/lib/draft-store";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { parseCompactionSummary } from "@/lib/compaction-summary";
-import { CustomMessageView } from "./CustomMessageView";
+import { CustomMessageView, customMessagePreview } from "./CustomMessageView";
 import { CopyActionIcon, MessageActions, createForkAction, type MessageAction } from "./MessageActions";
 import { useMessageActionsReveal } from "./useMessageActionsReveal";
 import { formatMessageTime as formatTime, getMessageImages, getMessageText, MessageImage } from "./MessageContentPrimitives";
 import { getAssistantErrorMessage, getThinkingPreview, isAssistantAborted, isAssistantBodyBlock, isAssistantTruncated, isDisplayableAssistantBlock, isHiddenCustomMessage, splitThinkingPieces } from "@/lib/message-display";
 import { stripAnsi } from "@/lib/ansi";
+import { sliceText } from "@/lib/text-cut";
 import { formatTurnDuration, recordedMs } from "@/lib/turn-duration";
 import { type ToolClock, type ToolClocks } from "@/lib/tool-clock";
 import { ToolTiming } from "./ToolTiming";
@@ -61,6 +62,7 @@ import type {
 } from "@/lib/types";
 import { isRecord } from "@/lib/is-record";
 import { errorMessage } from "@/lib/errors";
+export { customMessagePreview };
 
 /** 将 provider/id 对应的配置展示名投影到消息元信息，保留响应模型作为回退。 */
 export function getModelDisplayName(provider: string, responseModel: string, modelNames?: Record<string, string>): string {
@@ -1262,6 +1264,19 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
   const imageUnsupportedBy = readImageUnsupportedModel(block.toolName, result?.details);
   const codemodeCallCount = codemode ? codemode.calls.length + codemode.omitted : 0;
   const running = timingRunning ?? (!notRun && (clock ? "startedAt" in clock : isStreamingInput || result?.isPartial === true));
+  // 工具调用拿到最终结果前保持“待定”态：流式输出只是部分结果，计时器还在走时也算运行中（#2064）。
+  // 已经中止、不会执行的调用不算待定，保持原来的未执行外观。
+  const pending = !isError && !notRun && (
+    timingRunning === true
+    || result === undefined
+    || result.isPartial === true
+    || (clock !== undefined && "startedAt" in clock)
+  );
+  const divider = isError
+    ? "1px solid rgba(248,113,113,0.25)"
+    : pending
+      ? "1px solid rgba(245,158,11,0.25)"
+      : "1px solid rgba(34,197,94,0.2)";
   const previewText = isStreamingInput
     ? t("chat.generatingToolInput")
     : (patchLabel ?? (codemode ? codemodeScriptPreview(codemode.code) : toolInputPreview(block.input, resultPatchPath, block.toolName, cwd)));
@@ -1274,6 +1289,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
       data-process-selected={timelineSelected || undefined}
       className={expanded ? undefined : "tool-call-row"}
       data-tool-status={isError ? "error" : notRun ? "not-run" : result && !result.isPartial ? "completed" : "running"}
+      data-tool-state={isError ? "error" : pending ? "pending" : "done"}
       style={{
         borderRadius: 7,
         overflow: "hidden",
@@ -1284,14 +1300,14 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
           ? "1px solid rgba(248,113,113,0.45)"
           : notRun
             ? "1px solid var(--border)"
-            : running || !result
+            : pending
               ? "1px solid rgba(245,158,11,0.45)"
               : "1px solid rgba(34,197,94,0.25)",
         background: isError
           ? "rgba(248,113,113,0.05)"
           : notRun
             ? undefined
-            : running || !result
+            : pending
               ? "rgba(245,158,11,0.05)"
               : "rgba(34,197,94,0.04)",
       }}
@@ -1318,7 +1334,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
         >
           <span
             aria-hidden
-            style={{ flexShrink: 0, width: 7, height: 7, borderRadius: "50%", background: isError ? "#f87171" : notRun ? "var(--text-dim)" : running || !result ? "#f59e0b" : "#16a34a" }}
+            style={{ flexShrink: 0, width: 7, height: 7, borderRadius: "50%", background: isError ? "#f87171" : notRun ? "var(--text-dim)" : pending ? "#f59e0b" : "#16a34a" }}
           />
           <span
             title={block.toolName}
@@ -1401,7 +1417,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
                   style={{
                     padding: "6px 10px 8px",
                     background: "var(--bg-subtle)",
-                    borderTop: isError ? "1px solid rgba(248,113,113,0.25)" : "1px solid rgba(34,197,94,0.2)",
+                    borderTop: divider,
                   }}
                 >
                   <ToolFieldRows fields={toolFields} />
@@ -1416,7 +1432,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
                     lineHeight: 1.5,
                     overflow: "auto",
                     background: "var(--bg-subtle)",
-                    borderTop: isError ? "1px solid rgba(248,113,113,0.25)" : "1px solid rgba(34,197,94,0.2)",
+                    borderTop: divider,
                     whiteSpace: "pre-wrap",
                     wordBreak: "break-all",
                   }}
@@ -1429,19 +1445,19 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
 
             {/* ── Expanded: the calls a codemode script made ── */}
             {codemode && (
-              <CodemodeCallList calls={codemode.calls} omitted={codemode.omitted} isError={isError} />
+              <CodemodeCallList calls={codemode.calls} omitted={codemode.omitted} divider={divider} />
             )}
 
             {/* ── Expanded: a pending edit's diff, from its arguments ── */}
             {editPreview && (
-              <div style={{ borderTop: "1px solid rgba(34,197,94,0.15)", background: "var(--bg)" }}>
+              <div style={{ borderTop: divider, background: "var(--bg)" }}>
                 <SplitFilesView files={editPreview} />
               </div>
             )}
 
             {/* ── Expanded: applied-patch split diff ── */}
             {patchFiles && (
-              <div style={{ borderTop: "1px solid rgba(34,197,94,0.15)", background: "var(--bg)" }}>
+              <div style={{ borderTop: divider, background: "var(--bg)" }}>
                 <SplitFilesView files={patchFiles} />
               </div>
             )}
@@ -1454,6 +1470,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
                 images={[]}
                 isEmpty={resultIsEmpty}
                 isError={isError}
+                pending={pending}
               />
             )}
             {result && !patchFiles && !codemodeRunning && (
@@ -1468,6 +1485,7 @@ function ToolCallBlock({ block, result, notRun, duration, clock, onOpenSubagent,
                   images={[]}
                   isEmpty={resultIsEmpty}
                   isError={isError}
+                  pending={pending}
                 />
               )
             )}
@@ -1816,7 +1834,7 @@ function getApplyPatchFiles(block: ToolCallContent, result?: ToolResultMessage):
 function summarizeApplyPatchInput(block: ToolCallContent): string | null {
   const paths = extractApplyPatchPaths(getApplyPatchInputText(block.input, block.rawInput));
   if (paths.length === 0) return null;
-  return paths.join(", ").slice(0, 120);
+  return sliceText(paths.join(", "), 0, 120);
 }
 
 function getResultDiff(result: ToolResultMessage): ResultDiff | null {
@@ -1850,18 +1868,20 @@ export function readImageUnsupportedModel(toolName: string, details: unknown): s
   return typeof model === "string" && model !== "" ? model : null;
 }
 
-function PairedResult({ text, textBlocks, images, isEmpty, isError }: {
+function PairedResult({ text, textBlocks, images, isEmpty, isError, pending = false }: {
   text: string;
   textBlocks: TextContent[];
   images: ImageContent[];
   isEmpty: boolean;
   isError: boolean;
+  /** 工具还在运行时的部分输出，分隔线跟随待定态。 */
+  pending?: boolean;
 }) {
   const { t } = useI18n();
   return (
     <div
       style={{
-        borderTop: `1px solid ${isError ? "rgba(248,113,113,0.3)" : "rgba(34,197,94,0.15)"}`,
+        borderTop: `1px solid ${isError ? "rgba(248,113,113,0.3)" : pending ? "rgba(245,158,11,0.25)" : "rgba(34,197,94,0.15)"}`,
         background: isError ? "rgba(248,113,113,0.04)" : "var(--bg-subtle)",
       }}
     >

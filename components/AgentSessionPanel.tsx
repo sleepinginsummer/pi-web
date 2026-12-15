@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { formatRelativeTime } from "@/lib/i18n/format";
-import { countRunningSubagents, sideChatTitle } from "@/lib/session-family";
+import { canDeleteFamilyMember, countRunningSubagents, sideChatTitle } from "@/lib/session-family";
 import { MAX_SESSION_STATS_IDS, type SessionUsageSummary } from "@/lib/session-stats";
 import { formatActiveDuration, formatCompactCount, formatCostShort } from "@/lib/session-stats-format";
 import type { SessionInfo, SubagentSessionStatus } from "@/lib/types";
@@ -22,7 +22,7 @@ interface Props {
   onToggleSubagentTab: (sessionId: string, label: string, side?: boolean) => void;
   /** Forks the main agent into a side chat and opens its tab; answers the refusal to show, or null. */
   onNewSideChat: () => Promise<string | null>;
-  /** Deletes one side chat and its tab; answers the failure to show, or null. */
+  /** 归档侧聊或已结束的子代理，同时关闭它的标签。 */
   onDeleteSideChat: (sessionId: string) => Promise<string | null>;
 }
 
@@ -327,8 +327,8 @@ function AgentRow({
         }}
       >
         <DeleteConfirm
-          label={t("sidebar.deleteSession", { title: primary })}
-          deleteLabel={t("sidebar.delete")}
+          label={t("sidebar.confirmArchivePrompt")}
+          deleteLabel={t("sidebar.confirmArchive")}
           cancelLabel={t("sidebar.cancel")}
           onConfirm={onDeleteConfirm}
           onCancel={onDeleteCancel}
@@ -420,7 +420,7 @@ function AgentRow({
       )}
       {onDelete && (
         <RowSideButton
-          title={t("sidebar.delete")}
+          title={t("sidebar.archive")}
           danger
           onClick={() => {
             setConfirmHeight(rowRef.current?.offsetHeight);
@@ -473,6 +473,11 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
   const [confirmDeleteSideChatId, setConfirmDeleteSideChatId] = useState<string | null>(null);
   const [deleteSideChatError, setDeleteSideChatError] = useState<string | null>(null);
   const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set());
+  // 恢复运行时撤销之前的确认，避免下次结束时自动出现旧确认框。
+  if (confirmDeleteSideChatId) {
+    const target = subagents.find((item) => item.id === confirmDeleteSideChatId);
+    if (!target || !canDeleteFamilyMember(target, runningSessionIds)) setConfirmDeleteSideChatId(null);
+  }
   const handleNewSideChat = async () => {
     setNewSideChatPending(true);
     setNewSideChatError(null);
@@ -493,7 +498,7 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
       const error = await onDeleteSideChat(sessionId);
       if (error) setDeleteSideChatError(t("sidebar.archiveFailed", { error }));
     } catch (error) {
-      console.error("未收到侧聊归档结果", { sessionId, error });
+      console.error("未收到会话归档结果", { sessionId, error });
       setDeleteSideChatError(t("sidebar.deleteUnconfirmed"));
     } finally {
       setDeletingIds((current) => {
@@ -633,7 +638,7 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
                 }
                 onToggleSubagentTab(session.id, session.name || relation?.description || relation?.profile || sessionTitle(session));
               }}
-              onDelete={session.relation?.kind === "side" ? () => setConfirmDeleteSideChatId(session.id) : undefined}
+              onDelete={canDeleteFamilyMember(session, runningSessionIds) ? () => setConfirmDeleteSideChatId(session.id) : undefined}
               confirming={confirmDeleteSideChatId === session.id}
               deleting={deletingIds.has(session.id)}
               onDeleteConfirm={() => { void handleDeleteSideChat(session.id); }}

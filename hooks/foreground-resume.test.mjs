@@ -39,7 +39,7 @@ function goOnline() {
   globalThis.window.dispatchEvent(new Event("online"));
 }
 
-async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stallFull = false, materialized = false } = {}) {
+async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stallFull = false, materialized = false, sampleBeforeHold = false } = {}) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   // 首屏缓存是模块级的：同一进程里的用例必须从同一份空白状态开始。
   resetSessionContextCacheForTests();
@@ -57,6 +57,7 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stal
     prompts: [],
     // 页面离开太久时 runtime 已被回收：`/state` 说没有活着的 session，只有建连才会拉起。
     alive: true,
+    thinkingLevel: "off",
     failContext: false,
     stallFull,
     reads: { full: 0, tail: 0, state: 0, details: 0 },
@@ -70,7 +71,7 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stal
     oldestEntryId: slice[0]?.[0] ?? null,
     hasMore,
     turnsBefore: 0,
-    thinkingLevel: "off",
+    thinkingLevel: server.thinkingLevel,
     model: null,
   });
   // 尾读只返回最近的一小段（tail=1 到最近一条 user/assistant 记录为止，与 sliceActiveBranch 同义）。
@@ -81,13 +82,16 @@ async function setup({ entries, fullWindow = 2, tailWindow = 50, hold = [], stal
     return server.entries.slice(start);
   };
   const answer = async (kind, body) => {
+    let value;
     if (server.hold.has(kind)) {
       const gate = Promise.withResolvers();
       server.held.push({ kind, gate });
+      // 有些竞态用例需要在挂起前就取样：放行后返回的是结束前的旧快照。
+      if (sampleBeforeHold) value = body();
       await gate.promise;
     }
-    // 响应体在放行之后再构造：同一个 kind 可以先挂起、再决定成功还是失败。
-    const value = body();
+    // 响应体默认在放行之后再构造：同一个 kind 可以先挂起、再决定成功还是失败。
+    if (!sampleBeforeHold || !server.hold.has(kind)) value = body();
     return value instanceof Response ? value : json(value);
   };
   globalThis.EventSource = class {
@@ -1219,6 +1223,249 @@ test("补读带进的自定义消息，其迟到事件（时间戳不同）不�
     assert.deepEqual(env.texts(), ["three", "four", "Build finished"], "没有重复");
     assert.deepEqual(env.hook.result.entryIds, ["e3", "e4", "c1"]);
   } finally {
+    env.teardown();
+  }
+});
+
+// #2070：就绪过的 SSE 流断开重连后，服务端只重放仍进行中的工具调用，不重放断线期间
+// 已经完成的工具结果、整条消息或结束事件；客户端要自己补读并确认运行态。
+const dropStream = (env) => {
+  const source = env.sources.at(-1);
+  source.readyState = 0;
+  source.onerror?.({});
+  return source;
+};
+
+test("事件流断开重连会补读漏掉的工具结果与回复", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    const source = dropStream(env);
+    const before = { tail: env.server.reads.tail, full: env.server.reads.full };
+    const toolResult = {
+      role: "toolResult",
+      toolCallId: "call-1",
+      toolName: "bash",
+      content: [{ type: "text", text: "TOOL OK" }],
+      timestamp: ++messageClock,
+    };
+    env.append(["e5", assistant("missed reply")], ["e6", toolResult]);
+
+    source.emit({ type: "connected", sessionId: "A", isStreaming: true });
+    await env.flush();
+    await env.flush();
+
+    assert.deepEqual(env.hook.result.entryIds.slice(-2), ["e5", "e6"], "漏掉的回复与工具结果都补回");
+    assert.ok(env.texts().includes("missed reply"));
+    assert.ok(env.server.reads.tail > before.tail, "重连走本地尾部补读，不整页替换");
+    assert.equal(env.server.reads.full, before.full);
+    assert.equal(env.hook.result.agentRunning, true, "服务端仍在运行时不结算");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("重连补读不会抹掉发送中的乐观气泡", async () => {
+  const env = await setup();
+  try {
+    env.server.hold.add("prompt");
+    env.server.busy = true;
+    const sending = env.hook.result.handleSend("hello");
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"]);
+
+    const source = dropStream(env);
+    source.emit({ type: "connected", sessionId: "A", isStreaming: true });
+    await env.flush();
+    await env.flush();
+
+    assert.deepEqual(env.texts(), ["three", "four", "hello"], "重连补读保留发送令牌与乐观气泡");
+    env.server.hold.clear();
+    await env.release("prompt");
+    await sending;
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "hello"], "确认后照常落成一条消息");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("断线期间完成的轮次在重连后补回最终回复并结算", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    const source = dropStream(env);
+    env.server.busy = false;
+    env.append(["e5", assistant("final reply")]);
+
+    source.emit({ type: "connected", sessionId: "A", isStreaming: false });
+    for (let index = 0; index < 4; index += 1) await env.flush();
+
+    assert.ok(env.hook.result.entryIds.includes("e5"), "补读带回最终回复");
+    assert.ok(env.texts().includes("final reply"));
+    assert.equal(env.hook.result.agentRunning, false, "确认服务端空闲后按漏掉的结束事件收尾");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("直接来源关闭后重建连接也会补读漏掉的消息", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    const beforeSources = env.sources.length;
+    const source = env.sources.at(-1);
+    source.readyState = 2;
+    source.onerror?.({});
+    await env.flush();
+    mock.timers.tick(1000);
+    await env.flush();
+    assert.equal(env.sources.length, beforeSources + 1, "断开后重新建立来源");
+
+    env.append(["e5", assistant("after reconnect")]);
+    env.sources.at(-1).emit({ type: "connected", sessionId: "A", isStreaming: true });
+    for (let index = 0; index < 3; index += 1) await env.flush();
+    assert.ok(env.hook.result.entryIds.includes("e5"));
+    assert.ok(env.texts().includes("after reconnect"));
+  } finally {
+    env.teardown();
+  }
+});
+
+// 5c83bea：重连补读在途时这一轮结束了，读到的旧尾页/旧状态快照不能盖掉最终回复或复活运行。
+test("重连补读在途时轮次结束：迟到的旧尾页不能盖掉最终回复", async () => {
+  const env = await setup({ sampleBeforeHold: true });
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    env.append(["e5", assistant("before end")]);
+    env.server.hold.add("tail");
+    const source = dropStream(env);
+    source.emit({ type: "connected", sessionId: "A", isStreaming: true });
+    await env.flush();
+    await env.flush();
+    assert.ok(env.server.held.some((held) => held.kind === "tail"), "重连尾读挂起");
+
+    env.server.busy = false;
+    env.append(["e6", assistant("final reply")]);
+    await env.emit({ type: "agent_end" });
+    for (let index = 0; index < 4; index += 1) await env.flush();
+    assert.ok(env.texts().includes("final reply"));
+
+    await env.release("tail");
+    for (let index = 0; index < 4; index += 1) await env.flush();
+    assert.ok(env.texts().includes("final reply"), "旧尾页晚到也不能把最终回复冲掉");
+    assert.equal(env.hook.result.agentRunning, false);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("重连补读的状态读取采于结束之前：旧快照不能复活已结束的运行", async () => {
+  const env = await setup({ sampleBeforeHold: true });
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = true;
+    env.server.hold.add("state");
+    const source = dropStream(env);
+    source.emit({ type: "connected", sessionId: "A", isStreaming: true });
+    for (let index = 0; index < 4; index += 1) await env.flush();
+    const heldStates = () => env.server.held.filter((held) => held.kind === "state");
+    assert.ok(heldStates().length >= 1, "重连状态读取挂起并采到运行中");
+
+    env.server.busy = false;
+    env.append(["e5", assistant("final reply")]);
+    await env.emit({ type: "agent_end" });
+    for (let index = 0; index < 4; index += 1) await env.flush();
+    assert.equal(env.hook.result.agentRunning, false);
+    assert.ok(env.texts().includes("final reply"));
+
+    while (heldStates().length > 0) {
+      await env.release("state");
+      await env.flush();
+    }
+    for (let index = 0; index < 4; index += 1) await env.flush();
+    assert.equal(env.hook.result.agentRunning, false, "旧状态快照不能让结束的运行复活");
+    assert.ok(env.texts().includes("final reply"), "最终回复保持显示");
+  } finally {
+    env.teardown();
+  }
+});
+
+// 5c83bea：运行结束使旧读取作废时，只有仍是当前会话、仍是最新读取且发送代号未变才允许递归重读。
+test("运行结束前的整页读取晚到：不递归重读也不作废结束后的新读取", async () => {
+  const env = await setup({ sampleBeforeHold: true });
+  try {
+    env.server.hold.add("full");
+    const reopening = env.hook.result.refreshSession();
+    await env.flush();
+    assert.equal(env.server.held.filter((held) => held.kind === "full").length, 1, "整页读取挂起并采到结束前");
+    env.server.hold.delete("full");
+
+    await env.emit({ type: "agent_start" });
+    env.server.busy = false;
+    env.append(["e5", assistant("final reply")]);
+    await env.emit({ type: "agent_end" });
+    for (let index = 0; index < 8; index += 1) await env.flush();
+    assert.ok(env.texts().includes("final reply"));
+    const fullAfterSettle = env.server.reads.full;
+
+    await env.release("full");
+    await env.flush();
+    assert.equal(await reopening, false, "过期读取没有提交");
+    for (let index = 0; index < 4; index += 1) await env.flush();
+    assert.equal(env.server.reads.full, fullAfterSettle, "旧读取不能再发起新的整页读取，把结束后的最新读取作废");
+    assert.ok(env.texts().includes("final reply"));
+    assert.equal(env.hook.result.agentRunning, false);
+  } finally {
+    env.server.hold.clear();
+    env.teardown();
+  }
+});
+
+test("同一轮重复的 agent_end 不会再次整页重读", async () => {
+  const env = await setup();
+  try {
+    await env.emit({ type: "agent_start" });
+    env.server.busy = false;
+    env.append(["e5", assistant("final reply")]);
+    await env.emit({ type: "agent_end" });
+    for (let index = 0; index < 8; index += 1) await env.flush();
+    assert.equal(env.hook.result.agentRunning, false);
+    assert.ok(env.texts().includes("final reply"));
+    const fullBefore = env.server.reads.full;
+
+    await env.emit({ type: "agent_end" });
+    for (let index = 0; index < 4; index += 1) await env.flush();
+    assert.equal(env.server.reads.full, fullBefore, "同一轮已经结算并重读，不再重复读取");
+  } finally {
+    env.teardown();
+  }
+});
+
+test("整页重读期间用户改了思考强度：迟到的旧快照不改回旧档", async () => {
+  const env = await setup({ sampleBeforeHold: true });
+  try {
+    env.server.thinkingLevel = "low";
+    env.server.hold.add("full");
+    const reopening = env.hook.result.refreshSession();
+    await env.flush();
+    assert.equal(env.server.held.filter((held) => held.kind === "full").length, 1);
+
+    await env.hook.result.modelActions.changeThinkingLevel("high");
+    await env.flush();
+    assert.equal(env.hook.result.modelState.thinkingLevel, "high");
+
+    await env.release("full");
+    await env.flush();
+    await reopening;
+    await env.flush();
+    assert.equal(env.hook.result.modelState.thinkingLevel, "high", "旧快照里的旧档位不能覆盖用户刚选的档位");
+  } finally {
+    env.server.hold.clear();
     env.teardown();
   }
 });

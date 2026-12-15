@@ -3,6 +3,7 @@
 import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionInfo } from "@/lib/types";
 import { formatTokensPerSecond } from "@/lib/session-stats-format";
+import { sessionTitle } from "./AgentSessionPanel";
 
 import {
   buildSessionInfoModel,
@@ -85,7 +86,13 @@ function SessionDetailsSection({ copiedSessionField, onCopy, rows, title, transl
         {rows.map((row) => (
           <div key={`session-info:${row.label}`} style={{ display: "contents" }}>
             <div style={{ color: "var(--text-dim)", whiteSpace: "nowrap" }}>{row.label}</div>
-            <div style={{ color: "var(--text-muted)", minWidth: 0, overflowWrap: "anywhere", wordBreak: "break-word" }}>{row.value}</div>
+            {row.onOpen ? (
+              <button type="button" onClick={row.onOpen} style={{ textAlign: "left", color: "var(--accent)", textDecoration: "underline", cursor: "pointer", minWidth: 0, overflowWrap: "anywhere" }}>
+                {row.value}
+              </button>
+            ) : (
+              <div style={{ color: "var(--text-muted)", minWidth: 0, overflowWrap: "anywhere", wordBreak: "break-word" }}>{row.value}</div>
+            )}
             <div>{row.copyField ? <CopyButton copied={copiedSessionField === row.copyField} field={row.copyField} onCopy={onCopy} translate={translate} value={row.value} /> : null}</div>
           </div>
         ))}
@@ -143,12 +150,17 @@ interface SessionInfoPopoverProps {
   onCopy: (field: SessionCopyField, value: string) => void;
   sessionStats: SessionStatsInfo | null;
   selectedSession?: SessionInfo | null;
+  forkOrigin?: SessionInfo;
+  onOpenOrigin?: (session: SessionInfo) => void;
   translate: Translate;
 }
 
-export function SessionInfoPopover({ contextUsage, copiedSessionField, isMobile, locale, onCopy, sessionStats, selectedSession, translate }: SessionInfoPopoverProps) {
+export function SessionInfoPopover({ contextUsage, copiedSessionField, isMobile, locale, onCopy, sessionStats, selectedSession, forkOrigin, onOpenOrigin, translate }: SessionInfoPopoverProps) {
   if (!sessionStats) return <div style={{ fontSize: 12, color: "var(--text-muted)", fontStyle: "italic" }}>{translate("session.load")}</div>;
   const model = buildSessionInfoModel(sessionStats, contextUsage, locale, translate, selectedSession);
+  if (forkOrigin && onOpenOrigin) {
+    model.sessionRows.push({ label: translate("session.forkedFrom"), value: sessionTitle(forkOrigin), copyField: null, onOpen: () => onOpenOrigin(forkOrigin) });
+  }
   return (
     <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "minmax(360px, 1.7fr) minmax(140px, 0.55fr) minmax(190px, 0.75fr)", gap: isMobile ? 16 : 24, fontSize: 12, lineHeight: 1.5, fontFamily: "var(--font-mono)" }}>
       <div style={{ display: "flex", flexDirection: "column", gap: isMobile ? 16 : 20 }}>

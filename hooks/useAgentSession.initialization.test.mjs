@@ -38,6 +38,7 @@ test("并发初始化复用 SSE，断线和显式关闭后重新建立连接", a
     "reportConnectionOutcome",
     "EVENT_STREAM_CONNECT_TIMEOUT_MS", "fetchRuntimeState", "applyRuntimeState", "beginRuntimeRead", "applyRuntimeSnapshot",
     "sessionIdRef", "streamRepairRef", "handleAgentEventRef", "agentRunningRef", "addNotice", "translateRef",
+    "lostEventStreamSessionRef",
     `${compiled}\nreturn connectEvents;`,
   )(
     (callback) => callback, FakeEventSource, (url) => new FakeEventSource(url),
@@ -50,6 +51,7 @@ test("并发初始化复用 SSE，断线和显式关闭后重新建立连接", a
     () => ({ seq: 1, queueGeneration: 0, compactionEpoch: 0, thinkingRevision: 0 }),
     () => {},
     { current: "session-1" }, { current: false }, { current: null }, { current: false },
+    { current: null },
     // 启动失败的提示与文案只影响界面，这里只保证它们可被调用。
     () => {}, { current: (key) => key },
   );

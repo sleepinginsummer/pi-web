@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { copyText } from "@/lib/clipboard";
 import { collapsesCustomMessageContent } from "@/lib/message-display";
+import { sliceText } from "@/lib/text-cut";
 import { readTaskReturn } from "@/lib/task-return";
 import type { CustomMessage, ImageContent } from "@/lib/types";
 import { MarkdownBody } from "./MarkdownBody";
@@ -301,8 +302,13 @@ function safeJson(value: unknown): string {
   }
 }
 
+/** 折叠的自定义消息单行预览：取前 300 个 UTF-16 码元，绝不截断 emoji（#2052）。 */
+export function customMessagePreview(text: string): string {
+  return sliceText(text, 0, 300).replace(/\s+/g, " ").trim();
+}
+
 function previewText(text: string): string {
   const normalized = text.replace(/\s+/g, " ").trim();
   if (!normalized) return "Show extension message";
-  return normalized.length > 140 ? `${normalized.slice(0, 140)}...` : normalized;
+  return normalized.length > 140 ? `${sliceText(normalized, 0, 140)}...` : normalized;
 }

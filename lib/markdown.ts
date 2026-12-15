@@ -4,7 +4,6 @@ import { defaultUrlTransform, type Options as ReactMarkdownOptions } from "react
 import { rehypeLazyKatex } from "./markdown-math";
 import { rehypeLazyRaw } from "./markdown-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
-import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
@@ -120,9 +119,6 @@ export function jumpToMarkdownFragment(event: MarkdownFragmentClick): void {
 // 数学预处理在独立模块里（服务端与前端共用），这里继续按原路径导出。
 export { normalizeDisplayMath } from "./display-math";
 
-// Parse YAML frontmatter into a `yaml` node before the math/GFM plugins run, so
-// the raw metadata never leaks into the rendered output (without it, the opening
-// `---` becomes an <hr> and the closing `---` turns the YAML into a setext heading).
 // singleTilde:false requires ~~double~~ tildes for strikethrough. A single `~`
 // is the standard CJK numeric-range separator (e.g. "5~7U", "100~200倍"), and
 // GFM's default single-tilde strikethrough silently mangled such ranges (#385).
@@ -606,8 +602,9 @@ export function remarkAnswerHeadingMarkers() {
   };
 }
 
+// 聊天消息不解析 frontmatter：消息不是文件，开头单独一行 `---` 应以横线展示并保留后续正文，
+// 与 pi 的 TUI 一致；以前 remark-frontmatter 会把直到下一个 `---` 之间的内容都吞掉（#2011）。
 export const markdownRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [
-  [remarkFrontmatter, ["yaml"]],
   [remarkGfm, remarkGfmOptions],
   remarkCjkSafeAutolinkLiterals,
   remarkCjkFriendly,
@@ -729,15 +726,9 @@ export const markdownTextLayoutRemarkPlugins: ReactMarkdownOptions["remarkPlugin
   ...(markdownRemarkPlugins ?? []),
   remarkTextLayout,
 ];
-export const markdownPreviewRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [
-  [remarkFrontmatter, ["yaml"]],
-  [remarkGfm, remarkGfmOptions],
-  remarkCjkSafeAutolinkLiterals,
-  remarkCjkFriendly,
-  remarkSplitAutolinkLiterals,
-  remarkCurrencySafeMath,
-  remarkWindowsFileLinks,
-];
+// 文件预览与聊天使用同一套规则：元数据块在解析前由 `splitMarkdownMetadata()` 剥离，
+// 不是元数据的开头 `---` 块按原文渲染（#2011）。
+export const markdownPreviewRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = markdownRemarkPlugins;
 
 interface SanitizedNode {
   type?: string;

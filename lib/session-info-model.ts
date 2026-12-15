@@ -5,7 +5,7 @@ import type { SessionInfo } from "./types";
 export type SessionContextUsage = { percent: number | null; contextWindow: number; tokens: number | null } | null;
 export type SessionCopyField = "file" | "id" | "projectDir" | "gitBranch" | "gitWorktree";
 export type SessionInfoRow = { label: string; value: string };
-export type SessionDetailRow = SessionInfoRow & { copyField: SessionCopyField | null };
+export type SessionDetailRow = SessionInfoRow & { copyField: SessionCopyField | null; onOpen?: () => void };
 
 export interface SessionInfoModel {
   sessionRows: SessionDetailRow[];

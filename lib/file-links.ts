@@ -90,17 +90,36 @@ export interface FileLinkTarget {
 }
 
 // `:42`, `:42:7` (line and column) or `:10-20` (a range), at the end of a path.
+// `:42`, `:42:7` (line and column) or `:10-20` (a range), at the end of a path.
 const LINE_SUFFIX = /:(\d+)(?:([:-])(\d+))?$/;
+// 本地文件链接的源码行锚点：`#L42`、`#L10-L20` 或 `#L10-20`（#1862）。
+const LINE_FRAGMENT = /^L(\d+)(?:-L?(\d+))?$/i;
+
+function parseFileLineRange(startText: string, endText = startText): FileLineRange | undefined {
+  const start = Number(startText);
+  if (!Number.isSafeInteger(start) || start < 1) return undefined;
+  const end = Number(endText);
+  return { start, end: Number.isSafeInteger(end) && end > start ? end : start };
+}
 
 function splitLineSuffix(filePath: string): { path: string; lines?: FileLineRange } {
   const match = filePath.match(LINE_SUFFIX);
   if (!match) return { path: filePath };
-  const path = filePath.slice(0, match.index);
-  const start = Number(match[1]);
-  if (!Number.isSafeInteger(start) || start < 1) return { path };
-  // A column names a place in the line; a second number after `-` ends a range.
-  const end = match[2] === "-" ? Number(match[3]) : start;
-  return { path, lines: { start, end: Number.isSafeInteger(end) && end > start ? end : start } };
+  return {
+    path: filePath.slice(0, match.index),
+    // A column names a place in the line, not another line.
+    lines: parseFileLineRange(match[1], match[2] === "-" ? match[3] : undefined),
+  };
+}
+
+function hrefFragment(href: string): string {
+  const hashIndex = href.indexOf("#");
+  return hashIndex === -1 ? "" : href.slice(hashIndex + 1).trim();
+}
+
+function parseLineFragment(href: string): FileLineRange | undefined {
+  const match = LINE_FRAGMENT.exec(hrefFragment(href));
+  return match ? parseFileLineRange(match[1], match[2]) : undefined;
 }
 
 function normalizeLocalPath(filePath: string): string {
@@ -215,26 +234,20 @@ export function resolveLocalFileLink(
 
   if (!candidate) return null;
 
-  const { path: filePath, lines } = splitLineSuffix(normalizeLocalPath(candidate));
+  const { path: filePath, lines: suffixLines } = splitLineSuffix(normalizeLocalPath(candidate));
   if (candidateKind === "relative" && relativeRoot && !isPathInside(filePath, relativeRoot)) return null;
+  // 有效的 `:42` 行后缀优先于源码行锚点；两者都没有时保持无目标。
+  const lines = suffixLines ?? parseLineFragment(href);
   const page = parsePdfPageFragment(href) ?? undefined;
   return { path: filePath, target: page || lines ? { page, lines } : undefined };
 }
 
 const PDF_PAGE_FRAGMENT = /^page=(\d+)$/i;
 
-/**
- * Read the PDF Open Parameters page selector (`#page=12`) from a markdown href.
- *
- * Only the `page` fragment is understood; every other fragment is ignored so
- * that unknown anchors keep their previous behaviour. Returns null when the href
- * has no usable page fragment.
- */
+/** 从 Markdown 链接里读取 PDF 页码选择器（`#page=12`）。 */
 export function parsePdfPageFragment(href: string | undefined): number | null {
   if (!href) return null;
-  const hashIndex = href.indexOf("#");
-  if (hashIndex === -1) return null;
-  const match = href.slice(hashIndex + 1).trim().match(PDF_PAGE_FRAGMENT);
+  const match = PDF_PAGE_FRAGMENT.exec(hrefFragment(href));
   if (!match) return null;
   const page = Number.parseInt(match[1], 10);
   return Number.isInteger(page) && page > 0 ? page : null;

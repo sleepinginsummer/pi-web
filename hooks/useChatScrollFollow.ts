@@ -177,6 +177,8 @@ export function useChatScrollFollow({
       markNearBottom();
       return;
     }
+    // 明确的“跳到最新”立即重新接上流式跟随（#1954）：平滑滚动期间回复若继续增长，
+    // 不能因为滚到的是旧底部就停在中途。
     beginProgrammaticScroll();
     // 这是明确的“跳到最新”操作，先同步按钮状态，等待最终 scroll 事件校正实际位置。
     markNearBottom();

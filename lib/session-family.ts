@@ -12,7 +12,8 @@ const SIDE_NAME_MAX_LENGTH = 40;
 export function sideChatNameFromText(text: string): string | null {
   const line = text.trim().split("\n")[0].trim();
   if (!line) return null;
-  return line.length > SIDE_NAME_MAX_LENGTH ? `${line.slice(0, SIDE_NAME_MAX_LENGTH).trimEnd()}…` : line;
+  const points = Array.from(line);
+  return points.length > SIDE_NAME_MAX_LENGTH ? `${points.slice(0, SIDE_NAME_MAX_LENGTH).join("").trimEnd()}…` : line;
 }
 
 /** A side chat's name from a message it is sent. Commands name nothing. */
@@ -146,6 +147,19 @@ export function countRunningSubagents(
   return subagents.filter((session) => runningSessionIds.has(session.id)).length;
 }
 
+/** 子代理可能已在服务端恢复，列表状态和运行快照都确认结束后才允许归档。 */
+export function canDeleteFamilyMember(session: Pick<SessionInfo, "id" | "relation">, runningSessionIds: ReadonlySet<string>): boolean {
+  const relation = session.relation;
+  if (relation?.kind === "side") return true;
+  if (relation?.kind !== "subagent" || runningSessionIds.has(session.id)) return false;
+  return ["completed", "failed", "aborted", "interrupted"].includes(relation.status);
+}
+
+/** 来源会话可能已归档，不能把侧聊或子代理的父级当成分叉来源。 */
+export function getForkOrigin(session: SessionInfo | null, catalog: readonly SessionInfo[]): SessionInfo | undefined {
+  const id = session?.relation?.kind === "fork" ? session.relation.originSessionId : undefined;
+  return id && id !== session?.id ? catalog.find((item) => item.id === id) : undefined;
+}
 /** The top bar's Agents badge: how many run while any does, else how many there are. */
 export function getAgentsBadge(
   subagents: readonly SessionInfo[],

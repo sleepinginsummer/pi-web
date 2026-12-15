@@ -1,6 +1,5 @@
 import type { Node, Parent } from "mdast";
 import { unified } from "unified";
-import remarkFrontmatter from "remark-frontmatter";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import remarkParse from "remark-parse";
@@ -194,10 +193,10 @@ export function scanOutlineLines(markdown: string): OutlineLine[] {
  *
  * 手写的行扫描器只能逼近 CommonMark，凡是「这一行算不算正文」的判断都能出错：列表里
  * 未闭合的围栏、反引号围栏的 info string 含反引号（那其实不是围栏）、HTML 块里的 `#`
- * （不是标题）、`$$` 数学块、frontmatter……每漏一条就会出现「正文显示了标题、大纲里却没有」
+ * （不是标题）、`$$` 数学块、分隔线……每漏一条就会出现「正文显示了标题、大纲里却没有」
  * 或反过来。这里只带上会改变块结构的插件，其余行内插件（cjk-friendly、自动链接、
  * 货币安全数学、Windows 路径）不影响标题结构：
- * - remarkFrontmatter：`---` 包住的 frontmatter 不是正文，里面的 `#` 不是标题；
+ * 聊天正文的 `---` 仍是分隔线或标题下划线，只有文件预览才会拆出元数据。
  * - remarkMath：`$$` 块整块是数学，里面的 `#` 不是标题；
  * - remarkGfm：与正文一致（表格等扩展本身不产生标题）。
  * 加新插件前先确认它会不会改变块结构，改了就要同步到这里（`session-outline.test.mjs`
@@ -205,7 +204,6 @@ export function scanOutlineLines(markdown: string): OutlineLine[] {
  */
 const headingProcessor = unified()
   .use(remarkParse)
-  .use(remarkFrontmatter, ["yaml"])
   .use(remarkGfm, { singleTilde: false })
   .use(remarkMath);
 

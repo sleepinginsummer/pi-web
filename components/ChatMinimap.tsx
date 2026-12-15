@@ -5,7 +5,7 @@ import ReactMarkdown, { type Options as ReactMarkdownOptions } from "react-markd
 import { rehypeLazyKatex } from "@/lib/markdown-math";
 import { useMarkdownMath } from "@/hooks/useMarkdownMath";
 import {
-  markdownPreviewRemarkPlugins,
+  markdownRemarkPlugins,
   normalizeDisplayMath,
 } from "@/lib/markdown";
 import { hasTurnRef, isHiddenCustomMessage, splitFinalAssistantBlocks } from "@/lib/message-display";
@@ -291,7 +291,7 @@ function remarkPreviewOutline() {
 }
 
 const previewRemarkPlugins = [
-  ...(markdownPreviewRemarkPlugins ?? []),
+  ...(markdownRemarkPlugins ?? []),
   remarkPreviewOutline,
 ];
 const previewRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [

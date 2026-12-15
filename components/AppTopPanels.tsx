@@ -30,6 +30,7 @@ interface AppTopPanelsProps {
     isMobile: boolean;
     stats: SessionStatsInfo | null;
     selectedSession: SessionInfo | null;
+    forkOrigin?: SessionInfo;
   };
   systemPrompt: string | null;
   systemPromptLoading: boolean;
@@ -89,6 +90,8 @@ export function AppTopPanels({
             onCopy={onCopySessionField}
             sessionStats={session.stats}
             selectedSession={session.selectedSession}
+            forkOrigin={session.forkOrigin}
+            onOpenOrigin={onSelectSession}
             translate={translate}
           />
         </div>

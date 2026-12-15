@@ -41,10 +41,28 @@ export function parseFrontmatter(markdown: string): FrontmatterResult {
       return { data: parsed as Record<string, unknown>, rest: block.rest };
     }
   } catch {
-    // The remark plugin still hides a syntactically fenced malformed block.
+    // Agent 与 skill 文件：语法上围起来但 YAML 不合法时，仍把整块从正文中移除。
   }
 
   return { data: null, rest: block.rest };
+}
+
+export interface MarkdownMetadataSplit {
+  data: Record<string, unknown> | null;
+  /** 实际要渲染的 Markdown：若含元数据块则已剥离。 */
+  body: string;
+}
+
+/**
+ * Markdown 文件开头 `---` 块只有在内容是 YAML 映射（或空块）时才算元数据。
+ * 其他情况都是文档自己的正文——比如一条横线后接标题和段落——原样渲染而不是消失（#2011）。
+ */
+export function splitMarkdownMetadata(markdown: string): MarkdownMetadataSplit {
+  const block = extractFrontmatter(markdown);
+  if (!block) return { data: null, body: markdown };
+  if (block.yaml.trim() === "") return { data: null, body: block.rest };
+  const { data } = parseFrontmatter(markdown);
+  return data ? { data, body: block.rest } : { data: null, body: markdown };
 }
 
 export function formatFrontmatterValue(value: unknown): string {

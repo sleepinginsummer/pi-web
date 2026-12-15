@@ -695,6 +695,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // The context the newest session read found, and the order its request
   // started in: only a read started after the run settled can settle it.
   const sessionReadSeqRef = useRef(0);
+  // 本轮运行结束前发出的会话读取序号：结束后才返回的旧读取可能少了最后一条回复，
+  // 也可能还带着结束前的运行态，必须整份作废重读，不能直接提交（#2070 / 5c83bea）。
+  const readsBeforeRunEndRef = useRef(0);
+  // 运行结束的代次：重连补读的独立状态读取据此判断自己是否已经过期。
+  const runEndEpochRef = useRef(0);
+  const readsInvalidatedRunIdRef = useRef<number | null>(null);
+  const invalidateSessionReads = useCallback((_sid: string, runId: number | null = null) => {
+    readsBeforeRunEndRef.current = sessionReadSeqRef.current;
+    runEndEpochRef.current += 1;
+    if (runId !== null) readsInvalidatedRunIdRef.current = runId;
+  }, []);
   const lastReadContextRef = useRef<{ sid: string; seq: number; messages: AgentMessage[]; entryIds: string[] } | null>(null);
   const leaseDebugRef = useRef<Pick<DebugClientLease, "renewStartedAt" | "inFlightSince" | "requests" | "unanswered" | "errors" | "last">>({
     renewStartedAt: null, inFlightSince: null, requests: 0, unanswered: 0, errors: 0, last: null,
@@ -792,6 +803,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // 每个模型支持的档位（`provider:modelId` 键）：切模提交时要按目标模型限幅，创建入口再兜一次。
   const thinkingLevelsRef = useRef(modelThinkingLevels);
   thinkingLevelsRef.current = modelThinkingLevels;
+  // pin 用斜杠键、支持档位用冒号键（见 /api/models）；切模后自动档位要按目标模型解析。
+  const thinkingLevelPinsRef = useRef(modelSelectionState.thinkingLevelPins);
+  thinkingLevelPinsRef.current = modelSelectionState.thinkingLevelPins;
+  const newSessionDefaultThinkingRef = useRef(newSessionDefaultThinkingLevel);
+  newSessionDefaultThinkingRef.current = newSessionDefaultThinkingLevel;
   const [toolPreset, setToolPreset] = useState<ToolPreset>(CONFIGURED_TOOL_PRESET);
   const [customToolNames, setCustomToolNames] = useState<string[] | null>(null);
   /**
@@ -897,7 +913,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const eventStreamConnectionRef = useRef<{
     sessionId: string; source: StreamEventSource;
     promise: Promise<EventStreamConnectionResult>; settled: boolean; recovering: boolean; cancel?: () => void;
+    // 曾经就绪过的流断开后要补读漏掉的事件；主动关闭会清掉，不触发补读（#2070）。
+    ready?: boolean; lost?: boolean; resumed?: boolean;
   } | null>(null);
+  // 断开前就绪过的会话：来源被重建（直连回退/看门狗重建）时也要把恢复标记带过去。
+  const lostEventStreamSessionRef = useRef<string | null>(null);
+  const resumeEventStreamRef = useRef<((sid: string) => void) | null>(null);
   /**
    * 看门狗重建过一次、但还没连上。重建失败（例如服务端正好在重启）后不能停在"没有流"：
    * 页面可见时由同一个巡检继续重试，直到真的拿到 connected 才收起来。
@@ -981,6 +1002,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const recommendedThinkingLevelRef = useRef<Exclude<ThinkingLevelOption, "auto"> | null>(
     initialLevelIsManual ? null : initialThinkingLevel,
   );
+  // 自动档位（与手选覆盖分开记）：新会话在输入框背后启动后，切模和切回 Auto 都要按它发给服务端。
+  const automaticThinkingLevelRef = useRef<ThinkingLevel | null>(
+    initialLevelIsManual ? null : initialThinkingLevel,
+  );
+  const resolveAutomaticThinkingLevel = useCallback((model: SelectedModel | null): ThinkingLevel | null => {
+    const pin = model ? thinkingLevelPinsRef.current[`${model.provider}/${model.modelId}`] : null;
+    const raw = isThinkingLevel(pin)
+      ? pin
+      : automaticThinkingLevelRef.current ?? newSessionDefaultThinkingRef.current;
+    if (!isThinkingLevel(raw)) return null;
+    const supported = model ? thinkingLevelsRef.current[`${model.provider}:${model.modelId}`] ?? null : null;
+    return clampThinkingLevelToSupported(raw, supported);
+  }, []);
   // 草稿切模型的在途任务：档位要等推荐返回才定，首条消息和其它创建入口必须先等它。
   const draftModelSwitchRef = useRef<{ version: number; task: Promise<DraftModelSelection | null> } | null>(null);
   /** 把一份草稿选择写进本实例的 refs 和选择器；三者都没变就不动，免得反复触发状态更新。 */
@@ -1460,7 +1494,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     sid: string,
     snapshot: SessionContextSnapshot,
     leafId: string | null,
-    options: { preserveScroll?: boolean; focusCompaction?: boolean } = {},
+    options: { preserveScroll?: boolean; focusCompaction?: boolean; skipThinking?: boolean } = {},
   ): boolean => {
     if (sessionIdRef.current !== sid) return false;
     backfillRequestRef.current.controller?.abort();
@@ -1470,7 +1504,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       controller: null,
     };
     restoreShadowSnapshot(sid, snapshot.shadowMindEnabled);
-    viewSnapshotRef.current.thinkingLevel = snapshot.thinkingLevel;
+    if (!options.skipThinking) viewSnapshotRef.current.thinkingLevel = snapshot.thinkingLevel;
     setContextModel(snapshot.model);
     contextVersionRef.current = snapshot.version;
     setContextVersion(snapshot.version);
@@ -1517,8 +1551,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setRecalledPending(false);
     setRecallError(null);
     clearDraftRestorePending(sid);
-    // 上下文的档位只作回退：会话已经读到运行态档位时，上下文这份可能更旧（取样更早却更晚返回）。
-    if (snapshot.thinkingLevel && snapshot.thinkingLevel !== "off"
+    // 上下文的档位只作回退：会话已经读到运行态档位时，上下文这份可能更旧（取样更早却更晚返回）；
+    // 读取期间用户刚选过档位时同样跳过，迟到的上下文快照不能把选择器写回旧档。
+    if (!options.skipThinking && snapshot.thinkingLevel && snapshot.thinkingLevel !== "off"
       && runtimeThinkingLevelSessionRef.current !== sid) {
       modelSelectionActions.setThinkingLevel(snapshot.thinkingLevel);
     }
@@ -1767,10 +1802,32 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // `reloadedAfterRewrite` 只在内部用：补页发现文件被重写时重读一次首屏，避免无限重读。
     // `guardLiveMessages` 也只在内部用：读取期间有实时消息先落到界面时放弃这次提交（结果带
     // `stale`），调用方据此重读，而不是拿旧整页把刚追加的消息替换掉。
-    options: { preserveScroll?: boolean; validateView?: boolean; focusCompaction?: boolean; reloadedAfterRewrite?: boolean; guardLiveMessages?: boolean; guardSendToken?: number } = {},
+    options: { preserveScroll?: boolean; validateView?: boolean; focusCompaction?: boolean; reloadedAfterRewrite?: boolean; guardLiveMessages?: boolean; guardSendToken?: number; skipThinking?: boolean } = {},
   ): Promise<{ loaded: boolean; agentState: AgentRuntimeSnapshot | null; runtimeRead: RuntimeRead | null; stale?: boolean }> => {
     const liveSeqAtStart = liveMessageSeqRef.current;
     let liveGuardRefused = false;
+    // 读取序号在预读之前就取：预读的旧快照和首屏一样，都要受运行结束边界约束。
+    const readSeq = ++sessionReadSeqRef.current;
+    // 读取开始时的档位选择版本：期间用户改过档位时，这份上下文快照的档位字段已经过期。
+    const thinkingRevisionAtStart = thinkingChoiceRevisionRef.current;
+    let staleRunEnd = false;
+    // 运行结束使本次读取过期时的重读入口：会话已卸载/切走、发送代号已变，或已有更新的一次读取
+    // 发起时，绝不能再调用 loadSession——否则会把那次更新请求作废，或用旧选择覆盖新界面。
+    const rereadAfterRunEnd = async () => {
+      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || !isNavigationActive(navigationKey)
+        || sessionReadSeqRef.current !== readSeq) {
+        return { loaded: false, agentState: null, runtimeRead: null };
+      }
+      if (options.guardSendToken !== undefined && optimisticSendTokenRef.current !== options.guardSendToken) {
+        liveGuardRefused = true;
+        return { loaded: false, agentState: null, runtimeRead: null };
+      }
+      if (options.guardLiveMessages && liveMessageSeqRef.current !== liveSeqAtStart) {
+        liveGuardRefused = true;
+        return { loaded: false, agentState: null, runtimeRead: null, stale: true };
+      }
+      return await loadSession(sid, showLoading, includeState, options);
+    };
     const performancePrefix = `pi-session:${sid}`;
     if (showLoading) {
       performance.clearMarks(`${performancePrefix}:request`);
@@ -1794,7 +1851,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const runtimeRead = beginRuntimeRead();
     const earlyRuntimePromise = earlyRuntimeController
       ? fetchRuntimeState(sid, earlyRuntimeController.signal).then((snapshot) => {
-          if (sessionHookMountedRef.current && sessionIdRef.current === sid && !earlyRuntimeController.signal.aborted) {
+          if (sessionHookMountedRef.current && sessionIdRef.current === sid && !earlyRuntimeController.signal.aborted
+            && readSeq > readsBeforeRunEndRef.current) {
             // 这一份只应用一次：加载结束时再应用一遍，会把期间到达的 compaction_start 盖回去。
             applyRuntimeSnapshot(runtimeRead, snapshot.state);
             // 服务端已有存活 runtime 时（热会话/运行中），不等 /context 返回即刻订阅 SSE，
@@ -1840,7 +1898,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     if (showLoading && !optimisticPainted) setLoading(true);
     try {
-      const readSeq = ++sessionReadSeqRef.current;
+
       // 实际提交进界面的那一份：恢复的更大窗口可能是它，而不是服务端这一页。
       // 补页要从它继续往前翻，否则会把已经恢复的历史换掉。
       let committedSnapshot: SessionContextSnapshot | null = null;
@@ -1853,6 +1911,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           reuseFreshMs: allowOptimisticMount && !options.reloadedAfterRewrite ? 5_000 : undefined,
         }),
         (loaded) => {
+          // 运行结束前发出的读取可能少了最后一条回复：整份作废，改由结束后的新读取提交（5c83bea）。
+          if (readSeq <= readsBeforeRunEndRef.current) {
+            staleRunEnd = true;
+            return false;
+          }
           if (loaded.kind !== "missing" && (lastReadContextRef.current?.seq ?? 0) < readSeq) {
             lastReadContextRef.current = { sid, seq: readSeq, messages: loaded.snapshot.messages, entryIds: loaded.snapshot.entryIds ?? [] };
           }
@@ -1913,7 +1976,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               hasMore: currentPage.hasMore,
               turnsBefore: currentPage.turnsBefore,
             };
-            if (!commitContextSnapshot(sid, wider, loaded.leafId, { preserveScroll: true })) return null;
+            if (!commitContextSnapshot(sid, wider, loaded.leafId, { preserveScroll: true, skipThinking: options.skipThinking === true || thinkingChoiceRevisionRef.current !== thinkingRevisionAtStart })) return null;
             committedSnapshot = wider;
             return loaded;
           }
@@ -1922,16 +1985,20 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             // 版本及活动 leaf 均一致才保留已分页的大窗口；其它元数据以服务端为准。
             const wider = { ...loaded.snapshot, messages: saved.messages, entryIds: saved.entryIds,
               oldestEntryId: saved.oldestEntryId, hasMore: saved.hasMore, turnsBefore: saved.turnsBefore };
-            if (!commitContextSnapshot(sid, wider, loaded.leafId, { preserveScroll: true })) return null;
+            if (!commitContextSnapshot(sid, wider, loaded.leafId, { preserveScroll: true, skipThinking: options.skipThinking === true || thinkingChoiceRevisionRef.current !== thinkingRevisionAtStart })) return null;
             committedSnapshot = wider;
             return loaded;
           }
           if (saved) deleteSessionViewSnapshot(sid);
-          const commitOptions = optimisticPainted ? { ...options, preserveScroll: true } : options;
+          const skipThinking = options.skipThinking === true || thinkingChoiceRevisionRef.current !== thinkingRevisionAtStart;
+          const commitOptions = { ...options, skipThinking, ...(optimisticPainted ? { preserveScroll: true } : {}) };
           if (!commitContextSnapshot(sid, loaded.snapshot, loaded.leafId, commitOptions)) return null;
           committedSnapshot = loaded.snapshot;
           return loaded;
-      });
+        });
+      if (staleRunEnd || readSeq <= readsBeforeRunEndRef.current) {
+        return await rereadAfterRunEnd();
+      }
       if (!contextResult.committed || !contextResult.value) {
         return { loaded: false, agentState: null, runtimeRead: null, ...(liveGuardRefused ? { stale: true } : {}) };
       }
@@ -1970,6 +2037,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           return older.value;
         },
         commit: (page) => {
+          if (readSeq <= readsBeforeRunEndRef.current) {
+            staleRunEnd = true;
+            return false;
+          }
           if (sessionIdRef.current !== sid) return false;
           // 补页是两次独立请求：期间已经有实时消息落到界面时，这份合并视图同样过期。
           if (options.guardLiveMessages && liveMessageSeqRef.current !== liveSeqAtStart) {
@@ -1980,11 +2051,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // 否则会话尾部改过的设置会被「从 before 往上算」的旧值覆盖。
           // 在 latestSnapshot 上累加：以后补页条件放宽到「已有消息也继续翻」时不会丢中间页。
           const merged = mergeOlderPage(latestSnapshot, page.snapshot);
-          if (!commitContextSnapshot(sid, merged, firstLeafId, options)) return false;
+          if (!commitContextSnapshot(sid, merged, firstLeafId, { ...options, skipThinking: options.skipThinking === true || thinkingChoiceRevisionRef.current !== thinkingRevisionAtStart })) return false;
           latestSnapshot = merged;
           return true;
         },
       });
+      if (staleRunEnd || readSeq <= readsBeforeRunEndRef.current) {
+        return await rereadAfterRunEnd();
+      }
       if (viewChanged) {
         // 文件在补页期间被重写：这次的首屏与补页结果都过期了，重读一次（只重试一次，
         // 免得来回重读）；重读失败就保留当前这张带「加载更早消息」入口的页。
@@ -2012,6 +2086,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       loadSessionDetails(sid);
       if (contextResult.value.cached) {
         const liveSeq = liveMessageSeqRef.current;
+        const thinkingRevisionAtStart = thinkingChoiceRevisionRef.current;
         void contextLoaderRef.current.run(
           sid,
           (signal) => fetchSessionContext(sid, signal, { skipCache: true }),
@@ -2020,7 +2095,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             if (liveMessageSeqRef.current !== liveSeq) return false;
             if (loaded.snapshot.version === contextVersionRef.current && loaded.leafId === viewSnapshotRef.current.leafId) return false;
             deleteSessionViewSnapshot(sid);
-            const committed = commitContextSnapshot(sid, loaded.snapshot, loaded.leafId, { preserveScroll: true });
+            const committed = commitContextSnapshot(sid, loaded.snapshot, loaded.leafId, { preserveScroll: true, skipThinking: thinkingChoiceRevisionRef.current !== thinkingRevisionAtStart });
             if (committed) loadSessionDetails(sid);
             return committed;
           },
@@ -2035,6 +2110,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const agentState = await earlyRuntimePromise;
       if (sessionIdRef.current !== sid || runtimeStateRequestRef.current !== earlyRuntimeController) {
         return { loaded: true, agentState: null, runtimeRead: null };
+      }
+      if (readSeq <= readsBeforeRunEndRef.current) {
+        runtimeStateRequestRef.current = null;
+        return await rereadAfterRunEnd();
       }
       runtimeStateRequestRef.current = null;
       // 预读在解析时已经应用，不能再覆盖加载期间到达的实时事件。
@@ -2244,6 +2323,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     eventSourceRef.current?.close();
     eventSourceRef.current = null;
     eventStreamConnectionRef.current = null;
+    // 看门狗重建不是主动关闭：保留断线前的恢复标记，新连接就绪后仍要补读漏掉的事件。
+    if (!streamRepairRef.current) lostEventStreamSessionRef.current = null;
   }, []);
 
   // 建连实现依赖 applyRuntimeState 等一串回调，直接写进 executeBash 的依赖会让它每次渲染
@@ -2259,6 +2340,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (existing?.sessionId === sid && existing.source === eventSourceRef.current
       && existing.source.readyState !== STREAM_CLOSED
       && (existing.recovering || existing.source.readyState === STREAM_OPEN || !existing.settled)) return existing.promise;
+    const resumeLost = lostEventStreamSessionRef.current === sid;
     closeEvents();
     // 长连接经由同源 SharedWorker broker：连接数与窗口数解耦（不可用时自动直连）。
     const connectionStartedAt = Date.now();
@@ -2321,10 +2403,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             eventStreamRetryNoticeRef.current = null;
             terminalStartupFailure = false;
             // 任何一次真正连上都算修好：看门狗的重建任务到此结束，之后按正常路径维护。
+            // 任何一次真正连上都算修好：看门狗的重建任务到此结束，之后按正常路径维护。
             streamRepairRef.current = false;
             const connection = eventStreamConnectionRef.current;
+            // 之前就绪过的流再次连上（同一来源重连，或断开后重建来源）：要补读断线期间漏掉的事件。
+            const resumed = Boolean(connection?.source === es && (connection.ready || connection.lost));
             if (connection?.source === es) {
               connection.recovering = false;
+              connection.ready = true;
+              connection.lost = false;
+              connection.resumed = resumed;
+              if (resumed) lostEventStreamSessionRef.current = null;
               // 第一次等待已向调用方报告失败，恢复后更新缓存结果，后续发送不再拿到旧失败。
               if (settled) connection.promise = Promise.resolve({ status: "connected", source: es });
             }
@@ -2351,6 +2440,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
       };
       es.onerror = () => {
+        // 就绪过的流断开（broker 或直连短暂重连）：记住这个会话，下次 connected 要补读。
+        const connection = eventStreamConnectionRef.current;
+        if (connection?.source === es && connection.ready) lostEventStreamSessionRef.current = sid;
         if (terminalStartupFailure) return;
         if (es.readyState !== STREAM_CLOSED) return;
         settle("closed");
@@ -2362,7 +2454,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         }
       };
     });
-    eventStreamConnectionRef.current = { sessionId: sid, source: es, promise, settled: false, recovering: false, cancel };
+    eventStreamConnectionRef.current = { sessionId: sid, source: es, promise, settled: false, recovering: false, ready: false, lost: resumeLost, resumed: false, cancel };
     return promise;
   }, [addNotice, applyRuntimeSnapshot, beginRuntimeRead, closeEvents]);
 
@@ -2425,6 +2517,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         online: navigator.onLine !== false,
       });
       if (verdict !== "repair") return;
+      // 看门狗判定静默的不是主动关闭：重建就绪后要补读这期间漏掉的事件。
+      if (eventStreamConnectionRef.current?.ready || source?.readyState === STREAM_OPEN) {
+        lostEventStreamSessionRef.current = sid;
+      }
       if (source && source.readyState === STREAM_OPEN) {
         console.warn("[pi-web] 会话事件流已静默，重建连接", { sessionId: sid, silentMs: now - source.lastActivityAt });
       }
@@ -3107,6 +3203,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // AppShell coordinator 合并新会话的 settled 与标题刷新。
       onSessionListRefresh?.({ reason: "run-settled", sessionId: sid });
       // 先提交最终上下文，再发出结束定位，避免初始定位覆盖底部位置。
+      // 这一轮若还没在 agent_end 作废过读取（例如断线后靠对账结算），这里补一次，
+      // 避免结束前取样的旧读取回来把最终回复或运行态盖回去（5c83bea）。
+      if (readsInvalidatedRunIdRef.current !== runId) invalidateSessionReads(sid, runId);
       invalidateSessionContext(sid);
       const readSeqBefore = sessionReadSeqRef.current;
       void loadSession(sid, false, false, { preserveScroll: true }).then(() => {
@@ -3123,7 +3222,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (sessionIdRef.current === sid) requestScrollPosition("running-end");
       });
     }
-  }, [settleUnconfirmedSend, dispatch, flushStreamDeltas, loadSession, onSessionListRefresh, requestScrollPosition, scheduleEventStreamClose, settleRun, setRunningCommands]);
+  }, [settleUnconfirmedSend, dispatch, flushStreamDeltas, invalidateSessionReads, loadSession, onSessionListRefresh, requestScrollPosition, scheduleEventStreamClose, settleRun, setRunningCommands]);
 
   const readAgentSnapshot = useCallback(async (sid: string): Promise<AgentRuntimeSnapshot | null> => {
     try {
@@ -3354,6 +3453,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const whileRunning = request.whileRunning === true;
     const beforeRead = sessionReadSeqRef.current;
     const versions = contextVersionRef.current;
+    const thinkingRevisionAtStart = thinkingChoiceRevisionRef.current;
     // 这次补读之前窗口的末端：提交后据此认出「哪些记录是这次才带进来的」。
     const anchorBeforeRead = entryIdsRef.current.at(-1) ?? null;
     const response = await fetchSessionContext(sid, new AbortController().signal, {
@@ -3420,7 +3520,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       oldestEntryId: page.oldestEntryId,
       hasMore: page.hasMore,
       turnsBefore: page.turnsBefore,
-    }, response.leafId, { preserveScroll: true });
+    }, response.leafId, { preserveScroll: true, skipThinking: thinkingChoiceRevisionRef.current !== thinkingRevisionAtStart });
     if (whileRunning) {
       rememberResyncedMessages(added.messages);
       settleResyncedStreaming();
@@ -3456,6 +3556,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return;
       }
       case "connected": {
+        const connection = eventStreamConnectionRef.current;
+        const resumed = connection?.resumed === true;
+        if (connection) connection.resumed = false;
         // 重连只清理服务端已经关闭的弹窗；保留同一工具问卷的已填写状态。
         if (Array.isArray(event.pendingExtensionUiIds)) {
           const pending = new Set(event.pendingExtensionUiIds as string[]);
@@ -3474,6 +3577,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (sessionIdRef.current) void refreshContextUsage(sessionIdRef.current);
         // 冷会话的首屏可能早于 runtime 恢复：连接就绪后补读，预设名称不必等整页刷新。
         if (!toolSelectionKnown && sessionIdRef.current) void loadTools(sessionIdRef.current);
+        // #2070：就绪过的流断开重连后，服务端只重放仍进行中的工具；漏掉的已完成结果、
+        // 整条消息和期间结束的轮次要在这里按本地补读路径读回。
+        if (resumed && sessionIdRef.current) resumeEventStreamRef.current?.(sessionIdRef.current);
         break;
       }
       case "agent_start":
@@ -3505,7 +3611,21 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // One logical prompt can emit multiple agent_end events before retrying,
         // compacting, or continuing messages queued by extension handlers.
         // Keep the stream open until prompt_done and server-idle settlement.
-        if (!agentRunningRef.current) break;
+        if (!agentRunningRef.current) {
+          // 界面已经空闲时收到的结束事件也要让在途读取作废并重读一次：
+          // 重连补读或状态读取可能在结束前取样，不能把旧快照留到最后（5c83bea）。
+          // 同一轮已经作废过（agent_end 或结算已经触发重读）就不再重复重读。
+          if (sessionIdRef.current) {
+            const sid = sessionIdRef.current;
+            const runId = promptRunIdRef.current;
+            if (readsInvalidatedRunIdRef.current !== runId) {
+              invalidateSessionReads(sid, runId);
+              invalidateSessionContext(sid);
+              void loadSession(sid, false, false, { preserveScroll: true });
+            }
+          }
+          break;
+        }
         setAgentPhase(null);
         setRetryInfo(null);
         flushStreamDeltas();
@@ -3513,6 +3633,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (sessionIdRef.current) {
           // 结束事件后始终从服务端重新读取最终上下文，不能仅依据本地 messageCount 跳过；
           // 该刷新仍处于运行边界，必须保留滚动，最终 settled 再统一定位到底部。
+          // 运行边界先作废在途读取：agent_end 自己的读取必须新开，不能沿用结束前取样的快照。
+          invalidateSessionReads(sessionIdRef.current, promptRunIdRef.current);
           invalidateSessionContext(sessionIdRef.current);
           void loadSession(sessionIdRef.current, false, false, { preserveScroll: true });
           void reconcileAgentState(sessionIdRef.current, promptRunIdRef.current);
@@ -3914,7 +4036,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
     }
-  }, [addNotice, cancelEventStreamGrace, updateQueuedMessages, clearAskQuestionnaire, closeEvents, markPromptLanded, onSessionEnded, opts.chatInputRef, consumeShadowEntry, dispatch, enqueueStreamDelta, enterMainRun, flushStreamDeltas, handleExtensionUiRequest, isNew, toolSelectionKnown, loadTools, loadCompactedSession, loadSession, modelSelectionActions, newSessionCwd, onPendingNewSessionEvent, onSessionListRefresh, onToolEnd, reconcileAgentState, refreshContextUsage, resetStreamDeltas, scheduleContextRefresh, scheduleEventStreamClose, streamingStore]);
+  }, [addNotice, cancelEventStreamGrace, updateQueuedMessages, clearAskQuestionnaire, closeEvents, markPromptLanded, onSessionEnded, opts.chatInputRef, consumeShadowEntry, dispatch, enqueueStreamDelta, enterMainRun, flushStreamDeltas, handleExtensionUiRequest, invalidateSessionReads, isNew, toolSelectionKnown, loadTools, loadCompactedSession, loadSession, modelSelectionActions, newSessionCwd, onPendingNewSessionEvent, onSessionListRefresh, onToolEnd, reconcileAgentState, refreshContextUsage, resetStreamDeltas, scheduleContextRefresh, scheduleEventStreamClose, streamingStore]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[], fromStash = false) => {
@@ -4429,6 +4551,28 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (!isNavigationActive(navigationKey) || sessionIdRef.current !== sid) return null;
         }
         newSessionModelOverrideRef.current = selectedModel;
+        // #2020：已经启动但还挂在全新输入框后面的会话，切模后要按手选档位（或目标模型 pin）
+        // 重新落一次思考档位；pi 的 set_model 会按目标模型的默认档位重置。必须在 set_model
+        // 返回后再读手选值：等待期间用户可能刚改档，那次请求可能已经先到 pi。
+        if (!sameModel) {
+          const supported = thinkingLevelsRef.current[`${provider}:${modelId}`] ?? null;
+          const targetPin = thinkingLevelPinsRef.current[`${provider}/${modelId}`];
+          const pinLevel = isThinkingLevel(targetPin)
+            ? clampThinkingLevelToSupported(targetPin, supported)
+            : null;
+          const defaultLevel = newSessionDefaultThinkingRef.current;
+          automaticThinkingLevelRef.current = pinLevel
+            ?? (isThinkingLevel(defaultLevel) ? clampThinkingLevelToSupported(defaultLevel, supported) : null);
+          const startLevel = thinkingLevelOverrideRef.current ?? pinLevel;
+          if (sid && startLevel) {
+            try {
+              await sendAgentCommand(sid, { type: "set_thinking_level", level: startLevel });
+            } catch (e) {
+              console.error("Failed to preserve thinking level after model switch:", e);
+            }
+            if (!isNavigationActive(navigationKey) || sessionIdRef.current !== sid) return null;
+          }
+        }
         // 切模型时档位跟着新模型走（pin → 最近用过的众数 → 旧档位限幅），上一个模型的手动选择不再沿用；
         // 重选同一个模型（为了应用 models.json 的修改）保持用户刚选的档位。
         // 已经有运行时的暂存会话由服务端在 set_model 里定档（settings.json 的按模型档位优先），不在这里推算。
@@ -4440,6 +4584,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // 解析出的档位：已有运行时（暂存会话）取服务端定下的那一档，没有运行时用本地推荐。
         let draftLevel: ThinkingLevelOption = thinkingLevelOverrideRef.current ?? recommendedThinkingLevelRef.current ?? "auto";
         let thinkingLevelSource: ThinkingLevelSource = thinkingLevelOverrideRef.current === null ? "auto" : "manual";
+        if (!sameModel && thinkingLevelOverrideRef.current === null && automaticThinkingLevelRef.current) {
+          draftLevel = automaticThinkingLevelRef.current;
+        }
         if (!sameModel) {
           if (sid) {
             const read = beginRuntimeRead();
@@ -4450,8 +4597,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               const adoption = applyRuntimeSnapshot(read, snapshot.state);
               if (adoption.thinking) {
                 draftLevel = parseThinkingLevelOption(snapshot.state.thinkingLevel);
-                thinkingLevelSource = "auto";
-                thinkingLevelOverrideRef.current = null;
+                // 手选的档位切模后仍保持手动；只有自动档位才跟随服务端读回的结果（#2020）。
+                if (thinkingLevelOverrideRef.current !== null) {
+                  thinkingLevelSource = "manual";
+                  if (isThinkingLevel(draftLevel)) thinkingLevelOverrideRef.current = draftLevel;
+                } else {
+                  thinkingLevelSource = "auto";
+                  if (isThinkingLevel(draftLevel)) {
+                    recommendedThinkingLevelRef.current = draftLevel;
+                    automaticThinkingLevelRef.current = draftLevel;
+                  }
+                }
               }
             }
           } else if (selection.status === "applied") {
@@ -4459,6 +4615,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             draftLevel = selection.preferredThinking ?? "auto";
             thinkingLevelSource = "auto";
             recommendedThinkingLevelRef.current = selection.preferredThinking ?? null;
+            if (selection.preferredThinking) automaticThinkingLevelRef.current = selection.preferredThinking;
           }
           // status 为 "manual"（切模期间用户手动选了档）时保留用户刚选的那一档：模型照样提交，
           // 否则草稿只留下档位、模型还停在上一个。
@@ -4953,6 +5110,41 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [connectEvents, enterMainRun, loadTools, requestScrollPosition, waitForBashSettlement]);
 
+  // #2070：已经就绪的流断开重连后，服务端只重放进行中的工具调用，断线期间完成的工具结果、
+  // 整条消息和已经结束的轮次都不会补。走本地已有的尾部补读（保留发送令牌、乐观气泡、
+  // 流式气泡收尾），再用权威状态确认是否仍在运行或已经结束。
+  const resumeEventStream = useCallback((sid: string) => {
+    if (!sessionHookMountedRef.current || sessionIdRef.current !== sid) return;
+    const runEndEpoch = runEndEpochRef.current;
+    void (async () => {
+      try {
+        await idleMessageReadsRef.current?.(sid, { whileRunning: true });
+      } catch (error) {
+        console.error("Failed to read missed session messages after event stream reconnect:", error);
+      }
+      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || runEndEpochRef.current !== runEndEpoch) return;
+      const read = beginRuntimeRead();
+      let snapshot: AgentRuntimeSnapshot | null = null;
+      try {
+        snapshot = await fetchRuntimeState(sid, new AbortController().signal);
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === "AbortError")) {
+          console.error("Failed to read session runtime state after event stream reconnect:", error);
+        }
+      }
+      if (!sessionHookMountedRef.current || sessionIdRef.current !== sid || runEndEpochRef.current !== runEndEpoch) return;
+      if (snapshot) {
+        applyRuntimeSnapshot(read, snapshot.state);
+        restoreRuntimeFromLoad(sid, snapshot, read);
+      }
+      // 断线期间这一轮可能已经结束：结束事件不会重放，确认服务端空闲后按同一套结算收尾。
+      if (snapshot && !snapshot.busy && agentRunningRef.current && runEndEpochRef.current === runEndEpoch) {
+        await reconcileAgentState(sid, promptRunIdRef.current);
+      }
+    })();
+  }, [applyRuntimeSnapshot, reconcileAgentState, restoreRuntimeFromLoad]);
+  resumeEventStreamRef.current = resumeEventStream;
+
   /**
    * 回到前台时补读一次。移动端息屏或切到后台会让页面冻结：期间服务端可能追加了消息
    * （本轮结束时的重载被打断、定时任务或后台命令唤醒会话、另一个窗口或别的客户端写入，
@@ -5164,7 +5356,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   const handleThinkingLevelChange = useCallback(async (level: ThinkingLevelOption) => {
     if (creationSettingsLocked) return;
-    if (isNew && !sessionIdRef.current) {
+    if (isNew) {
       explicitAutoThinkingRef.current = level === "auto";
       thinkingLevelOverrideRef.current = level === "auto" ? null : level;
       // 用户自己挑的档位记成 manual：草稿切走再回来仍然算“显式选择”，不会被当成自动推荐。
@@ -5174,6 +5366,30 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (level === "auto") {
       // 活动会话的 Auto 不写入运行时；新会话显示 settings.json 的解析默认值。
       if (isNew) modelSelectionActions.setThinkingLevel("auto");
+      if (isNew) {
+        // 发起回到 Auto 同样是一次用户选择：先推进版本，让选择之前发出的快照失效。
+        thinkingChoiceRevisionRef.current += 1;
+        const sid = sessionIdRef.current;
+        if (sid) {
+          // #2020：会话已经在输入框背后启动，切回 Auto 要真的把界面显示的自动档位发给 pi，
+          // 否则运行时还停在之前手选的档位上。
+          const automatic = resolveAutomaticThinkingLevel(displayModel);
+          if (automatic) {
+            try {
+              await sendAgentCommand(sid, { type: "set_thinking_level", level: automatic });
+              if (sessionHookMountedRef.current && sessionIdRef.current === sid && thinkingLevelOverrideRef.current === null) {
+                // 请求期间发出的读取可能采到改档之前的档位：确认时再推进一次版本。
+                thinkingChoiceRevisionRef.current += 1;
+                recommendedThinkingLevelRef.current = automatic;
+                automaticThinkingLevelRef.current = automatic;
+                modelSelectionActions.setThinkingLevel(automatic);
+              }
+            } catch (e) {
+              console.error("Failed to set thinking level:", e);
+            }
+          }
+        }
+      }
       return;
     }
     // 输入栏此刻已经可用：在建的快照可能取到切换之前的档位，先让它们的档位字段失效，
@@ -5230,7 +5446,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         modelSelectionActions.setThinkingLevel(level);
       })();
     }
-  }, [beginRuntimeRead, creationSettingsLocked, isNew, modelSelectionActions, newSessionCwd, onPendingNewSessionEvent]);
+  }, [beginRuntimeRead, creationSettingsLocked, displayModel, isNew, modelSelectionActions, newSessionCwd, onPendingNewSessionEvent, resolveAutomaticThinkingLevel, sessionHookMountedRef]);
 
 
   const handleFastEnabledChange = useCallback(async (enabled: boolean) => {

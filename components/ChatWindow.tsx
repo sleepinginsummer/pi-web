@@ -870,15 +870,29 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     return () => observer.disconnect();
   }, [renderWindow.offset, renderWindowKey, scrollContainerRef]);
 
-  // After visibleCount increases (more messages prepended), restore the
-  // scroll position so the viewport doesn't jump.
-  useEffect(() => {
+  // 前插历史（更多消息/更早虚拟窗口）后恢复滚动位置，避免视口跳动。
+  // 用 layout effect 在绘制前完成恢复，否则浏览器会先画出一帧跳到顶部的画面（#2046）。
+  useLayoutEffect(() => {
     if (prevScrollDistanceRef.current == null) return;
     const container = scrollContainerRef.current;
     if (!container) return;
     container.scrollTop = restoreScrollTop(container.scrollHeight, prevScrollDistanceRef.current);
     prevScrollDistanceRef.current = null;
-  }, [messages.length, visibleCount, scrollContainerRef]);
+  }, [messages.length, renderWindow.offset, visibleCount, scrollContainerRef]);
+
+  // 历史页还在加载时持续跟随读者自己的滚动，重新记录距底部距离：
+  // 恢复时保住的是读者此刻正在看的位置，而不是哨兵出现时的那一行（#2046）。
+  // 依赖哨兵（存在时恢复才可能挂起），这样容器渲染后监听必然已挂上。
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const track = () => {
+      if (prevScrollDistanceRef.current === null) return;
+      prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
+    };
+    container.addEventListener("scroll", track, { passive: true });
+    return () => container.removeEventListener("scroll", track);
+  }, [sentinel, scrollContainerRef, session?.id]);
   // Push session stats up to AppShell for the top bar.
   // Compare scalar fields to avoid loops from new object identity each render.
   const statsKey = sessionStats

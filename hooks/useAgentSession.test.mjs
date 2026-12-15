@@ -1044,9 +1044,16 @@ test("用户改档之后，切换之前取的那份快照不再写回旧档位",
     source.indexOf("const handleThinkingLevelChange = useCallback"),
     source.indexOf("const handleFastEnabledChange = useCallback"),
   );
-  // 只推进两次：用户发起改档、服务端确认。失败后的回填是服务端值的回读，不推进版本——
+  // 每个分支只推进两次：用户发起改档、服务端确认。失败后的回填是服务端值的回读，不推进版本——
   // 推进的话，之后发出的读取（例如别的标签页改档后的重连补读）会被一并作废。
-  assert.equal((thinkingHandler.match(/thinkingChoiceRevisionRef\.current \+= 1;/g) ?? []).length, 2);
+  const manualBranch = thinkingHandler.slice(thinkingHandler.indexOf("// 输入栏此刻已经可用"));
+  assert.equal((manualBranch.match(/thinkingChoiceRevisionRef\.current \+= 1;/g) ?? []).length, 2);
+  // 新会话切回 Auto 现在也会真的写运行时：同样在发起和确认时各推进一次，防止旧快照写回手选档位。
+  const autoBranch = thinkingHandler.slice(
+    thinkingHandler.indexOf('if (level === "auto")'),
+    thinkingHandler.indexOf("// 输入栏此刻已经可用"),
+  );
+  assert.equal((autoBranch.match(/thinkingChoiceRevisionRef\.current \+= 1;/g) ?? []).length, 2);
 
   // 之后发的读取带着新版本，仍然可以纠正（例如别的标签页又改过档）。
   const later = context.beginRuntimeRead();
@@ -1810,5 +1817,24 @@ test("顶栏刷新是真重开：先补读、再按挂载路径整页重读并�
   assert.doesNotMatch(reconnectSource, /await ensureConnectedRef/);
   // 返回值决定 ChatWindow 要不要收回历史窗口：重开过才是 true。
   assert.match(refreshSource, /return true;\s*\}, \[loadSession, reconnectEventStream, restoreOptimisticBubble, restoreRuntimeFromLoad, resumeForegroundSession\]\);/);
+});
+
+test("运行结束后的递归重读只在会话仍有效、发送代号未变且没有更新读取时发起", () => {
+  const helper = source.slice(
+    source.indexOf("const rereadAfterRunEnd = async"),
+    source.indexOf("const performancePrefix"),
+  );
+  assert.match(helper, /sessionHookMountedRef\.current/);
+  assert.match(helper, /sessionIdRef\.current !== sid/);
+  assert.match(helper, /isNavigationActive\(navigationKey\)/);
+  assert.match(helper, /sessionReadSeqRef\.current !== readSeq/);
+  assert.match(helper, /options\.guardSendToken !== undefined/);
+  assert.match(helper, /optimisticSendTokenRef\.current !== options\.guardSendToken/);
+  assert.match(helper, /return await loadSession\(sid, showLoading, includeState, options\);/);
+  const loadSource = source.slice(
+    source.indexOf("const loadSession = useCallback"),
+    source.indexOf("const loadCompactedSession = useCallback"),
+  );
+  assert.equal((loadSource.match(/return await loadSession\(sid, showLoading, includeState, options\);/g) ?? []).length, 1, "所有过期分支都走同一个受保护的递归入口");
 });
 

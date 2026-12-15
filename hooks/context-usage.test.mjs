@@ -142,6 +142,7 @@ test("each event stream connection reads usage, since connecting resumes an idle
     const toolReads = [];
     script.runInNewContext({
       event: { type: "connected", sessionId: sid ?? "pending", isStreaming },
+      eventStreamConnectionRef: { current: { resumed: false } },
       sessionIdRef: { current: sid }, sdkAgentActiveRef: { current: false }, agentRunningRef: { current: false },
       dispatch() {}, cancelEventStreamGrace() {}, setAgentRunning() {}, setAgentPhase() {},
       setToolClocks() {}, endedToolClocks: (value) => value,

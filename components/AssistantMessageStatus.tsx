@@ -28,7 +28,7 @@ export function AssistantMessageStatus({ message, isStreaming, onCompact, isComp
       </svg>
       <div style={{ minWidth: 0 }}>
         <span>{aborted ? t("chat.operationAborted") : error ? `Error: ${error}` : t(unanswered ? "chat.truncatedWithoutAnswer" : "chat.truncatedByOutputLimit")}</span>
-        {unanswered && onCompact && <button type="button" className="assistant-status-action" onClick={onCompact} disabled={isCompacting}>
+        {unanswered && onCompact && <button type="button" className="assistant-status-action" onClick={() => onCompact()} disabled={isCompacting}>
           {t(isCompacting ? "chat.compacting" : "chat.compactContext")}
         </button>}
         {unanswered && compactError && <div className="assistant-status-error">{compactError}</div>}

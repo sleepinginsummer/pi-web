@@ -117,7 +117,9 @@ export function normalizeDisplayMath(markdown: string): string {
       continue;
     }
 
-    const bracketDisplayOneLine = line.match(/^([ ]{0,3})\\\[[ \t]*(.+?)[ \t]*\\\][ \t]*$/);
+    // 引用块里的公式先拆出 `> ` 前缀，转换后的每一行都要带同一个前缀（#2059）。
+    const bracketLine = splitBlockquote(line);
+    const bracketDisplayOneLine = bracketLine.content.match(/^([ ]{0,3})\\\[[ \t]*(.+?)[ \t]*\\\][ \t]*$/);
     if (bracketDisplayOneLine) {
       const math = bracketDisplayOneLine[2].trim();
       if (math) {
@@ -127,39 +129,39 @@ export function normalizeDisplayMath(markdown: string): string {
         // mis-parse the fence pair: the opening `$$` turns into an empty math node
         // and the closing one swallows the rest of the document as math content.
         normalized.push(
-          `${bracketDisplayOneLine[1]}$$`,
-          `${bracketDisplayOneLine[1]}${math}`,
-          `${bracketDisplayOneLine[1]}$$`,
+          `${bracketLine.prefix}${bracketDisplayOneLine[1]}$$`,
+          `${bracketLine.prefix}${bracketDisplayOneLine[1]}${math}`,
+          `${bracketLine.prefix}${bracketDisplayOneLine[1]}$$`,
         );
         continue;
       }
     }
 
-    const looseBracketDisplayOneLine = line.match(/^([ ]{0,3})\[[ \t]*(.+?)[ \t]*\][ \t]*$/);
+    const looseBracketDisplayOneLine = bracketLine.content.match(/^([ ]{0,3})\[[ \t]*(.+?)[ \t]*\][ \t]*$/);
     if (looseBracketDisplayOneLine) {
       const math = looseBracketDisplayOneLine[2].trim();
       if (isLikelyMathExpression(math)) {
         normalized.push(
-          `${looseBracketDisplayOneLine[1]}$$`,
-          `${looseBracketDisplayOneLine[1]}${math}`,
-          `${looseBracketDisplayOneLine[1]}$$`,
+          `${bracketLine.prefix}${looseBracketDisplayOneLine[1]}$$`,
+          `${bracketLine.prefix}${looseBracketDisplayOneLine[1]}${math}`,
+          `${bracketLine.prefix}${looseBracketDisplayOneLine[1]}$$`,
         );
         continue;
       }
     }
 
-    const bracketDisplayStart = line.match(/^([ ]{0,3})\\\[[ \t]*$/);
+    const bracketDisplayStart = bracketLine.content.match(/^([ ]{0,3})\\\[[ \t]*$/);
     if (bracketDisplayStart) {
-      const closingIndex = findBracketDisplayClose(lines, index + 1);
+      const closingIndex = findBracketDisplayClose(lines, index + 1, bracketLine.prefix);
       if (closingIndex !== -1) {
         // Same lazy-continuation guard as above: indent content lines that sit at
         // column 0 so the block stays parseable when nested inside a list item.
         normalized.push(
-          `${bracketDisplayStart[1]}$$`,
+          `${bracketLine.prefix}${bracketDisplayStart[1]}$$`,
           ...lines.slice(index + 1, closingIndex).map((mathLine) =>
-            indentDisplayMathContent(mathLine, bracketDisplayStart[1]),
+            `${bracketLine.prefix}${indentDisplayMathContent(withoutBlockquotePrefix(mathLine, bracketLine.prefix), bracketDisplayStart[1])}`,
           ),
-          `${bracketDisplayStart[1]}$$`,
+          `${bracketLine.prefix}${bracketDisplayStart[1]}$$`,
         );
         index = closingIndex;
         continue;
@@ -321,9 +323,11 @@ function indentDisplayMathContent(line: string, indent: string): string {
   return `${indent.slice(leadingSpaces)}${line}`;
 }
 
-function findBracketDisplayClose(lines: string[], startIndex: number): number {
+function findBracketDisplayClose(lines: string[], startIndex: number, blockquotePrefix = ""): number {
   for (let index = startIndex; index < lines.length; index++) {
-    const line = lines[index];
+    const raw = lines[index];
+    if (blockquotePrefix && !raw.startsWith(blockquotePrefix)) return -1;
+    const line = blockquotePrefix ? raw.slice(blockquotePrefix.length) : raw;
     if (/^ {0,3}\\\][ \t]*$/.test(line)) return index;
 
     // Do not pair delimiters across another Markdown block boundary.
@@ -337,6 +341,16 @@ function findBracketDisplayClose(lines: string[], startIndex: number): number {
   }
 
   return -1;
+}
+
+/** 拆出引用块前缀（`> `、`> > `）与它后面的正文。 */
+function splitBlockquote(line: string): { prefix: string; content: string } {
+  const match = line.match(/^((?: {0,3}>[ \t]?)+)(.*)$/);
+  return match ? { prefix: match[1], content: match[2] } : { prefix: "", content: line };
+}
+
+function withoutBlockquotePrefix(line: string, prefix: string): string {
+  return prefix && line.startsWith(prefix) ? line.slice(prefix.length) : line;
 }
 
 function updateInlineCodeMarker(line: string, initialMarkerSize: number): number {
@@ -365,10 +379,16 @@ function normalizeInlineLatexMath(line: string): string {
     /^\s{0,3}\[[^\]]+\]:/.test(line) ||
     /]\s*\(/.test(line) ||
     /<(?:!--|\/?[A-Za-z][^>]*>)/.test(line) ||
-    /\b(?:https?|file|mailto):/i.test(line) ||
-    /\b[A-Za-z]:\\/.test(line)
+    /\b(?:https?|file|mailto):/i.test(line)
   ) {
     return line;
+  }
+
+  if (/\b[A-Za-z]:\\/.test(line)) {
+    // 映射里的冒号（如 \(F:\Sigma\to S^3\)）不是 Windows 盘符。只在成对公式之外检查，
+    // 检查时保留分隔符，确保 `C:\(draft\)` 仍然按路径处理（#2009）。
+    const outsideMath = replaceNotPrecededBy(line, "\\(", "\\", inlineLatexMathPattern, () => "\\( \\)");
+    if (/\b[A-Za-z]:\\/.test(outsideMath)) return line;
   }
 
   return replaceNotPrecededBy(line, "\\(", "\\", inlineLatexMathPattern, ([match, math]) =>

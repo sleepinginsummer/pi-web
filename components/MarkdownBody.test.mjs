@@ -491,3 +491,32 @@ test("markAnswerHeadings 只给最终回答的顶层标题加标记", () => {
   const plain = renderMarkdown("# 标题");
   assert.doesNotMatch(plain, /data-answer-heading/, "普通正文不标记");
 });
+
+test("renders map notation as inline math in completed and streamed replies (#2009)", () => {
+  const markdown = String.raw`Let \(F:\Sigma\to S^3\) be a minimal immersion, with \(x\in\Sigma\).`;
+  for (const isStreaming of [false, true]) {
+    const html = renderMarkdown(markdown, { isStreaming });
+    assert.equal((html.match(/class="katex"/g) ?? []).length, 2, html);
+    assert.doesNotMatch(html, /katex-error|katex-display/);
+    assert.match(html, /<annotation encoding="application\/x-tex">F:\\Sigma\\to S\^3<\/annotation>/);
+  }
+});
+
+test("renders bracket display math inside a blockquote (#2059)", () => {
+  const html = renderMarkdown("> \\[\n> x^2\n> \\]");
+
+  assert.match(html, /<blockquote[ >]/);
+  assert.match(html, /class="katex-display"/);
+  assert.doesNotMatch(html, /katex-error/);
+});
+
+test("a reply opening with --- keeps its text as a rule (#2011)", () => {
+  const reply = "---\n\n## Hidden\n\ntext\n\n---\n\nrest";
+  for (const isStreaming of [false, true]) {
+    const html = renderMarkdown(reply, { isStreaming });
+    assert.match(html, /^<div class="markdown-body"><hr\/>/, isStreaming ? "streamed" : "completed");
+    assert.match(html, /<h2[^>]*>Hidden<\/h2>/);
+    assert.match(html, /<p>text<\/p>/);
+    assert.match(html, /<p>rest<\/p>/);
+  }
+});
