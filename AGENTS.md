@@ -476,6 +476,7 @@ Newer pi emits `compaction_start` / `compaction_end`; older versions emitted `au
 - 设置 › 常规 的开关存 `~/.pi/agent/pi-web-background-command-settings.json`，默认开，损坏按关闭处理；关闭不影响正在运行的命令。左下角 `DevServersShelf` 只列当前会话启动的后台命令（面板结构与行内元素不变：启动时间、输出、停止/移除；因为全是当前会话，行内不再标注归属会话），入口计数只统计当前会话，可展开输出、停止和移除。
 
 ### Built-in subagents
+- 项目和置顶列表中的嵌套子代理默认折叠，`VirtualizedSessionTree` 只记录手动展开或定位展开的父会话 ID。定位请求展开目标的所有祖先，已处理的同一请求不能覆盖手动折叠。单独置顶的子代理仍作为独立根节点显示。
 - 子代理自己的通知静默，工作回报仍照常投递父会话。运行轮询的 `subagentSessionIds` 是子代理本身，和 `subagentsActiveSessionIds`（等待回报的父会话）不能混用。页面合并本次、上次轮询和会话列表里 `relation.kind === "subagent"` 的身份，覆盖完成时实例已经回收的情况。侧栏保留已读记录，不显示未读或等待角标。交互请求仍送到子代理窗口。
 - The global `builtInEnabled` switch is persisted in `~/.pi/agent/agents/settings.json` and defaults to `false` when the file or field is absent. Malformed settings fail closed; atomic updates preserve unknown fields.
 - The inline built-in extension factory is always present so reloading an existing wrapper can apply setting changes, but it registers no tools while disabled. After changing the switch, the user must explicitly reload the current session.

@@ -601,12 +601,12 @@ function findSessionAncestorIds(
   return null;
 }
 
-function flattenSessionTree(nodes: SessionTreeNode[], collapsedIds: ReadonlySet<string>, depth = 0): FlatSessionTreeRow[] {
+function flattenSessionTree(nodes: SessionTreeNode[], expandedIds: ReadonlySet<string>, depth = 0): FlatSessionTreeRow[] {
   const rows: FlatSessionTreeRow[] = [];
   for (const node of nodes) {
     rows.push({ node, depth });
-    if (node.children.length > 0 && !collapsedIds.has(node.session.id)) {
-      rows.push(...flattenSessionTree(node.children, collapsedIds, depth + 1));
+    if (node.children.length > 0 && expandedIds.has(node.session.id)) {
+      rows.push(...flattenSessionTree(node.children, expandedIds, depth + 1));
     }
   }
   return rows;
@@ -624,9 +624,10 @@ function VirtualizedSessionTree({
   /** 置顶组折叠会改变后续组的位置，需要重新计算它们的可见范围。 */
   layoutVersion?: ReadonlySet<string>;
 }) {
-  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  // 只有子代理会嵌套。记录已展开的父级，后续轮询新增的子树也默认收起。
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const SESSION_TREE_ROW_HEIGHT = sessionRowHeight(treeProps.isMobile);
-  const rows = useMemo(() => flattenSessionTree(tree, collapsedIds), [collapsedIds, tree]);
+  const rows = useMemo(() => flattenSessionTree(tree, expandedIds), [expandedIds, tree]);
   const rowIds = useMemo(() => rows.map((row) => row.node.session.id), [rows]);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [range, setRange] = useState({ start: 0, end: Math.min(rows.length, 30) });
@@ -685,13 +686,10 @@ function VirtualizedSessionTree({
     if (targetIndex < 0) {
       const ancestorIds = findSessionAncestorIds(tree, request.sessionId);
       if (!ancestorIds) return;
-      setCollapsedIds((current) => {
+      setExpandedIds((current) => {
         const next = new Set(current);
-        let changed = false;
-        for (const ancestorId of ancestorIds) {
-          if (next.delete(ancestorId)) changed = true;
-        }
-        return changed ? next : current;
+        for (const ancestorId of ancestorIds) next.add(ancestorId);
+        return next.size === current.size ? current : next;
       });
       return;
     }
@@ -715,7 +713,7 @@ function VirtualizedSessionTree({
       style={{ position: "relative", height: rows.length * SESSION_TREE_ROW_HEIGHT }}
     >
       {mountedRows.map(({ row: { node, depth }, index }) => {
-        const collapsed = collapsedIds.has(node.session.id);
+        const collapsed = !expandedIds.has(node.session.id);
         const reorderStyle = rowReorder.getItemStyle(node.session.id);
         return (
           <div
@@ -735,7 +733,7 @@ function VirtualizedSessionTree({
               isReorderDragging={rowReorder.isDragging}
               onReorderDragStart={(event) => rowReorder.startDrag(node.session.id, event)}
               onReorderDragEnd={rowReorder.endDrag}
-              onToggleCollapse={() => setCollapsedIds((current) => {
+              onToggleCollapse={() => setExpandedIds((current) => {
                 const next = new Set(current);
                 if (next.has(node.session.id)) next.delete(node.session.id);
                 else next.add(node.session.id);

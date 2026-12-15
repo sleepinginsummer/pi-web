@@ -194,7 +194,7 @@ test("重命名期间输入框不继承会话拖拽，退出后恢复拖拽", ()
     globalThis.cancelAnimationFrame = originalCancelAnimationFrame;
   }
 });
-test("通知定位请求只滚动目标会话一次", () => {
+test("定位多级子代理时展开祖先并只滚动一次，手动收起后等新请求再展开", () => {
   const originalResizeObserver = globalThis.ResizeObserver;
   const originalScrollTo = dom.window.HTMLElement.prototype.scrollTo;
   const scrollCalls = [];
@@ -217,6 +217,8 @@ test("通知定位请求只滚动目标会话一次", () => {
     firstMessage: `Message ${index}`,
   }));
   const target = sessions[30];
+  sessions[29].relation = { kind: "subagent", parentSessionId: sessions[28].id };
+  target.relation = { kind: "subagent", parentSessionId: sessions[29].id };
   const renderTree = (revision) => React.createElement(
     "div",
     { "data-session-scroll": true },
@@ -233,12 +235,20 @@ test("通知定位请求只滚动目标会话一次", () => {
     const view = render(React.createElement(I18nProvider, null, renderTree(1)));
     assert.equal(scrollCalls.length, 1);
     assert.ok(scrollCalls[0] > 0);
+    assert.ok(screen.getByText(target.name));
+    // 模拟滚动后的视口覆盖目标与它的父行。
+    const scroll = view.container.querySelector("[data-session-scroll]");
+    scroll.getBoundingClientRect = () => ({ top: 28 * 34, bottom: 32 * 34 });
+    fireEvent.scroll(scroll);
+    fireEvent.click(screen.getByText("Session 29").closest("[data-session-row]").querySelector('button[title="Collapse forks"]'));
 
     view.rerender(React.createElement(I18nProvider, null, renderTree(1)));
     assert.equal(scrollCalls.length, 1);
+    assert.equal(screen.queryByText(target.name), null);
 
     view.rerender(React.createElement(I18nProvider, null, renderTree(2)));
     assert.equal(scrollCalls.length, 2);
+    assert.ok(screen.getByText(target.name));
   } finally {
     globalThis.ResizeObserver = originalResizeObserver;
     dom.window.HTMLElement.prototype.scrollTo = originalScrollTo;
@@ -344,7 +354,7 @@ test("PinnedSessionsSection 按项目合并分组，组头展示目录名和会�
 });
 
 
-test("PinnedSessionsSection 中独立置顶的子代理作为独立根节点，折叠父会话不会隐藏它", () => {
+test("PinnedSessionsSection 中独立置顶的子代理作为独立根节点，折叠父会话不会隐藏它", (t) => {
   const parent = {
     path: "/sessions/parent.jsonl",
     id: "parent",
@@ -384,18 +394,26 @@ test("PinnedSessionsSection 中独立置顶的子代理作为独立根节点，�
       resolveProject: (session) => ({ name: session.cwd.split("/").pop(), path: session.cwd }),
     },
   });
-  render(React.createElement(
-    I18nProvider,
-    null,
+  const originalResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  t.after(() => { globalThis.ResizeObserver = originalResizeObserver; });
+  // 与真实侧栏一样挂在滚动容器中，展开后虚拟列表才会重算可见行。
+  render(React.createElement(I18nProvider, null, React.createElement(
+    "div",
+    { "data-session-scroll": true },
     React.createElement(PinnedSessionsSection, {
       title: "Pinned",
       sessions: [parent, pinnedSub, nestedSub],
       sessionOrder: ["pinned-sub", "parent"],
       treeProps: props.treeProps,
     }),
-  ));
+  )));
 
-  // 折叠父会话，只隐藏未独立置顶的 nestedSub，不影响独立置顶的 pinnedSub
+  // 独立置顶的子代理始终可见，其余子代理默认收起。
+  assert.ok(screen.getByText("Pinned Subagent"));
+  assert.equal(screen.queryByText("Nested Subagent"), null);
+  fireEvent.click(screen.getByTitle("Expand forks"));
+  assert.ok(screen.getByText("Nested Subagent"));
   fireEvent.click(screen.getByTitle("Collapse forks"));
   assert.ok(screen.getByText("Pinned Subagent"));
   assert.equal(screen.queryByText("Nested Subagent"), null);
