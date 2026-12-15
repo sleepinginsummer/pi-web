@@ -317,6 +317,7 @@ export function ModelSelector({
         const viewportTop = window.visualViewport?.offsetTop ?? 0;
         const viewportHeight = window.visualViewport?.height ?? window.innerHeight;
         const viewportWidth = window.visualViewport?.width ?? window.innerWidth;
+        const viewportLeft = window.visualViewport?.offsetLeft ?? 0;
         // A trigger the keyboard covers (a Settings field) still gets a
         // panel ending above the keyboard.
         const aboveEnd = Math.min(anchorRect.top - 6, viewportTop + viewportHeight - 8);
@@ -328,7 +329,7 @@ export function ModelSelector({
           ? { top: aboveEnd, transform: "translateY(-100%)" }
           : { top: anchorRect.bottom + 6 };
         const horizontalPosition: CSSProperties = isMobile
-          ? { left: 8, right: 8, maxWidth: "calc(100vw - 16px)" }
+          ? { left: viewportLeft + 8, width: Math.max(0, viewportWidth - 16) }
           : { left: anchorRect.left, width: "max-content", minWidth: anchorRect.width, maxWidth: Math.max(anchorRect.width, viewportWidth - anchorRect.left - 8) };
 
         return (

@@ -14,6 +14,7 @@ const jiti = createJiti(import.meta.url, {
 });
 const { ChatInput, ModelDataDiagnosticBanner, RUN_END_CLICK_GUARD_MS, isRunEndStrayClick, ModelErrorBanner, ModelScopeWarningBanner, modelSupportsImageInput, canClearBuiltinCommandInput, canRunBuiltinSlashCommandWhileStreaming, isExactSlashCommand, offersBuiltinSlashCommandWhileStreaming, autoGrowTextarea, scrollTextareaCaretIntoView, replaceTextareaRange, submitsSlashCommandOnEnter } = await jiti.import("./ChatInput.tsx");
 const { filterModelOptions } = await jiti.import("./ModelPicker.tsx");
+const { effectiveEnterSendMode } = await jiti.import("../hooks/useEnterSendMode.ts");
 const { I18nContext } = await jiti.import("@/hooks/useI18n");
 const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
 const I18nProvider = createEnglishTestProvider(I18nContext);
@@ -108,7 +109,20 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
     ["Ctrl+Enter mode: Enter picks from history", {}, { enterSendMode: "ctrlEnter", historyMenuOpen: true }, "history"],
     ["Ctrl+Enter mode: Enter completes an exact slash command instead of sending it", {}, { enterSendMode: "ctrlEnter", isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "slash"],
     ["Ctrl+Enter mode: Ctrl+Enter sends an exact slash command", { ctrlKey: true }, { enterSendMode: "ctrlEnter", isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "send"],
-    ["mobile ignores Ctrl+Enter mode for plain Enter", {}, { enterSendMode: "ctrlEnter", isMobile: true }, "native"],
+    ["mobile without a choice: Enter inserts a newline", {}, { isMobile: true }, "native"],
+    ["mobile without a choice: Enter leaves the file menu to the newline", {}, { isMobile: true, atMenuOpen: true, atQuery: {} }, "native"],
+    ["mobile without a choice: Ctrl+Enter picks a file", { ctrlKey: true }, { isMobile: true, atMenuOpen: true, atQuery: {} }, "file"],
+    ["mobile Ctrl+Enter mode: Enter inserts a newline", {}, { enterSendMode: "ctrlEnter", isMobile: true }, "native"],
+    // 手机在本浏览器明确把发送键设为 Enter 后，Enter 就发送（#2016）。
+    ["mobile Enter mode: Enter sends", {}, { enterSendMode: "enter", isMobile: true, isStreaming: false }, "send"],
+    ["mobile Enter mode: Enter steers", {}, { enterSendMode: "enter", isMobile: true }, "steer"],
+    ["mobile Enter mode: Alt+Enter follows up", { altKey: true }, { enterSendMode: "enter", isMobile: true }, "followup"],
+    ["mobile Enter mode: Shift+Enter inserts a newline", { shiftKey: true }, { enterSendMode: "enter", isMobile: true }, "native"],
+    ["mobile Enter mode: composition keeps its Enter", {}, { enterSendMode: "enter", isMobile: true, isComposingRef: { current: true } }, "native"],
+    ["mobile Enter mode: composition grace blocks sending", {}, { enterSendMode: "enter", isMobile: true, lastCompositionEndAtRef: { current: 950 } }, "prevented"],
+    ["mobile Enter mode: Enter picks a file", {}, { enterSendMode: "enter", isMobile: true, atMenuOpen: true, atQuery: {} }, "file"],
+    ["mobile Enter mode: Enter picks from history", {}, { enterSendMode: "enter", isMobile: true, historyMenuOpen: true }, "history"],
+    ["mobile Enter mode: Enter sends an exact slash command", {}, { enterSendMode: "enter", isMobile: true, isStreaming: false, slashMenuOpen: true, slashQuery: "copy", value: "/copy", displayedSlashCommands: [{ name: "copy", source: "builtin" }] }, "send"],
     // An extension's dialog hides the menus (#1678): Enter must not pick from one the user cannot see.
     ["an open extension dialog hides slash completion", {}, { isStreaming: false, extensionUiOpen: true, slashMenuOpen: true, slashQuery: "help" }, "send"],
     ["an open extension dialog hides file completion", {}, { isStreaming: false, extensionUiOpen: true, atMenuOpen: true, atQuery: {} }, "send"],
@@ -116,10 +130,12 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
   ];
   for (const [name, keys, state, expected] of cases) {
     let action = "native";
+    const effectiveState = { ...state };
+    effectiveState.enterSendMode = effectiveEnterSendMode(effectiveState.enterSendMode ?? "unset", effectiveState.isMobile ?? false);
     const handler = script.runInNewContext({
       Date: { now: () => 1000 },
       COMPOSITION_END_ENTER_GRACE_MS: 100,
-      isMobile: false, isStreaming: true, enterSendMode: "enter",
+      isMobile: false, isStreaming: true, enterSendMode: "unset",
       isComposingRef: { current: false }, lastCompositionEndAtRef: { current: 0 },
       textareaRef: { current: null },
       extensionUiOpen: false,
@@ -140,7 +156,7 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
       applyAtCompletion() { action = "file"; },
       setAtMenuOpen() { action = "closeFile"; },
       applyHistoryInput() { action = "history"; },
-      ...state,
+      ...effectiveState,
     });
     handler({
       key: "Enter", shiftKey: false, altKey: false, ctrlKey: false, metaKey: false,
@@ -880,6 +896,34 @@ test("a capped composer keeps its scroll while it regrows, so a caret at the end
   autoGrowTextarea(tall);
   assert.equal(tall.style.height, "200px");
   assert.equal(tall.scrollTop, 40, "the auto-height reset does not leave the box scrolled back to the top");
+});
+
+test("输入框上限取解析后的 max-height：高视口 30%，最低 200px（#1964）", () => {
+  // 与 pi TUI 编辑器一致，最多长到视口高度的 30%；没有窗口或 max-height 不是具体长度时退回 200px。
+  const fake = (scrollHeight, maxHeight) => ({
+    value: "a long draft",
+    style: { height: "", overflowY: "" },
+    scrollTop: 0,
+    get scrollHeight() { return scrollHeight; },
+    clientHeight: 24,
+    ownerDocument: maxHeight === undefined ? undefined : { defaultView: { getComputedStyle: () => ({ maxHeight }) } },
+  });
+
+  const tallWindow = fake(800, "294px");
+  autoGrowTextarea(tallWindow);
+  assert.equal(tallWindow.style.height, "294px", "981px 高的视口允许输入框长到 294px");
+
+  const shortText = fake(120, "294px");
+  autoGrowTextarea(shortText);
+  assert.equal(shortText.style.height, "120px", "没到上限的文本仍按自身高度撑开");
+
+  const noWindow = fake(800);
+  autoGrowTextarea(noWindow);
+  assert.equal(noWindow.style.height, "200px");
+
+  const unresolved = fake(800, "none");
+  autoGrowTextarea(unresolved);
+  assert.equal(unresolved.style.height, "200px");
 });
 
 test("a programmatic caret at the end scrolls an overflowing box to its bottom, a mid-text caret does not", () => {

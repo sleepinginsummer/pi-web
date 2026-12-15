@@ -2,6 +2,8 @@
 // behavior: @ triggers at line start or after whitespace, entries are ranked
 // with the TUI's scoreEntry ladder, and completions insert "@relative/path ".
 
+import { splitAtPath } from "./at-path";
+
 export interface AtQueryMatch {
   /** Index of the "@" character in the text */
   start: number;
@@ -12,9 +14,19 @@ export interface AtQueryMatch {
 }
 
 export interface FileIndexEntry {
-  /** Path relative to the session cwd, "/"-separated, no trailing slash */
+  /**
+   * 插入到 `@` 后面的文本。项目索引条目是相对会话 cwd、以 "/" 分隔且无末尾斜杠的路径；
+   * 目录列表条目按用户输入的前缀展示（`../`、`~/`、`/abs`、`C:\Users\`），分隔符保持输入时的样式。
+   */
   path: string;
   isDir: boolean;
+}
+
+/** `/api/file-index/browse` 的回答：某个目录在输入前缀下的条目。 */
+export interface PathListingResponse {
+  entries?: FileIndexEntry[];
+  /** 匹配条目超过服务端返回上限时为 true。 */
+  truncated?: boolean;
 }
 
 /**
@@ -43,6 +55,22 @@ export function extractAtQuery(textBeforeCursor: string): AtQueryMatch | null {
     };
   }
   return null;
+}
+
+/**
+ * 取上一次目录列表中、查询仍指向同一目录时可继续缩窄的条目，用于下一次列表请求在途时展示：
+ * 用服务端同样的规则按已输入的最后一段缩窄，避免在目录内继续输入时菜单闪空。
+ * 指向另一个目录或还没有上次列表时返回空；服务端已截断的列表可能缺少更具体段仍匹配的行，
+ * 等本次回答补上即可。
+ */
+export function narrowPathListing(
+  query: string,
+  last: { query: string; data: PathListingResponse } | null,
+): FileIndexEntry[] {
+  const begun = splitAtPath(query);
+  const listed = last && splitAtPath(last.query);
+  if (!begun || !listed || !last || listed.displayBase !== begun.displayBase) return [];
+  return filterPathEntries(last.data.entries ?? [], begun.displayBase, begun.namePrefix);
 }
 
 function pathDepth(p: string): number {
@@ -94,7 +122,9 @@ function isSubsequence(needle: string, haystack: string): boolean {
  * Queries containing "/" are ranked against the full relative path instead of
  * the basename — this is what makes drill-down work: after inserting "@src/",
  * the query "src/" prefix-matches every entry inside src/ (and excludes the
- * src directory itself, since "src" does not start with "src/").
+ * src directory itself, since "src" does not start with "src/"). 字母按序兜底保留，
+ * 所以 `lib/fuzzy` 仍能找到 lib/file-fuzzy.ts；`./` 或 `../` token 不会走到这里，
+ * 它们按目录列表处理（isOutsideCwdPathQuery()），名称匹配交给 filterPathEntries()。
  */
 function scoreEntry(entry: FileIndexEntry, lowerQuery: string): number {
   const lowerPath = entry.path.toLowerCase();
@@ -137,6 +167,29 @@ export function filterFileEntries(
     || pathDepth(a.entry.path) - pathDepth(b.entry.path)
     || a.entry.path.localeCompare(b.entry.path));
   return scored.slice(0, limit).map((s) => s.entry);
+}
+
+/**
+ * 为 @ 菜单过滤并排序一个目录的列表：文件夹优先，其次名称匹配度，再按字母序。
+ * 列表条目的 path 已带输入前缀，因此只拿最后一段做名称匹配——精确、前缀、子串或字母按序，
+ * 与项目索引的名称查询使用同一套评分阶梯。
+ */
+export function filterPathEntries(
+  entries: readonly FileIndexEntry[],
+  displayBase: string,
+  segment: string,
+): FileIndexEntry[] {
+  const lowerQuery = segment.toLowerCase();
+  const scored: Array<{ entry: FileIndexEntry; score: number }> = [];
+  for (const entry of entries) {
+    const score = scoreEntry({ path: entry.path.slice(displayBase.length), isDir: false }, lowerQuery);
+    if (score > 0) scored.push({ entry, score });
+  }
+  scored.sort((a, b) =>
+    Number(b.entry.isDir) - Number(a.entry.isDir)
+    || b.score - a.score
+    || a.entry.path.localeCompare(b.entry.path));
+  return scored.map((s) => s.entry);
 }
 
 export interface AtInsertion {

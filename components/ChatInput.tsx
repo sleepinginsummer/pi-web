@@ -29,9 +29,12 @@ import {
   isBase64ImageWithinLimits,
 } from "@/lib/image-attachments";
 import {
-  buildEntriesFromFiles, buildAtInsertText, extractAtQuery, filterFileEntries,
-  type AtQueryMatch, type FileIndexEntry,
+  AT_RESULT_LIMIT,
+  buildEntriesFromFiles, buildAtInsertText, extractAtQuery, filterFileEntries, narrowPathListing,
+  type AtQueryMatch, type FileIndexEntry, type PathListingResponse,
 } from "@/lib/file-fuzzy";
+import { isOutsideCwdPathQuery, lastPathSeparator } from "@/lib/at-path";
+import { useDebouncedQuery } from "@/hooks/useDebouncedQuery";
 import { LazyFileMentionPalette, LazyHistoryPalette, LazyMessageStash, LazySlashPalette } from "./lazy";
 import { buildSlashCommandLayout, getSlashDescription, SLASH_SOURCE_ORDER, type SlashCommandPaletteItem } from "@/lib/slash-command-palette";
 import { extractHashQuery, filterSessionEntries, HASH_RESULT_LIMIT, type HashQueryMatch } from "@/lib/session-fuzzy";
@@ -46,6 +49,7 @@ import { getMarkdownListContinuation } from "@/lib/markdown-list-continuation";
 import { quoteSeparator } from "@/lib/quoted-selection";
 import { isBareMcpCommand, isBuiltinMcpCommand } from "@/lib/mcp-command";
 import { DismissButton } from "./DismissButton";
+import { FolderIcon, getFileIcon } from "./FileIcons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useEnterSendMode } from "@/hooks/useEnterSendMode";
 import { useI18n } from "@/hooks/useI18n";
@@ -187,7 +191,11 @@ export interface ChatInputHandle {
 }
 
 const COMPOSITION_END_ENTER_GRACE_MS = 100;
-const TEXTAREA_MAX_HEIGHT = 200;
+/** 输入框高度上限：至少 200px，随视口高度增长到 30%，与 pi TUI 编辑器一致（#1964）。 */
+export const COMPOSER_MAX_HEIGHT = "max(200px, calc(var(--app-viewport-height, 100dvh) * 0.3))";
+const COMPOSER_MIN_CAP = 200;
+/** 每个页面只在首次加载时把焦点放进主输入框一次（#1978）。 */
+let composerFocusedOnPageLoad = false;
 /** 超过此长度的纯文本粘贴改为 TXT 条目，避免 textarea 参与大文本渲染。 */
 const TEXT_ATTACHMENT_THRESHOLD = 10_000;
 const MODEL_OPTION_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -302,32 +310,33 @@ export function replaceTextareaRange(
   }
 }
 
+/** 取输入框实际解析出的 max-height；没有窗口或不是具体长度时退回 200px。 */
+function composerHeightCap(ta: HTMLTextAreaElement): number {
+  const view = ta.ownerDocument?.defaultView;
+  const cap = view ? Number.parseFloat(view.getComputedStyle(ta).maxHeight) : Number.NaN;
+  return Number.isFinite(cap) ? cap : COMPOSER_MIN_CAP;
+}
+
 /**
- * The composer's auto-grow step: fit the text to 200 px, then let a scrollbar
- * appear only when the text is still taller than the box.
+ * 输入框自动增高：按文本高度撑开，但不超过 CSS 解析出的 max-height（COMPOSER_MAX_HEIGHT，至少 200px），
+ * 超过上限才显示滚动条。
  *
- * The height comes from the value, not from scrollHeight: a wrapped
- * placeholder counts toward scrollHeight too, so an empty box would grow to
- * its own hint's lines. Only typed text scrolls, so a placeholder that
- * overflows the box stays cut off instead of showing a scrollbar.
+ * 高度从文本值计算而不是从 scrollHeight：换行后的占位文案也算进 scrollHeight，
+ * 空输入框不应被占位文案撑高。只有真正输入的文字才滚动，占位文案溢出时直接裁掉。
  *
- * The "auto" step clamps scrollTop to 0, so the scroll the browser gave the
- * caret is captured first and restored last; a caret at the end follows the
- * end of the text instead.
+ * "auto" 步骤会把 scrollTop 归零，所以先保存浏览器为光标滚到的位置，最后恢复；末尾光标滚到底。
  */
 export function autoGrowTextarea(ta: HTMLTextAreaElement): void {
-  // The "auto" step fits the whole text, which clamps scrollTop to 0; keep the
-  // scroll the browser gave the caret (typing at the end had already scrolled
-  // it into view), or the capped height hides the caret again.
+  // "auto" 会完整展开文本并把 scrollTop 归零，先保存输入时浏览器给光标滚到的位置，
+  // 否则达到上限后光标又会被藏起来。
   const scrollTop = ta.scrollTop;
-  const maxHeight = Math.min(TEXTAREA_MAX_HEIGHT, parseFloat(ta.style.maxHeight) || TEXTAREA_MAX_HEIGHT);
+  const cap = composerHeightCap(ta);
   ta.style.height = "auto";
-  ta.style.height = `${ta.value ? Math.min(ta.scrollHeight, maxHeight) : ta.clientHeight}px`;
+  ta.style.height = `${ta.value ? Math.min(ta.scrollHeight, cap) : ta.clientHeight}px`;
   ta.style.overflowY = ta.value && ta.scrollHeight > ta.clientHeight ? "auto" : "hidden";
   ta.scrollTop = scrollTop;
-  // A re-wrap with no keystroke (the run's buttons narrowing the composer, a
-  // font change) brings no browser caret scroll, so the old offset can leave an
-  // end caret below the fold.
+  // 没有按键的重新换行（运行中的按钮挤窄输入框、字体变化）不会带来浏览器光标滚动，
+  // 旧偏移可能让末尾光标落到可视区下方。
   if (ta.value) scrollTextareaCaretIntoView(ta);
 }
 
@@ -757,6 +766,121 @@ export function ModelDataDiagnosticBanner({ diagnostics }: { diagnostics?: Model
   return <ModelNoticeBanner tone="warning" title={t("chat.modelDataWarning")} body={messages.join("\n")} />;
 }
 
+/** 显式路径列表与其它输入补全共用同一套真实可见空间测量。 */
+function useComposerPaletteHeight(
+  open: boolean,
+  content: unknown,
+  onDraftMaxHeightChange?: (height: number | null) => void,
+) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const palette = ref.current;
+    const anchor = palette?.parentElement;
+    const chat = palette?.closest<HTMLElement>(".chat-window");
+    if (!open || !palette || !anchor || !chat) return;
+    const viewport = window.visualViewport;
+    const header = palette.firstElementChild;
+    const body = palette.lastElementChild;
+    const option = body?.querySelector("button");
+    let frame: number | null = null;
+    const update = () => {
+      frame = null;
+      const top = Math.max(chat.getBoundingClientRect().top, viewport?.offsetTop ?? 0);
+      const available = anchor.getBoundingClientRect().top - top - 8;
+      const textarea = anchor.querySelector<HTMLTextAreaElement>(".chat-input-textarea");
+      if (textarea && header && body && onDraftMaxHeightChange) {
+        const padding = parseFloat(getComputedStyle(body).paddingBottom) || 0;
+        // 加回 scrollTop，避免滚动列表时把第一条结果的屏幕位置误当成所需高度。
+        const optionBottom = option
+          ? option.getBoundingClientRect().bottom - body.getBoundingClientRect().top + body.scrollTop
+          : 40;
+        const required = header.getBoundingClientRect().height + Math.max(40, optionBottom + padding) + 2;
+        const style = getComputedStyle(textarea);
+        const minimum = Math.max(parseFloat(style.minHeight) || 24, parseFloat(style.lineHeight) || 24);
+        // available + 输入框高度不随本次收缩变化，避免按短缺量反复收缩形成尺寸循环。
+        onDraftMaxHeightChange(Math.max(minimum, Math.floor(available + textarea.getBoundingClientRect().height - required)));
+      }
+      palette.style.setProperty("--input-palette-height", `${Math.max(0, Math.floor(available))}px`);
+    };
+    const schedule = () => {
+      if (frame === null) frame = requestAnimationFrame(update);
+    };
+    update();
+    // 不在 ResizeObserver 回调里同步改变被观察的输入框布局。
+    const observer = new ResizeObserver(schedule);
+    observer.observe(chat);
+    observer.observe(anchor);
+    if (header) observer.observe(header);
+    if (option) observer.observe(option);
+    const shell = palette.closest(".chat-input-shell");
+    if (shell) observer.observe(shell);
+    viewport?.addEventListener("resize", schedule);
+    viewport?.addEventListener("scroll", schedule);
+    window.addEventListener("resize", schedule);
+    return () => {
+      observer.disconnect();
+      if (frame !== null) cancelAnimationFrame(frame);
+      viewport?.removeEventListener("resize", schedule);
+      viewport?.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      onDraftMaxHeightChange?.(null);
+    };
+  }, [open, content, onDraftMaxHeightChange]);
+  return ref;
+}
+
+interface PathMentionPaletteProps {
+  matches: FileIndexEntry[];
+  loading: boolean;
+  /** 服务端返回的匹配总数（不只是展示的前 AT_RESULT_LIMIT 条）。 */
+  matchCount: number;
+  truncated: boolean;
+  activeIndex: number;
+  onActiveIndexChange: (index: number) => void;
+  onSelect: (entry: FileIndexEntry) => void;
+  onDraftMaxHeightChange?: (height: number | null) => void;
+}
+
+/** 显式路径（`../`、`~/`、绝对路径等）的 @ 目录列表菜单，样式与 FileMentionPalette 一致。 */
+const PathMentionPalette = memo(function PathMentionPalette({
+  matches, loading, matchCount, truncated, activeIndex, onActiveIndexChange, onSelect, onDraftMaxHeightChange,
+}: PathMentionPaletteProps) {
+  const { t } = useI18n();
+  const paletteRef = useComposerPaletteHeight(true, matches, onDraftMaxHeightChange);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  useEffect(() => { itemRefs.current.length = matches.length; }, [matches.length]);
+  useEffect(() => { itemRefs.current[activeIndex]?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [activeIndex]);
+  const matchCountLabel = truncated
+    ? t("chat.manyMatches", { count: matchCount })
+    : matchCount === 1 ? t("chat.match") : t("chat.matches", { count: matchCount });
+  return (
+    <div className="file-mention-palette" ref={paletteRef} style={{ position: "absolute", left: 0, right: 0, bottom: "calc(100% + 8px)", zIndex: 120, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, boxShadow: "0 -6px 20px rgba(0,0,0,0.12)", display: "flex", flexDirection: "column", overflow: "hidden", maxHeight: "min(48vh, 400px, var(--input-palette-height, 400px))" }}>
+      <div style={{ flexShrink: 0, padding: "8px 10px", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11, color: "var(--text-dim)" }}>
+        <span>{loading ? t("chat.loadingFiles") : t("chat.files", { label: matchCountLabel, hint: "" })}</span>
+        <span style={{ fontFamily: "var(--font-mono)" }}>{t("chat.tabEnter")}</span>
+      </div>
+      <div style={{ minHeight: 0, maxHeight: "calc(min(48vh, 400px) - 34px)", overflowY: "auto", padding: 4 }}>
+        {!loading && matches.length === 0 ? <div style={{ padding: "6px 8px", fontSize: 12, color: "var(--text-dim)" }}>{t("chat.noMatchingFiles")}</div> : matches.map((entry, index) => {
+          const active = index === activeIndex;
+          // Windows 路径按反斜杠拆分，保留输入时的分隔符样式。
+          const name = entry.path.slice(lastPathSeparator(entry.path) + 1) || entry.path;
+          const dirPrefix = entry.path.slice(0, entry.path.length - name.length);
+          return <button key={`${entry.isDir ? "d" : "f"}:${entry.path}`} ref={(node) => { itemRefs.current[index] = node; }} type="button"
+            onMouseDown={(event) => { event.preventDefault(); onSelect(entry); }} onMouseEnter={() => onActiveIndexChange(index)}
+            style={{ width: "100%", display: "flex", alignItems: "center", gap: 8, padding: "6px 8px", border: "none", borderRadius: 6, background: active ? "var(--bg-selected)" : "none", color: "var(--text)", cursor: "pointer", textAlign: "left", fontSize: 12.5, fontFamily: "var(--font-mono)" }}>
+            <span style={{ flexShrink: 0, display: "flex", alignItems: "center" }}>{entry.isDir ? <FolderIcon size={14} /> : getFileIcon(name, 14)}</span>
+            <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {dirPrefix && <span style={{ color: "var(--text-dim)" }}>{dirPrefix}</span>}
+              {name}
+              {entry.isDir && <span style={{ color: "var(--text-dim)" }}>/</span>}
+            </span>
+          </button>;
+        })}
+      </div>
+    </div>
+  );
+});
+
 export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatInput({
   onSend, sendError, onAbort, onSideChat, onQueuedSubmit, isStreaming, creationSettingsLocked = false, extensionsInitializing = false, modelState, modelActions, missingCwd, onForkMissingCwd, allModelList, onLoadAllModels,
   contextUsage, sessionStats, onCompact, onAbortCompaction, isCompacting, compactError, onDismissCompactError, compactResult, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending, onToolPresetChange, onRefreshTools,
@@ -823,6 +947,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [slashCursor, setSlashCursor] = useState<number | null>(null);
   const [argumentCompletions, setArgumentCompletions] = useState<Array<{ value: string; label: string; description?: string }>>([]);
+  const argumentCompletionsRef = useRef(argumentCompletions);
+  argumentCompletionsRef.current = argumentCompletions;
   const [argumentCompletionIndex, setArgumentCompletionIndex] = useState(0);
   const [argumentCompletionMaxHeight, setArgumentCompletionMaxHeight] = useState<number | null>(null);
   const [argumentCaretRevision, setArgumentCaretRevision] = useState(0);
@@ -840,11 +966,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const [hashLoading, setHashLoading] = useState(false);
   const [imageWarningDismissed, setImageWarningDismissed] = useState(false);
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
-  const [textareaMaxHeight, setTextareaMaxHeight] = useState(TEXTAREA_MAX_HEIGHT);
+  const [textareaMaxHeight, setTextareaMaxHeight] = useState<number | null>(null);
   const [historyActiveIndex, setHistoryActiveIndex] = useState(0);
   const [fileIndex, setFileIndex] = useState<{ cwd: string; entries: FileIndexEntry[]; truncated: boolean } | null>(null);
   const [fileIndexLoading, setFileIndexLoading] = useState(false);
-  const [atServerResult, setAtServerResult] = useState<{ cwd: string; query: string; matches: FileIndexEntry[] } | null>(null);
   const [skillDormancyState, setSkillDormancyState] = useState<{
     cwd: string;
     values: Record<string, boolean>;
@@ -873,6 +998,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const hashFetchingRef = useRef(false);
   const fileIndexMetaRef = useRef<{ cwd: string; fetchedAt: number } | null>(null);
   const fileIndexFetchingRef = useRef<string | null>(null);
+  const lastPathListing = useRef<{ cwd: string; query: string; data: PathListingResponse } | null>(null);
   const draftKeyRef = useRef(draftKey);
   const valueRef = useRef(value);
   const attachedImagesRef = useRef(attachedImages);
@@ -1020,7 +1146,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, []);
 
   const handlePaletteDraftMaxHeight = useCallback((height: number | null) => {
-    setTextareaMaxHeight(Math.min(TEXTAREA_MAX_HEIGHT, Math.max(compact ? 96 : 24, height ?? TEXTAREA_MAX_HEIGHT)));
+    setTextareaMaxHeight(height === null ? null : Math.max(compact ? 96 : 24, height));
   }, [compact]);
 
   useImperativeHandle(ref, () => ({
@@ -1150,8 +1276,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         ta.value = draft.value;
         ta.focus();
         ta.setSelectionRange(draft.value.length, draft.value.length);
-        ta.style.height = "auto";
-        ta.style.height = `${Math.min(ta.scrollHeight, TEXTAREA_MAX_HEIGHT)}px`;
+        autoGrowTextarea(ta);
       });
     },
     insertQuote(text: string) {
@@ -1462,16 +1587,41 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     const textarea = textareaRef.current;
     if (!textarea) return;
     let measuredWidth = textarea.getBoundingClientRect().width;
-    // 侧栏、文件面板和窗口缩放都会改变实际宽度，聊天宽度偏好本身不一定变化。
+    // 侧栏、文件面板和窗口缩放都会改变实际宽度，聊天宽度偏好本身不一定变化；
+    // 视口变矮导致上限收紧时，原本无滚动条的长草稿会突然被裁切，也要重新测量。
     const observer = new ResizeObserver(() => {
       const nextWidth = textarea.getBoundingClientRect().width;
-      if (nextWidth === measuredWidth) return;
+      const clipped = Boolean(textarea.value) && textarea.style.overflowY === "hidden" && textarea.scrollHeight > textarea.clientHeight;
+      if (nextWidth === measuredWidth && !clipped) return;
       measuredWidth = nextWidth;
       resizeTextarea(true);
     });
     observer.observe(textarea);
-    return () => observer.disconnect();
+    // 高度上限随视口变化，窗口变高时被截断的草稿要能重新长高。
+    const handleViewportResize = () => resizeTextarea(true);
+    window.addEventListener("resize", handleViewportResize);
+    window.visualViewport?.addEventListener("resize", handleViewportResize);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", handleViewportResize);
+      window.visualViewport?.removeEventListener("resize", handleViewportResize);
+    };
   }, [resizeTextarea]);
+
+  // 页面加载后把光标放进主输入框一次（#1978）：从侧栏稍后打开的会话不抢焦点，
+  // 右侧面板与引用弹层不算主输入框；触屏不主动弹键盘；用户已把焦点移到别处时也不抢。
+  useEffect(() => {
+    const textarea = textareaRef.current;
+    if (compact || composerFocusedOnPageLoad || !textarea) return;
+    if (textarea.closest("#file-panel, .right-panel-container")) return;
+    composerFocusedOnPageLoad = true;
+    if (isMobile || window.matchMedia?.("(pointer: coarse)").matches || window.matchMedia?.("(max-width: 640px)").matches) return;
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (active && active !== document.body) return;
+      textareaRef.current?.focus();
+    });
+  });
 
   useEffect(() => {
     const ta = textareaRef.current;
@@ -1622,41 +1772,53 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   }, []);
 
   const atQueryText = atQuery?.query ?? null;
+  // 显式路径 token（`../`、`./`、`~/`、绝对路径等）按需列出该目录（/api/file-index/browse），
+  // 不拿它过滤项目索引，因为索引里只有 cwd 内的文件。
+  const atPathQuery = atQueryText !== null && isOutsideCwdPathQuery(atQueryText) ? atQueryText : null;
   const atLocalMatches: FileIndexEntry[] = React.useMemo(() => (
-    atQueryText !== null && fileIndex && fileIndex.cwd === cwd
+    atQueryText !== null && atPathQuery === null && fileIndex && fileIndex.cwd === cwd
       ? filterFileEntries(fileIndex.entries, atQueryText)
       : []
-  ), [atQueryText, fileIndex, cwd]);
+  ), [atQueryText, atPathQuery, fileIndex, cwd]);
 
-  // When the client index is truncated (repo larger than the index cap),
-  // local filtering cannot see deep files, so queries are also ranked
-  // server-side against the full listing. Local matches render immediately
-  // and are replaced when the (debounced) server result for the current
-  // query arrives; stale responses are ignored via the query/cwd tag.
-  const needsServerSearch = Boolean(atQueryText && fileIndex?.truncated && fileIndex.cwd === cwd);
+  // 客户端索引被截断（仓库大于索引上限）时，本地过滤看不到深层文件，所以同时让服务端
+  // 针对完整列表排序。本地匹配先渲染，稍防抖后的服务端结果到达后替换；useDebouncedQuery
+  // 按 URL 标记回答，旧查询的迟到结果会被忽略。失败的搜索保留本地匹配，下一次按键重试。
+  const needsServerSearch = Boolean(atPathQuery === null && atQueryText && fileIndex?.truncated && fileIndex.cwd === cwd);
+  const indexSearch = useDebouncedQuery<{ matches?: FileIndexEntry[] }>(
+    needsServerSearch && cwd && atQueryText
+      ? `/api/file-index?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(atQueryText)}`
+      : null,
+  );
+  const serverResultInUse = indexSearch.data !== null;
+
+  // 和索引搜索一样防抖：每个停顿后的前缀只发一次请求，路径保留用户输入的原样。
+  // 下一次请求在途时，若上一次列表属于同一目录，就用已输入的最后一段缩窄它，
+  // 这样在目录里继续输入时菜单不会闪空。
+  const pathListing = useDebouncedQuery<PathListingResponse>(
+    atPathQuery !== null && cwd
+      ? `/api/file-index/browse?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(atPathQuery)}`
+      : null,
+  );
+  const pathListingData = pathListing.data;
   useEffect(() => {
-    if (!needsServerSearch || !cwd || !atQueryText) return;
-    const fetchCwd = cwd;
-    const query = atQueryText;
-    const timer = setTimeout(() => {
-      fetch(`/api/file-index?cwd=${encodeURIComponent(fetchCwd)}&q=${encodeURIComponent(query)}`)
-        .then((res) => {
-          if (!res.ok) throw new Error(`file search failed: ${res.status}`);
-          return res.json() as Promise<{ matches?: FileIndexEntry[] }>;
-        })
-        .then((data) => setAtServerResult({ cwd: fetchCwd, query, matches: data.matches ?? [] }))
-        .catch(() => {
-          // Keep showing local matches; the next keystroke retries.
-        });
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [needsServerSearch, atQueryText, cwd]);
+    if (pathListingData && atPathQuery !== null && cwd) lastPathListing.current = { cwd, query: atPathQuery, data: pathListingData };
+  }, [pathListingData, atPathQuery, cwd]);
 
-  const serverResultInUse = needsServerSearch
-    && atServerResult !== null
-    && atServerResult.cwd === cwd
-    && atServerResult.query === atQueryText;
-  const atMatches: FileIndexEntry[] = serverResultInUse ? atServerResult.matches : atLocalMatches;
+  // 菜单和索引一样最多显示 AT_RESULT_LIMIT 行；列表返回的完整匹配数另留给标题。
+  const atMatches: FileIndexEntry[] = useMemo(() => {
+    if (atPathQuery !== null) {
+      // 换会话后另一个 cwd 的 `../` 不是同一个目录：只有当前 cwd 的上一份列表能用来缩窄。
+      const last = lastPathListing.current?.cwd === cwd ? lastPathListing.current : null;
+      const entries = pathListingData?.entries ?? narrowPathListing(atPathQuery, last);
+      return entries.slice(0, AT_RESULT_LIMIT);
+    }
+    return serverResultInUse && indexSearch.data ? indexSearch.data.matches ?? [] : atLocalMatches;
+  }, [atPathQuery, pathListingData, serverResultInUse, indexSearch.data, atLocalMatches, cwd]);
+  const atMatchCount = atPathQuery !== null && pathListingData ? pathListingData.entries?.length ?? 0 : atMatches.length;
+  // 列表自身的回答已经计入全部匹配，不只是菜单展示的行；只有服务端截断时这个计数才是下限。
+  const atMatchCountCapped = atPathQuery !== null && Boolean(pathListingData?.truncated);
+  const pathListingLoading = atPathQuery !== null && pathListing.loading && !pathListing.failed && atMatches.length === 0;
 
   // 渲染和键盘共用唯一菜单；@ 路径收起后也不能把其中的 / 当作斜杠命令重新露出。
   const activeInputPalette = historyMenuOpen ? "history"
@@ -1678,9 +1840,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   // Fetch the file index when the menu opens. The server caches per cwd for
   // ~10s, so re-opening refreshes cheaply; while typing nothing refetches.
-  const atTokenActive = atQuery !== null;
+  // 只有过滤项目索引的 token 才拉索引；显式路径只读目录列表。
+  const atIndexTokenActive = atQuery !== null && atPathQuery === null;
   useEffect(() => {
-    if (!atTokenActive || !cwd) return;
+    if (!atIndexTokenActive || !cwd) return;
     const meta = fileIndexMetaRef.current;
     if (meta && meta.cwd === cwd && Date.now() - meta.fetchedAt < 10_000) return;
     if (fileIndexFetchingRef.current === cwd) return;
@@ -1704,7 +1867,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         fileIndexFetchingRef.current = null;
         setFileIndexLoading(false);
       });
-  }, [atTokenActive, cwd]);
+  }, [atIndexTokenActive, cwd]);
 
   // ── # session autocomplete ──────────────────────────────────────────────
   // The composer's project root (from the catalogue) ranks that project's
@@ -1862,7 +2025,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
   useEffect(() => {
     const textarea = textareaRef.current;
-    setArgumentCompletions([]);
+    // 每次按键后都会跑这个 effect。只有在确实有内容时才清空：每次新建 [] 会排入一个
+    // 普通优先级渲染，快速按键不给它执行机会，累积约 50 次提交后 React 从下一次 onChange
+    // 抛出 "Maximum update depth exceeded"，那一次按键的字符就丢了（#2039）。
+    if (argumentCompletionsRef.current.length > 0) setArgumentCompletions([]);
     argumentCompletionSnapshotRef.current = null;
     argumentCompletionAbortRef.current?.abort();
     argumentCompletionAbortRef.current = null;
@@ -2061,12 +2227,13 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
       const nativeEvent = e.nativeEvent;
       const enterKey = e.key === "Enter" && !e.shiftKey;
-      const sendShortcut = isMobile || enterSendMode === "ctrlEnter"
+      // 手机没有单独设置时默认 Ctrl/Cmd+Enter（useEnterSendMode 返回生效值），
+      // 只有明确选了 Enter 才用普通 Enter 发送（#2016）。
+      const sendShortcut = enterSendMode === "ctrlEnter"
         ? enterKey && (e.ctrlKey || e.metaKey)
         : enterKey;
-      // Popup menus and the IME guard take plain Enter in either send mode on a
-      // desktop keyboard. Mobile keyboards insert a line break on Enter, so they
-      // keep using the send shortcut there.
+      // 桌面键盘的菜单与 IME 守卫接受普通 Enter；手机键盘的 Enter 默认换行，
+      // 菜单也只认发送快捷键（选了 Enter 发送时快捷键就是普通 Enter）。
       const acceptShortcut = isMobile ? sendShortcut : enterKey;
       const recentlyComposed = Date.now() - lastCompositionEndAtRef.current < COMPOSITION_END_ENTER_GRACE_MS;
       const isComposing =
@@ -2472,9 +2639,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         <button
           onClick={() => void sendQueued("followup")}
           disabled={!canQueueStreamingMessage}
-          title={`${t("chat.followUpHint")} (${isMobile ? "Ctrl/Cmd+" : ""}Alt/Option+Enter)`}
+          title={`${t("chat.followUpHint")} (${enterSendMode === "ctrlEnter" ? "Ctrl/Cmd+" : ""}Alt/Option+Enter)`}
           aria-label={t("chat.followUp")}
-          aria-keyshortcuts={isMobile ? "Control+Alt+Enter Meta+Alt+Enter" : "Alt+Enter"}
+          aria-keyshortcuts={enterSendMode === "ctrlEnter" ? "Control+Alt+Enter Meta+Alt+Enter" : "Alt+Enter"}
           style={{
             display: "flex", alignItems: "center", gap: 5,
             height: 32,
@@ -3001,7 +3168,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               onDraftMaxHeightChange={handlePaletteDraftMaxHeight}
             />
           )}
-          {activeInputPalette === "file" && (
+          {activeInputPalette === "file" && atPathQuery === null && (
             <LazyFileMentionPalette
               open
               query={atQuery}
@@ -3012,6 +3179,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               activeIndex={atActiveIndex}
               serverResultInUse={serverResultInUse}
               needsServerSearch={needsServerSearch}
+              onActiveIndexChange={setAtActiveIndex}
+              onSelect={applyAtCompletion}
+              onDraftMaxHeightChange={handlePaletteDraftMaxHeight}
+            />
+          )}
+          {activeInputPalette === "file" && atPathQuery !== null && (
+            <PathMentionPalette
+              matches={atMatches}
+              loading={pathListingLoading}
+              matchCount={atMatchCount}
+              truncated={atMatchCountCapped}
+              activeIndex={atActiveIndex}
               onActiveIndexChange={setAtActiveIndex}
               onSelect={applyAtCompletion}
               onDraftMaxHeightChange={handlePaletteDraftMaxHeight}
@@ -3245,7 +3424,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               lineHeight: 1.6,
               fontFamily: "inherit",
               minHeight: compact ? 96 : 24,
-              maxHeight: textareaMaxHeight,
+              maxHeight: textareaMaxHeight === null ? COMPOSER_MAX_HEIGHT : `min(${COMPOSER_MAX_HEIGHT}, ${textareaMaxHeight}px)`,
               overflow: "auto",
             }}
           />
