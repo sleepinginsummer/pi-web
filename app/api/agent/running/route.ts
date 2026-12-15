@@ -5,6 +5,7 @@ import {
   getCompletionNotificationSuppressedRpcSessionIds,
   getRunningRpcSessionIds,
   getStartingRpcSessions,
+  getSubagentRpcSessionIds,
 } from "@/lib/rpc-manager";
 import { listSessionCompletionSummaries } from "@/lib/session-completion-summaries";
 import { listSessionBackgroundActivity } from "@/lib/session-background-activity";
@@ -29,6 +30,7 @@ export async function GET() {
       startingSessions: getStartingRpcSessions(),
       completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
       subagentsActiveSessionIds: getSessionIdsWithUnsettledSubagentRuns(),
+      subagentSessionIds: getSubagentRpcSessionIds(),
       completionSummaries: listSessionCompletionSummaries(),
       // Background commands and pending scheduled tasks: shown apart from running, never notified.
       backgroundActivity: listSessionBackgroundActivity(),

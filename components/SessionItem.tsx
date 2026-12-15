@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowUpToLine, MoreHorizontal, Pin as PinIcon } from "lucide-react";
+import { ArrowUpToLine, MoreHorizontal, Pin as PinIcon, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { formatRelativeTime, formatShortRelativeTime } from "@/lib/i18n/format";
@@ -18,10 +18,10 @@ import { SidebarMenu, type SidebarMenuAnchor, type SidebarMenuItem } from "./Sid
 
 // 滑开的操作按钮带文字（置顶 / 标记 / 改名 / 删除），比纯图标宽一些。
 const SESSION_SWIPE_ACTION_BUTTON_WIDTH = 56;
-// 桌面悬停只露出两个无框小按钮（置顶 + ⋯），改名、删除收进 ⋯ 菜单，标题不被挤短。
+// 悬停时为置顶（或标记）、删除和更多三个按钮留出宽度。
 const DESKTOP_ACTION_BUTTON_WIDTH = 24;
 const DESKTOP_ACTION_GAP = 2;
-const DESKTOP_ACTION_COUNT = 2;
+const DESKTOP_ACTION_COUNT = 3;
 const DESKTOP_SESSION_ACTIONS_WIDTH = DESKTOP_ACTION_BUTTON_WIDTH * DESKTOP_ACTION_COUNT + DESKTOP_ACTION_GAP * (DESKTOP_ACTION_COUNT - 1);
 
 type ActionTone = "pin" | "topPin" | "accent" | "danger";
@@ -90,10 +90,11 @@ function DeleteIcon({ size }: { size: number }) {
   );
 }
 
-function SessionActionButton({ mobile, open, label, shortLabel, pressed, tone, onClick, children, buttonRef, expanded }: {
+function SessionActionButton({ mobile, open, label, title, shortLabel, pressed, tone, onClick, children, buttonRef, expanded }: {
   mobile: boolean;
   open: boolean;
   label: string;
+  title?: string;
   /** 滑开按钮图标下的短文字（移动端）。 */
   shortLabel?: string;
   pressed?: boolean;
@@ -123,7 +124,7 @@ function SessionActionButton({ mobile, open, label, shortLabel, pressed, tone, o
       type="button"
       className={mobile ? undefined : "session-row-action"}
       tabIndex={mobile && !open ? -1 : 0}
-      title={label}
+      title={title ?? label}
       aria-label={label}
       aria-pressed={tone === "pin" || tone === "topPin" ? pressed : undefined}
       aria-expanded={expanded}
@@ -169,10 +170,9 @@ function SessionSwipeActions({ open, revealed, height, isPinned, isTopPinned, on
 }
 
 /**
- * 桌面悬停操作：一个置顶（没有独立置顶区时是「标记」）+ ⋯ 菜单。
+ * 桌面悬停直接显示删除按钮，右键菜单保留删除快捷操作。
  * 菜单经 `SidebarMenu` 挂到 body，不受虚拟行的 overflow 裁切。
- * 菜单的位置由行持有：⋯ 打开时贴着按钮，右键打开时（`SessionItem.handleContextMenu`）在指针处，
- * 两条路是同一份菜单。
+ * ⋯ 菜单贴着按钮，右键菜单在指针处打开。
  */
 function DesktopSessionActions({ isPinned, isTopPinned, menuAnchor, onMenuAnchorChange, onToggleTopPinned, onTogglePinned, onRename, onDelete }: {
   isPinned: boolean;
@@ -199,9 +199,13 @@ function DesktopSessionActions({ isPinned, isTopPinned, menuAnchor, onMenuAnchor
       onSelect: () => onTogglePinned(synthetic()),
     }] : []),
     { type: "item", id: "rename", label: t("sidebar.rename"), icon: <RenameIcon size={14} />, onSelect: () => onRename(synthetic()) },
-    { type: "separator", id: "sep" },
-    { type: "item", id: "delete", label: t("sidebar.delete"), title: t("sidebar.deleteWithShiftClick"), danger: true, icon: <DeleteIcon size={14} />, onSelect: (event) => onDelete(synthetic(event.shiftKey)) },
   ];
+  if (menuAnchor?.kind === "point") {
+    items.push(
+      { type: "separator", id: "sep" },
+      { type: "item", id: "delete", label: t("sidebar.delete"), title: t("sidebar.deleteWithShiftClick"), danger: true, icon: <DeleteIcon size={14} />, onSelect: (event) => onDelete(synthetic(event.shiftKey)) },
+    );
+  }
   return (
     <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: DESKTOP_ACTION_GAP, flexShrink: 0, height: "100%" }}>
       {onToggleTopPinned ? (
@@ -213,6 +217,9 @@ function DesktopSessionActions({ isPinned, isTopPinned, menuAnchor, onMenuAnchor
           <PinIcon size={14} strokeWidth={2} aria-hidden="true" style={{ transform: "rotate(45deg)" }} />
         </SessionActionButton>
       )}
+      <SessionActionButton mobile={false} open label={t("sidebar.delete")} title={t("sidebar.deleteWithShiftClick")} tone="danger" onClick={onDelete}>
+        <DeleteIcon size={14} />
+      </SessionActionButton>
       <SessionActionButton
         mobile={false}
         open
@@ -402,15 +409,22 @@ function SessionDeleteConfirm({ title, step, pending, onChoose, onConfirm, onBac
   );
 }
 
-function SessionPinColorPicker({ selected, mobile, opener, onSelect, onClose }: {
+function SessionPinColorPicker({ selected, mobile, opener, onSelect, onUnpin, onClose }: {
   mobile: boolean;
   opener: HTMLButtonElement;
   selected: SessionPinColor;
   onSelect: (color: SessionPinColor) => void;
+  onUnpin: () => void;
   onClose: () => void;
 }) {
   const { t } = useI18n();
   const size = mobile ? 30 : 16;
+  const circleStyle: CSSProperties = { width: size, height: size, borderRadius: "50%" };
+  const buttonStyle: CSSProperties = {
+    flex: "1 1 0", minWidth: 0, maxWidth: mobile ? undefined : 28, height: mobile ? 56 : 32,
+    display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
+    background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)",
+  };
   const palette = (
     <div
       role="group"
@@ -419,7 +433,7 @@ function SessionPinColorPicker({ selected, mobile, opener, onSelect, onClose }: 
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}
       style={mobile
-        ? { display: "grid", gridTemplateColumns: "repeat(4, 1fr)", maxWidth: 400, margin: "0 auto", padding: "4px 12px" }
+        ? { display: "grid", gridTemplateColumns: "repeat(3, 1fr)", maxWidth: 400, margin: "0 auto", padding: "4px 12px" }
         : { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 2 }}
     >
       {SESSION_PIN_COLOR_IDS.map((color) => (
@@ -433,11 +447,16 @@ function SessionPinColorPicker({ selected, mobile, opener, onSelect, onClose }: 
           aria-pressed={color === selected}
           data-session-pin-color={color}
           onClick={() => onSelect(color)}
-          style={{ flex: "1 1 0", minWidth: 0, maxWidth: mobile ? undefined : 28, height: mobile ? 56 : 32, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, background: "none", border: "none", cursor: "pointer" }}
+          style={buttonStyle}
         >
-          <span aria-hidden="true" style={{ width: size, height: size, borderRadius: "50%", background: SESSION_PIN_COLORS[color].background, boxShadow: color === selected ? "0 0 0 2px var(--bg), 0 0 0 3.5px var(--text-muted)" : "none" }} />
+          <span aria-hidden="true" style={{ ...circleStyle, background: SESSION_PIN_COLORS[color].background, boxShadow: color === selected ? "0 0 0 2px var(--bg), 0 0 0 3.5px var(--text-muted)" : "none" }} />
         </button>
       ))}
+      <button type="button" title={t("sidebar.unpin")} aria-label={t("sidebar.unpin")} onClick={onUnpin} style={buttonStyle}>
+        <span aria-hidden="true" style={{ ...circleStyle, display: "grid", placeItems: "center", background: "var(--text-muted)", color: "var(--bg)" }}>
+          <X size={mobile ? 20 : 12} strokeWidth={3} />
+        </span>
+      </button>
     </div>
   );
   if (!mobile) return palette;
@@ -623,7 +642,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
   const swipeActionWidth = SESSION_SWIPE_ACTION_BUTTON_WIDTH * (onToggleTopPinned ? 4 : 3);
   const swipe = useSwipeActions({ enabled: isMobile && !mutations.renaming && !mutations.confirmDelete && !showPinColorPicker, open: swipeOpen, actionWidth: swipeActionWidth, onOpenChange: onSwipeOpenChange });
 
-  // 右键：宿主（桌面壳、扩展）先认领自己的菜单；没人认领时在指针处打开与 ⋯ 相同的菜单，
+  // 右键时宿主（桌面壳、扩展）优先，没人认领时在指针处打开会话菜单，
   // 不再落到浏览器自带的右键菜单。行在确认删除、改名、选标记颜色时不挂这个处理器（见下方 onContextMenu）。
   const handleContextMenu = useCallback((event: MouseEvent<HTMLDivElement>) => {
     const handled = dispatchSessionRowContextMenu({ id: session.id, path: session.path, cwd: session.cwd, name: session.name, clientX: event.clientX, clientY: event.clientY, refresh: () => onRenamed?.() });
@@ -717,6 +736,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
     <SessionPinColorPicker
       selected={pinColor} mobile={isMobile} opener={pinColorButton}
       onSelect={(color) => { setPinColorButton(null); onSetPinColor?.(color); }}
+      onUnpin={() => { setPinColorButton(null); onTogglePinned?.(); }}
       onClose={() => setPinColorButton(null)}
     />
   ) : null;

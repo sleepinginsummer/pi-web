@@ -22,6 +22,7 @@ export function useBackgroundCompletionNotifications(
   getFolderName: (sessionId: string) => string | undefined,
   getSummary: (sessionId: string) => SessionCompletionSummary | undefined,
   suppressedSessionIds?: ReadonlySet<string>,
+  subagentSessionIds?: ReadonlySet<string>,
 ): void {
   const consumedRevisionRef = useRef(0);
 
@@ -29,11 +30,11 @@ export function useBackgroundCompletionNotifications(
     if (transition.revision <= consumedRevisionRef.current) return;
     consumedRevisionRef.current = transition.revision;
     for (const sessionId of transition.completedInBackground) {
-      if (suppressedSessionIds?.has(sessionId)) continue;
+      if (suppressedSessionIds?.has(sessionId) || subagentSessionIds?.has(sessionId)) continue;
       if (consumeManualStopNotificationSuppression(sessionId)) continue;
       // 服务端重启后没有摘要，退回固定文案。
       const summary = getSummary(sessionId);
       void notifySession(summary?.title || title, summary?.preview || body, sessionId, { folderName: getFolderName(sessionId) });
     }
-  }, [body, getFolderName, getSummary, notifySession, suppressedSessionIds, title, transition]);
+  }, [body, getFolderName, getSummary, notifySession, suppressedSessionIds, subagentSessionIds, title, transition]);
 }

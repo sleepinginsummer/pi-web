@@ -134,3 +134,69 @@ test("列表超时后可以原地刷新，运行轮询丢一次响应也会自�
   assert.equal(list.result.error, null);
   assert.equal(list.result.sessions[0].id, "A");
 });
+
+test("子代理先被回收，完成记录直接已读，父会话收齐回报后仍正常提醒", async (t) => {
+  const { useRunningSessionTransitions } = await jiti.import("./useRunningSessionTransitions.ts");
+  const { useBackgroundCompletionNotifications } = await jiti.import("./useBackgroundCompletionNotifications.ts");
+  const { useSidebarMessages } = await jiti.import("./useSidebarMessages.ts");
+  const notifications = [];
+  const empty = new Set();
+  const original = globalThis.document;
+  globalThis.document = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const requests = captureRequests(t);
+  const hook = renderHook(() => {
+    const poll = useRunningSessions();
+    const transition = useRunningSessionTransitions(poll.runningSessionIds, null, poll.subagentsActiveSessionIds);
+    useBackgroundCompletionNotifications(
+      transition, async (_title, _body, id) => notifications.push(id), "完成", "",
+      () => undefined, poll.getCompletionSummary, poll.suppressedCompletionSessionIds, poll.recentSubagentSessionIds,
+    );
+    return useSidebarMessages({
+      ...poll, sessions: [], subagentSessionIds: poll.recentSubagentSessionIds,
+      completedTransitions: transition, unreadSessionIds: empty, teamMemberSessionIds: empty,
+      leaderSessionIds: empty, teamsReady: true, selectedSessionId: null,
+      describeSession: () => ({ title: "", project: "" }), resolveBucket: () => "projects",
+    });
+  }, {});
+  t.after(() => {
+    hook.unmount();
+    globalThis.document = original;
+  });
+  const snapshot = async (data) => {
+    requests.at(-1).answer(data);
+    await settle();
+    hook.flush();
+  };
+  await snapshot({
+    runningSessionIds: ["child"], subagentSessionIds: ["child"], awaitingInputSessionIds: ["child"],
+    subagentsActiveSessionIds: ["parent"], completionNotificationSuppressedSessionIds: ["child"],
+  });
+  assert.deepEqual(hook.result.messages.map((m) => [m.kind, m.read]), [["ask", true]]);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await snapshot({ subagentsActiveSessionIds: ["parent"] });
+  assert.deepEqual(notifications, []);
+  assert.equal(hook.result.unreadCount, 0);
+  assert.ok(hook.result.messages.some((m) => m.kind === "done" && m.sessionId === "child" && m.read));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await snapshot({});
+  assert.deepEqual(notifications, ["parent"]);
+  assert.deepEqual(hook.result.messages.filter((m) => !m.read).map((m) => m.sessionId), ["parent"]);
+});
+
+test("列表后到时，旧消息只补标子代理已读，归档后也不恢复红点", async (t) => {
+  const { useSidebarMessages } = await jiti.import("./useSidebarMessages.ts");
+  const props = {
+    sessions: [], subagentSessionIds: new Set(), unreadSessionIds: new Set(["child", "main"]),
+    getUnreadMarkTime: () => 1, getServerNow: () => 2, awaitingInputSessionIds: new Set(),
+    completedTransitions: null, teamMemberSessionIds: new Set(), leaderSessionIds: new Set(),
+    teamsReady: true, selectedSessionId: null, readAt: {},
+    describeSession: () => ({ title: "", project: "" }), resolveBucket: () => "projects",
+  };
+  const hook = renderHook(useSidebarMessages, props);
+  t.after(() => hook.unmount());
+  assert.equal(hook.result.unreadCount, 2);
+  hook.rerender({ ...props, subagentSessionIds: new Set(["child"]) });
+  assert.equal(hook.result.unreadCount, 1);
+  hook.rerender({ ...props, unreadSessionIds: new Set() });
+  assert.deepEqual(Object.fromEntries(hook.result.messages.map((m) => [m.sessionId, m.read])), { child: true, main: false });
+});

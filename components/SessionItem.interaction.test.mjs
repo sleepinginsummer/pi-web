@@ -59,8 +59,8 @@ test("桌面操作层与时间并排且悬浮前后几何稳定", () => {
   fireEvent.mouseEnter(row);
   assert.equal(document.querySelector("[data-session-actions]"), slot);
   assert.equal(`${slot.style.top}|${slot.style.right}|${slot.style.width}|${slot.style.height}|${slot.style.transform}`, stableGeometry);
-  // 悬停只露出两个小按钮（标记 + ⋯），改名、删除收进 ⋯ 菜单。
-  assert.equal(slot.querySelectorAll("button").length, 2);
+  assert.equal(slot.querySelectorAll("button").length, 3);
+  assert.ok(slot.querySelector('button[aria-label="删除"]'));
   // 容器只做底衬：命中交给按钮，否则 hover 时它会把标题右半边一起吃掉。
   assert.equal(slot.style.pointerEvents, "none");
   assert.equal(slot.querySelector("button").style.pointerEvents, "auto");
@@ -136,10 +136,10 @@ test("独立置顶按钮与项目目录元数据行正确渲染", () => {
   const slot = document.querySelector("[data-session-actions]");
   assert.ok(row);
   assert.ok(slot);
-  // 选中行不再常驻操作按钮，悬停才出现：置顶 + ⋯。
+  // 选中行仍只在悬停时显示置顶、删除和更多。
   assert.equal(slot.querySelectorAll("button").length, 0);
   fireEvent.mouseEnter(row);
-  assert.equal(slot.querySelectorAll("button").length, 2);
+  assert.equal(slot.querySelectorAll("button").length, 3);
 
   const topPinButton = slot.querySelector('button[aria-pressed="true"]');
   assert.ok(topPinButton);
@@ -255,7 +255,7 @@ test("品牌图标精灵表加载完成后，新挂载的会话行直接同步�
   }
 });
 
-test("桌面右键会话行在指针处打开与 ⋯ 相同的菜单；宿主认领时让给宿主", async (t) => {
+test("桌面右键会话行保留删除入口；宿主认领时让给宿主", async (t) => {
   const { SESSION_ROW_CONTEXT_MENU_EVENT } = await jiti.import("@/lib/session-row-context-menu");
   // 行的右键处理器在 window 上派发 CustomEvent：要用 jsdom 自己的构造函数，Node 的那个派发不到 jsdom 的 window。
   const originalCustomEvent = globalThis.CustomEvent;
@@ -285,7 +285,7 @@ test("桌面右键会话行在指针处打开与 ⋯ 相同的菜单；宿主认
   const menu = document.querySelector('[role="menu"]');
   assert.ok(menu, "右键打开会话菜单");
   assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent.trim()), ["标记会话", "重命名", "删除"]);
-  // 与 ⋯ 是同一份菜单：⋯ 按钮显示为展开。
+  // 右键菜单打开时，⋯ 按钮也显示为展开。
   assert.equal(document.querySelector('[data-session-actions] button[aria-haspopup="menu"]').getAttribute("aria-expanded"), "true");
   fireEvent.click(screen.getByRole("menuitem", { name: "重命名" }));
   assert.ok(row.querySelector("input"), "菜单里的重命名照常生效");
@@ -304,6 +304,22 @@ test("桌面右键会话行在指针处打开与 ⋯ 相同的菜单；宿主认
   }
 });
 
+test("桌面更多菜单不再列出删除，Shift 点击行内删除仍需确认归档", () => {
+  render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+    session,
+    status: { isSelected: false },
+    mobile: { enabled: false, swipeOpen: false, onSwipeOpenChange() {} },
+    actions: { onClick: () => assert.fail("不应打开会话"), onToggleTopPinned() {}, onTogglePinned() {} },
+  })));
+  fireEvent.mouseEnter(document.querySelector("[data-session-row]"));
+  const more = document.querySelector('[data-session-actions] button[aria-haspopup="menu"]');
+  fireEvent.click(more);
+  assert.ok(screen.getByRole("menuitem", { name: "重命名" }));
+  assert.equal(screen.queryByRole("menuitem", { name: "删除" }), null);
+  fireEvent.click(more);
+  fireEvent.click(screen.getByRole("button", { name: "删除" }), { shiftKey: true });
+  assert.ok(screen.getByRole("button", { name: "确认归档" }));
+});
 test("确认后显示处理状态，删除失败保留会话，重试归档成功后才通知移除", async (t) => {
   const requests = [];
   const deleted = [];
@@ -321,8 +337,7 @@ test("确认后显示处理状态，删除失败保留会话，重试归档成�
   })));
   const choose = (name) => {
     fireEvent.mouseEnter(document.querySelector("[data-session-row]"));
-    fireEvent.click(document.querySelector('[data-session-actions] button[aria-haspopup="menu"]'));
-    fireEvent.click(screen.getByRole("menuitem", { name: "删除" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
     fireEvent.click(screen.getByRole("button", { name }));
   };
   choose("删除");
@@ -374,7 +389,7 @@ test("手机换色面板可取消，保留标题且不触发切换会话或左�
     fireEvent.click(marker);
     const sheet = screen.getByRole("dialog");
     assert.equal(row.querySelector("[data-session-title]").textContent, session.name);
-    assert.equal(sheet.querySelector("[data-session-pin-colors]").style.gridTemplateColumns, "repeat(4, 1fr)");
+    assert.equal(sheet.querySelector("[data-session-pin-colors]").style.gridTemplateColumns, "repeat(3, 1fr)");
     assert.equal(sheet.querySelector("[data-session-pin-color]").style.height, "56px");
     fireEvent.click(document.querySelector(close));
     assert.equal(screen.queryByRole("dialog"), null);
@@ -384,6 +399,34 @@ test("手机换色面板可取消，保留标题且不触发切换会话或左�
   assert.deepEqual(calls, ["open"]);
 });
 
+test("桌面和手机选色面板的 × 只取消彩色标记，保留独立置顶", () => {
+  for (const enabled of [false, true]) {
+    const calls = [];
+    const { unmount } = render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+      session,
+      status: { isSelected: false, isPinned: true, isTopPinned: true },
+      mobile: { enabled, swipeOpen: false, onSwipeOpenChange() {} },
+      actions: {
+        onClick: () => calls.push("open"),
+        onTogglePinned: () => calls.push("unpin"),
+        onToggleTopPinned: () => calls.push("top"),
+        onSetPinColor: (color) => calls.push(color),
+      },
+    })));
+    fireEvent.click(document.querySelector("[data-session-pin-marker]"));
+    const unpin = screen.getByRole("button", { name: "取消标记会话" });
+    const circle = unpin.querySelector("span");
+    const swatch = document.querySelector("[data-session-pin-color] span");
+    assert.ok(circle.querySelector("svg"));
+    assert.equal(circle.style.borderRadius, "50%");
+    assert.equal(circle.style.width, swatch.style.width);
+    assert.equal(circle.style.height, swatch.style.height);
+    fireEvent.click(unpin);
+    assert.deepEqual(calls, ["unpin"]);
+    assert.equal(document.querySelector("[data-session-pin-colors]"), null);
+    unmount();
+  }
+});
 test("两端的 Pin 底色、色条和图钉跟随颜色，点击时间选色不打开会话", () => {
   for (const enabled of [false, true]) {
     let opened = 0;

@@ -148,6 +148,7 @@ interface Props {
   runningSessionIds: ReadonlySet<string>;
   /** 运行中但停在扩展对话框上、等待用户输入的会话。 */
   awaitingInputSessionIds?: ReadonlySet<string>;
+  subagentSessionIds?: ReadonlySet<string>;
   /** 后台命令与待触发定时任务，按会话 id；与运行中分开显示。 */
   backgroundActivity?: BackgroundActivityMap;
   startingSessions?: ReadonlyMap<string, string>;
@@ -267,7 +268,7 @@ function WorktreeProjectList({
   );
 }
 
-export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, getServerNow, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onFileEntryMoved, onFileEntryDeleted, onSessionsChange, onOpenSettings }: Props) {
+export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, selectedSession, onSelectSession, onSelectSideChat, onNewSession, autoTopPinSessionIds, onConsumeAutoTopPinSessions, initialSessionId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, runningSessionIds, awaitingInputSessionIds: allAwaitingInputSessionIds = EMPTY_SESSION_ID_SET, subagentSessionIds = EMPTY_SESSION_ID_SET, backgroundActivity, startingSessions, runningSessionTransitions, readAt, getUnreadMarkTime, getServerNow, locateSessionRequest, selectedCwd: selectedCwdProp, onCwdChange, worktreeState = null, onOpenFile, onOpenTerminal, onOpenTeamBoard, explorerRefreshKey, onExplorerRefresh, onAtMention, onAtMentions, onFileEntryMoved, onFileEntryDeleted, onSessionsChange, onOpenSettings }: Props) {
   const { t } = useI18n();
   const isMobile = useIsMobile();
   const {
@@ -382,7 +383,13 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   const [fileManager, setFileManager] = useState<FileManagerAvailability | null>(null);
   const [fileManagerError, setFileManagerError] = useState<string | null>(null);
   const [unreadMarks, setUnreadMarks] = useState(loadUnreadMarks);
-  const unreadSessionIds = useMemo(() => new Set(unreadMarks.keys()), [unreadMarks]);
+  // 子代理的等待仍在会话内处理，侧栏角标和标签页图标不催用户处理。
+  const awaitingInputSessionIds = useMemo(() => new Set(
+    [...allAwaitingInputSessionIds].filter((id) => !subagentSessionIds.has(id)),
+  ), [allAwaitingInputSessionIds, subagentSessionIds]);
+  const unreadSessionIds = useMemo(() => new Set(
+    [...unreadMarks.keys()].filter((id) => !subagentSessionIds.has(id)),
+  ), [unreadMarks, subagentSessionIds]);
   const unreadRevisionRef = useRef(0);
   const explorerRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileExplorerRef = useRef<FileExplorerHandle>(null);
@@ -401,10 +408,10 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     const existingIds = new Set(allSessions.map((session) => session.id));
     setUnreadMarks((current) => {
       if (current.size === 0) return current;
-      const next = new Map([...current].filter(([id]) => existingIds.has(id)));
+      const next = new Map([...current].filter(([id]) => existingIds.has(id) && !subagentSessionIds.has(id)));
       return next.size === current.size ? current : next;
     });
-  }, [allSessions, error, loading]);
+  }, [allSessions, error, loading, subagentSessionIds]);
 
   useEffect(() => {
     let stopped = false;
@@ -503,11 +510,13 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== UNREAD_SESSIONS_STORAGE_KEY) return;
-      setUnreadMarks((previous) => sameMarksOr(previous, parseUnreadMarks(event.newValue)));
+      const marks = parseUnreadMarks(event.newValue);
+      for (const id of marks.keys()) if (subagentSessionIds.has(id)) marks.delete(id);
+      setUnreadMarks((previous) => sameMarksOr(previous, marks));
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, []);
+  }, [subagentSessionIds]);
 
   // 与会话列表并行预热品牌图标精灵表，首屏会话行挂载时即可同步复用页内符号。
   useEffect(() => {
@@ -543,13 +552,15 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     if (completedInBackground.length > 0) {
       setUnreadMarks((previous) => {
         const next = new Map(previous);
-        completedInBackground.forEach((sessionId) => next.set(sessionId, getUnreadMarkTime(sessionId)));
+        for (const sessionId of completedInBackground) {
+          if (!subagentSessionIds.has(sessionId)) next.set(sessionId, getUnreadMarkTime(sessionId));
+        }
         return withoutReadMarks(next, readAt);
       });
     }
     // 新会话开始运行或后台会话完成时刷新列表；当前会话完成由 ChatWindow 刷新。
     if (completedInBackground.length > 0 || started.length > 0) void loadSessions(false);
-  }, [getUnreadMarkTime, loadSessions, readAt, runningSessionTransitions]);
+  }, [getUnreadMarkTime, loadSessions, readAt, runningSessionTransitions, subagentSessionIds]);
 
   useEffect(() => {
     setUnreadMarks((previous) => withoutReadMarks(previous, readAt));
@@ -805,7 +816,8 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     sessions: visibleSessions,
     unreadSessionIds,
     getUnreadMarkTime,
-    awaitingInputSessionIds,
+    awaitingInputSessionIds: allAwaitingInputSessionIds,
+    subagentSessionIds,
     completedTransitions: runningSessionTransitions,
     teamMemberSessionIds,
     leaderSessionIds,

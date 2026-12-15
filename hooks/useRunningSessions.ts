@@ -29,6 +29,9 @@ export function useRunningSessions() {
   const [startingSessions, setStartingSessions] = useState<ReadonlyMap<string, string>>(() => new Map());
   // Sessions whose subagents can still report back with a run there: not done yet (#1434).
   const [subagentsActiveSessionIds, setSubagentsActiveSessionIds] = useState<Set<string>>(() => new Set());
+  // 列表可能还没收录新子代理，保留上次轮询的身份，覆盖完成前实例已被回收的情况。
+  const previousSubagentsRef = useRef<string[]>([]);
+  const [recentSubagentSessionIds, setRecentSubagentSessionIds] = useState<Set<string>>(() => new Set());
   // 不触发完成通知的会话（子代理、侧聊、团队普通成员等）。
   const [suppressedCompletionSessionIds, setSuppressedCompletionSessionIds] = useState<Set<string>>(() => new Set());
   // 后台命令与待触发定时任务：侧栏单独显示，不参与运行中、完成通知和未读。
@@ -98,6 +101,7 @@ export function useRunningSessions() {
           awaitingInputSessionIds?: string[];
           startingSessions?: Array<{ sessionId: string; firstMessage: string }>;
           subagentsActiveSessionIds?: string[];
+          subagentSessionIds?: string[];
           completionNotificationSuppressedSessionIds?: string[];
           sessionListVersion?: number;
           completionSummaries?: SessionCompletionSummary[];
@@ -121,6 +125,10 @@ export function useRunningSessions() {
           const entries = Object.entries(data.readAt!);
           return entries.length === Object.keys(previous).length && entries.every(([id, at]) => previous[id] === at) ? previous : data.readAt!;
         });
+        const subagents = data.subagentSessionIds ?? [];
+        const recent = [...previousSubagentsRef.current, ...subagents];
+        previousSubagentsRef.current = subagents;
+        setRecentSubagentSessionIds((current) => stabilizeStringSet(current, recent));
         commitSnapshot(
           data.runningSessionIds ?? [],
           data.awaitingInputSessionIds ?? [],
@@ -170,5 +178,5 @@ export function useRunningSessions() {
     };
   }, [commitSnapshot]);
 
-  return { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime, getServerNow };
+  return { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, recentSubagentSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime, getServerNow };
 }

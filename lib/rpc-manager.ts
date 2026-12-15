@@ -619,7 +619,7 @@ export class AgentSessionWrapper {
   private readonly chatOnlyExtensionModel?: { provider: string; id: string };
   private readonly sideChat: boolean;
   // 子代理会话由父会话的回合驱动：重启恢复只唤父会话，否则会在丢掉父上下文的情况下单独续跑子代理。
-  private readonly subagentSession: boolean;
+  readonly subagentSession: boolean;
   private mcpHostDisposed = false;
   // The MCP wait of the prompt being admitted; Stop ends it.
   private mcpPromptWait: { controller: AbortController; done: Promise<void> } | null = null;
@@ -2616,8 +2616,8 @@ export class AgentSessionWrapper {
         console.error("[pi-web] session event listener failed:", error instanceof Error ? error.message : error);
       }
     }
-    // 统一出口确保扩展 UI 等直接事件不会漏掉；发布器只转发需要用户关注的事件。
-    publishAttentionEvent(this.sessionId, event);
+    // 子代理的交互仍交给自己的会话窗口，不能再通过全局通知流弹窗。
+    if (!this.subagentSession) publishAttentionEvent(this.sessionId, event);
   }
 
   /**
@@ -5279,6 +5279,15 @@ export function getRunningRpcSessionIds(): string[] {
   const ids = new Set<string>();
   for (const [sessionId, session] of getRegistry()) {
     if (session.isRunning()) ids.add(session.sessionId || sessionId);
+  }
+  return [...ids];
+}
+
+/** 只读实例身份，避免为每次轮询扫描会话文件。子代理自己和等待回报的父会话是两组 ID。 */
+export function getSubagentRpcSessionIds(): string[] {
+  const ids = new Set<string>();
+  for (const [sessionId, session] of getRegistry()) {
+    if (session.subagentSession) ids.add(session.sessionId || sessionId);
   }
   return [...ids];
 }

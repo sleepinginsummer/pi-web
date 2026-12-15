@@ -530,7 +530,15 @@ export function AppShell() {
   const handleSearchTargetHandled = useCallback((target: { sessionId: string; entryId: string }) => {
     setSearchTarget((current) => current === target ? null : current);
   }, []);
-  const { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime, getServerNow } = useRunningSessions();
+  const { runningSessionIds, awaitingInputSessionIds, startingSessions, subagentsActiveSessionIds, recentSubagentSessionIds, suppressedCompletionSessionIds, backgroundActivity, sessionListVersion, getCompletionSummary, readAt, getUnreadMarkTime, getServerNow } = useRunningSessions();
+  // 历史消息按会话关系识别，新建和刚结束的子代理由运行轮询补齐。侧聊和团队成员沿用各自的通知规则。
+  const subagentSessionIds = useMemo(() => {
+    const ids = new Set(recentSubagentSessionIds);
+    for (const session of sessionCatalog) {
+      if (session.relation?.kind === "subagent") ids.add(session.id);
+    }
+    return ids;
+  }, [recentSubagentSessionIds, sessionCatalog]);
   const hudSubagents = useMemo(() => (
     activeSessionFamily?.subagents.map((sub) => ({
       session: sub,
@@ -573,6 +581,7 @@ export function AppShell() {
     getNotificationFolderName,
     getCompletionSummary,
     suppressedCompletionSessionIds,
+    subagentSessionIds,
   );
 
   const {
@@ -1176,6 +1185,7 @@ export function AppShell() {
         onSessionDeleted={handleSessionDeleted}
         runningSessionIds={runningSessionIds}
         awaitingInputSessionIds={awaitingInputSessionIds}
+        subagentSessionIds={subagentSessionIds}
         backgroundActivity={backgroundActivity}
         startingSessions={startingSessions}
         runningSessionTransitions={runningSessionTransitions}

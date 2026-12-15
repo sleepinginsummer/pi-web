@@ -33,6 +33,7 @@ export interface SidebarMessagesResult {
 
 export function useSidebarMessages({
   sessions,
+  subagentSessionIds,
   unreadSessionIds,
   getUnreadMarkTime,
   getServerNow,
@@ -47,6 +48,7 @@ export function useSidebarMessages({
   describeSession,
 }: {
   sessions: readonly SessionInfo[];
+  subagentSessionIds: ReadonlySet<string>;
   unreadSessionIds: ReadonlySet<string>;
   getUnreadMarkTime: (sessionId: string) => number;
   /** 服务端时钟的估计：消息时间要和已读回执（readAt）同域。 */
@@ -65,7 +67,9 @@ export function useSidebarMessages({
   describeSession: (session: SessionInfo | undefined) => SessionSnapshot;
 }): SidebarMessagesResult {
   // 首帧（含 SSR）必须是空列表，读 localStorage 放在 effect 里，否则会破坏 hydration。
-  const [messages, setMessages] = useState<SidebarMessage[]>([]);
+  const [storedMessages, setMessages] = useState<SidebarMessage[]>([]);
+  // 列表可能晚于通知或本地历史到达，显示和写回时都按最新身份置读。
+  const messages = useMemo(() => markSessionsRead(storedMessages, subagentSessionIds), [storedMessages, subagentSessionIds]);
   const skipFirstSaveRef = useRef(true);
 
   // 事件回调里要读最新的会话表与归属规则，用 ref 避免重复订阅。
@@ -74,11 +78,13 @@ export function useSidebarMessages({
   const describeRef = useRef(describeSession);
   const teamMemberIdsRef = useRef(teamMemberSessionIds);
   const leaderIdsRef = useRef(leaderSessionIds);
+  const subagentIdsRef = useRef(subagentSessionIds);
   sessionByIdRef.current = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
   resolveBucketRef.current = resolveBucket;
   describeRef.current = describeSession;
   teamMemberIdsRef.current = teamMemberSessionIds;
   leaderIdsRef.current = leaderSessionIds;
+  subagentIdsRef.current = subagentSessionIds;
   // 「已读」除了改本地记录，还要清服务端的未读标记；拿最新列表算要清哪些会话。
   const messagesRef = useRef<SidebarMessage[]>(messages);
   messagesRef.current = messages;
@@ -98,7 +104,9 @@ export function useSidebarMessages({
 
   const addMessages = useCallback((incoming: readonly SidebarMessage[]) => {
     if (incoming.length === 0) return;
-    setMessages((current) => mergeSidebarMessages(current, incoming));
+    // 合并前置读，避免批量结束的子代理占用未读上限，挤掉用户还没看的消息。
+    const fresh = markSessionsRead(incoming, subagentIdsRef.current);
+    setMessages((current) => mergeSidebarMessages(current, fresh));
   }, []);
   const describe = useCallback((sessionId: string): SessionSnapshot => {
     return describeRef.current(sessionByIdRef.current.get(sessionId));
@@ -109,6 +117,10 @@ export function useSidebarMessages({
   const markSeenSessionsRead = useCallback((sessionIds: ReadonlySet<string>) => {
     setMessages((current) => markSessionsRead(current, sessionIds));
   }, []);
+  useEffect(() => {
+    // 记住已读结果，子代理归档或实例回收后也不重新点亮。
+    if (messages !== storedMessages) markSeenSessionsRead(subagentSessionIds);
+  }, [markSeenSessionsRead, messages, storedMessages, subagentSessionIds]);
 
   // 页面真的被人看着才算看过：后台标签页上挂着的那个会话不算。
   const [pageAttended, setPageAttended] = useState(false);
