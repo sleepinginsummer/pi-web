@@ -32,6 +32,7 @@ const session = {
 };
 
 test("桌面操作层与时间并排且悬浮前后几何稳定", () => {
+  const collapseCalls = [];
   render(React.createElement(
     I18nProvider,
     null,
@@ -40,7 +41,7 @@ test("桌面操作层与时间并排且悬浮前后几何稳定", () => {
       status: { isSelected: false, isRunning: false, isUnread: false, isPinned: true },
       mobile: { enabled: false, swipeOpen: false, onSwipeOpenChange() {} },
       actions: { onClick() {}, onTogglePinned() {} },
-      tree: { hasChildren: true, collapsed: false, onToggleCollapse() {} },
+      tree: { hasChildren: true, collapsed: false, subagentCount: 2, onToggleCollapse: () => collapseCalls.push(true) },
     }),
   ));
 
@@ -51,7 +52,12 @@ test("桌面操作层与时间并排且悬浮前后几何稳定", () => {
   const stableGeometry = `${slot.style.top}|${slot.style.right}|${slot.style.width}|${slot.style.height}|${slot.style.transform}`;
   assert.notEqual(stableGeometry, "||||");
   assert.equal(slot.parentElement === row, false);
-  assert.ok(row.querySelector('button[title="Collapse forks"]'));
+  const subagentToggle = row.querySelector("[data-session-subagent-toggle]");
+  assert.ok(subagentToggle, "模型图标下方有子代理数量按钮");
+  assert.equal(subagentToggle.querySelector("[data-session-subagent-count]").textContent, "2");
+  assert.equal(row.querySelector('button[title="Collapse forks"]'), null, "行尾不再保留展开箭头");
+  fireEvent.click(subagentToggle);
+  assert.deepEqual(collapseCalls, [true], "点数量只切换子代理列表，不打开会话");
   assert.ok(row.querySelector("[data-session-pin-marker]"));
   assert.equal(slot.querySelectorAll("button").length, 0);
   assert.equal(slot.style.pointerEvents, "none");
@@ -72,7 +78,7 @@ test("桌面操作层与时间并排且悬浮前后几何稳定", () => {
   assert.equal(slot.style.pointerEvents, "none");
   assert.ok(row.querySelector("[data-session-pin-marker]"));
 });
-test("状态图标位于会话行最前面的空白处且两端标题保持单行", () => {
+test("状态图标位于会话行最前面的空白处，标题保持原字号且最多两行", () => {
   for (const enabled of [false, true]) {
     const { unmount } = render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
       session: { ...session, name: "超长会话标题".repeat(12) },
@@ -88,8 +94,13 @@ test("状态图标位于会话行最前面的空白处且两端标题保持单�
     assert.equal(row.contains(status), false, "状态不能挤占卡片内部布局");
     assert.ok(status.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING, "状态要排在标题前面");
     assert.equal(row.querySelector("[data-session-meta] .session-running-indicator"), null, "右侧元数据不再重复显示运行状态");
-    assert.equal(title.style.whiteSpace, "nowrap");
-    assert.equal(title.style.textOverflow, "ellipsis");
+    const titleFlow = row.querySelector("[data-session-title-flow]");
+    assert.equal(titleFlow.style.fontSize, enabled ? "14px" : "13px");
+    assert.equal(title.style.whiteSpace, "normal");
+    assert.equal(title.style.display, "-webkit-box");
+    assert.equal(title.style.webkitLineClamp, "2");
+    assert.equal(title.style.overflow, "hidden");
+    assert.equal(title.style.overflowWrap, "anywhere");
     unmount();
   }
 });
@@ -110,9 +121,44 @@ test("移动端选中 Pin 会话时保留色条和图钉", () => {
   assert.ok(row);
   assert.ok(row.querySelector("[data-session-pin-marker] svg"));
   assert.ok(row.querySelector("[data-session-pin-stripe]"));
+  assert.equal(row.querySelector("[data-session-pin-stripe]").style.right, "0px");
   assert.match(row.style.background, /--session-selected-bg/);
 });
 
+
+test("子代理在模型图标下方显示无框机器人和数量，点击只切换展开折叠", () => {
+  for (const enabled of [false, true]) {
+    let opened = 0;
+    let toggles = 0;
+    const { unmount } = render(React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+      session: { ...session, model: { provider: "deepseek", modelId: "deepseek-reasoner" } },
+      status: { isSelected: false, isRunning: false, isUnread: false, isPinned: false },
+      mobile: { enabled, swipeOpen: false, onSwipeOpenChange() {} },
+      actions: { onClick() { opened += 1; }, onTogglePinned() {} },
+      tree: { hasChildren: true, collapsed: false, subagentCount: 2, onToggleCollapse: () => { toggles += 1; } },
+    })));
+    const row = document.querySelector("[data-session-row]");
+    const leading = row.querySelector("[data-session-leading]");
+    const brand = leading.querySelector('[data-model-brand-icon="deepseek"]');
+    const toggle = leading.querySelector("[data-session-subagent-toggle]");
+    assert.ok(brand);
+    assert.ok(toggle);
+    assert.ok(brand.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING, "子代理入口排在模型图标下方");
+    assert.equal(toggle.style.display, "grid");
+    assert.equal(toggle.style.gridTemplateColumns, "minmax(0, 1fr) 14px minmax(0, 1fr)", "图标固定中列，数量变化不挤动图标");
+    assert.match(toggle.getAttribute("style"), /border-radius: 4px/); // 无外框，仅保留键盘聚焦时的圆角描边容器
+    assert.equal(toggle.style.height, enabled ? "26px" : "20px");
+    assert.equal(toggle.getAttribute("aria-expanded"), "true");
+    assert.equal(toggle.querySelector("[data-session-subagent-count]").textContent, "2");
+    const glyph = toggle.querySelector("svg");
+    assert.equal(glyph.parentElement.style.gridColumn, "2");
+    assert.equal(toggle.querySelector("[data-session-subagent-count]").style.gridColumn, "3");
+    fireEvent.click(glyph);
+    assert.equal(toggles, 1);
+    assert.equal(opened, 0);
+    unmount();
+  }
+});
 
 test("独立置顶按钮与项目目录元数据行正确渲染", () => {
   const toggledTop = [];
@@ -427,7 +473,7 @@ test("桌面和手机选色面板的 × 只取消彩色标记，保留独立置�
     unmount();
   }
 });
-test("两端的 Pin 底色、色条和图钉跟随颜色，点击时间选色不打开会话", () => {
+test("两端的 Pin 图钉与右侧色条跟随颜色，底色与普通会话一致，点击时间选色不打开会话", () => {
   for (const enabled of [false, true]) {
     let opened = 0;
     const colors = [];
@@ -447,7 +493,9 @@ test("两端的 Pin 底色、色条和图钉跟随颜色，点击时间选色不
     assert.ok(icon);
     assert.equal(stripe.style.background, "rgb(249, 115, 22)");
     assert.equal(icon.style.color, stripe.style.background);
-    assert.match(row.style.background, /color-mix.*11%/);
+    assert.equal(stripe.style.right, "0px");
+    assert.equal(stripe.style.left, "");
+    assert.equal(row.style.background, enabled ? "var(--bg)" : "transparent");
     assert.equal(capsule.style.flexShrink, "0");
     assert.equal(capsule.style.height, enabled ? "44px" : "28px");
     if (enabled) {
@@ -459,6 +507,7 @@ test("两端的 Pin 底色、色条和图钉跟随颜色，点击时间选色不
     assert.equal(capsule.style.justifyContent, enabled ? "center" : "flex-end");
     assert.equal(row.querySelectorAll("[data-session-time]").length, 1);
     fireEvent.mouseEnter(row);
+    assert.equal(row.style.background, enabled ? "var(--bg)" : "var(--bg-hover)");
     assert.notEqual(capsule.style.visibility, "hidden");
     fireEvent.click(capsule);
     assert.equal(opened, 0);
@@ -473,14 +522,53 @@ test("两端的 Pin 底色、色条和图钉跟随颜色，点击时间选色不
     mounted.rerender(element(true, "blue"));
     assert.equal(stripe.style.background, "rgb(59, 130, 246)");
     assert.equal(row.querySelector("[data-session-pin-marker] svg").style.color, stripe.style.background);
+    fireEvent.mouseLeave(row);
     mounted.rerender(element(false));
     assert.equal(row.querySelector("[data-session-pin-stripe]"), null);
-    assert.doesNotMatch(row.style.background, /color-mix/);
+    assert.equal(row.style.background, enabled ? "var(--bg)" : "transparent");
     assert.equal(row.querySelector("[data-session-pin-marker]"), null);
     assert.ok(row.querySelector("[data-session-time]").textContent.trim());
     const plainTime = row.querySelector("[data-session-time]");
     assert.deepEqual([plainTime.style.width, plainTime.style.padding, plainTime.style.boxSizing, plainTime.style.marginLeft], timeGeometry);
     assert.equal(plainTime.style.textAlign, enabled ? "center" : "right");
     mounted.unmount();
+  }
+});
+
+test("Pin 行在桌面和手机的悬停、选中态都与普通会话使用同一底色", () => {
+  for (const enabled of [false, true]) {
+    for (const isSelected of [false, true]) {
+      const element = (isPinned) => React.createElement(I18nProvider, null, React.createElement(SessionItem, {
+        session,
+        status: { isSelected, isPinned, pinColor: "orange" },
+        mobile: { enabled, swipeOpen: false, onSwipeOpenChange() {} },
+        actions: { onClick() {} },
+      }));
+      const mounted = render(element(false));
+      const row = () => document.querySelector("[data-session-row]");
+      const slot = () => document.querySelector("[data-session-actions]");
+      const plainBackground = row().style.background;
+      const plainSlotBackground = slot()?.style.background;
+      fireEvent.mouseEnter(row());
+      const plainHoverBackground = row().style.background;
+      const plainHoverSlotBackground = slot()?.style.background;
+      fireEvent.mouseLeave(row());
+
+      mounted.rerender(element(true));
+      assert.equal(row().style.background, plainBackground);
+      assert.equal(slot()?.style.background, plainSlotBackground);
+      if (!enabled) assert.equal(slot().style.background, "var(--bg-panel)");
+      const stripe = row().querySelector("[data-session-pin-stripe]");
+      assert.equal(stripe.style.right, "0px");
+      assert.equal(stripe.style.left, "");
+      assert.equal(stripe.style.background, "rgb(249, 115, 22)");
+      assert.equal(row().querySelector("[data-session-pin-marker] svg").style.color, "rgb(249, 115, 22)");
+      assert.doesNotMatch(row().style.background, /color-mix|--pin/);
+
+      fireEvent.mouseEnter(row());
+      assert.equal(row().style.background, plainHoverBackground);
+      assert.equal(slot()?.style.background, plainHoverSlotBackground);
+      mounted.unmount();
+    }
   }
 });

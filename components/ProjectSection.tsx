@@ -11,7 +11,7 @@ import { SessionItem } from "./SessionItem";
 import { ProjectMark } from "./ProjectMark";
 import { orderTopPinnedProjects, type SessionPinColor } from "@/lib/sidebar-preference-state";
 import { useReorderDrag } from "@/hooks/useReorderDrag";
-import { sessionRowHeight } from "@/lib/session-row-metrics";
+import { SESSION_ROW_MAX_MEASURED_HEIGHT, sessionRowMinHeight } from "@/lib/session-row-metrics";
 
 interface ProjectSectionProps {
   project: {
@@ -626,15 +626,35 @@ function VirtualizedSessionTree({
 }) {
   // 只有子代理会嵌套。记录已展开的父级，后续轮询新增的子树也默认收起。
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
-  const SESSION_TREE_ROW_HEIGHT = sessionRowHeight(treeProps.isMobile);
   const rows = useMemo(() => flattenSessionTree(tree, expandedIds), [expandedIds, tree]);
   const rowIds = useMemo(() => rows.map((row) => row.node.session.id), [rows]);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const [range, setRange] = useState({ start: 0, end: Math.min(rows.length, 30) });
+  const [measuredHeights, setMeasuredHeights] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const isMobile = treeProps.isMobile;
+  const heightKey = (id: string) => `${isMobile ? "mobile" : "desktop"}:${id}`;
+  // 各行按内容自然撑开；已测量的行用真实高度，其余用最小高度估算，再由布局阶段逐行累加出位置。
+  const layout = useMemo(() => {
+    let top = 0;
+    return rows.map((row) => {
+      const id = row.node.session.id;
+      const estimate = sessionRowMinHeight(isMobile, row.node.children.length > 0);
+      const measured = measuredHeights.get(heightKey(id));
+      const height = measured !== undefined && measured >= estimate && measured <= SESSION_ROW_MAX_MEASURED_HEIGHT ? measured : estimate;
+      const item = { id, top, height };
+      top += height;
+      return item;
+    });
+    // heightKey 只由 isMobile 决定，已包含在依赖里。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows, isMobile, measuredHeights]);
+  const lastItem = layout[layout.length - 1];
+  const totalHeight = lastItem ? lastItem.top + lastItem.height : 0;
+  const reorderRects = useMemo(() => layout.map(({ id, top, height }) => ({ id, top, height })), [layout]);
   const rowReorder = useReorderDrag({
     dragType: SESSION_REORDER_DRAG_TYPE,
     itemIds: rowIds,
-    fixedItemHeight: SESSION_TREE_ROW_HEIGHT,
+    itemRects: reorderRects,
     onCommit: (sourceId, targetId) => {
       treeProps.onMoveSession(sourceId, targetId);
     },
@@ -643,6 +663,53 @@ function VirtualizedSessionTree({
     wrapperRef.current = node;
     rowReorder.containerRef.current = node;
   };
+  const reportRowHeights = useCallback((updates: readonly { key: string; height: number }[]) => {
+    if (updates.length === 0) return;
+    setMeasuredHeights((previous) => {
+      let next: Map<string, number> | null = null;
+      for (const { key, height } of updates) {
+        if (previous.get(key) === height) continue;
+        if (!next) next = new Map(previous);
+        next.set(key, height);
+      }
+      return next ?? previous;
+    });
+  }, []);
+
+  const mountedRows = useMemo(() => {
+    const visible = rows.slice(range.start, range.end).map((row, offset) => ({ row, index: range.start + offset }));
+    const selectedIndex = rows.findIndex((row) => row.node.session.id === treeProps.selectedSessionId);
+    if (selectedIndex >= 0 && (selectedIndex < range.start || selectedIndex >= range.end)) {
+      visible.push({ row: rows[selectedIndex], index: selectedIndex });
+    }
+    return visible;
+  }, [range.end, range.start, rows, treeProps.selectedSessionId]);
+
+  // 行高由标题行数、是否带子代理标记和字体决定。监听自然高度，把变化写回布局，虚拟列表不假设固定行高。
+  useLayoutEffect(() => {
+    const wrapper = wrapperRef.current;
+    if (!wrapper || typeof ResizeObserver === "undefined") return;
+    const readHeight = (element: HTMLElement): { key: string; height: number } | null => {
+      const id = element.dataset.sessionTreeRowId;
+      if (!id) return null;
+      const rawHeight = element.getBoundingClientRect().height;
+      if (!(rawHeight > 0)) return null;
+      const height = Math.round(rawHeight);
+      const estimate = sessionRowMinHeight(isMobile, element.dataset.hasSubagents === "true");
+      if (height < estimate || height > SESSION_ROW_MAX_MEASURED_HEIGHT) return null;
+      return { key: heightKey(id), height };
+    };
+    const nodes = Array.from(wrapper.querySelectorAll<HTMLElement>("[data-session-tree-row-id]"));
+    reportRowHeights(nodes.map(readHeight).filter((entry): entry is { key: string; height: number } => entry !== null));
+    const resizeObserver = new ResizeObserver((entries) => {
+      if (!entries) return;
+      reportRowHeights(entries.map((entry) => readHeight(entry.target as HTMLElement)).filter((entry): entry is { key: string; height: number } => entry !== null));
+    });
+    for (const node of nodes) resizeObserver.observe(node);
+    return () => resizeObserver.disconnect();
+    // heightKey 只由 isMobile 决定，已包含在依赖里。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mountedRows, isMobile, reportRowHeights]);
 
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
@@ -651,10 +718,21 @@ function VirtualizedSessionTree({
     const update = () => {
       const wrapperRect = wrapper.getBoundingClientRect();
       const scrollRect = scroll.getBoundingClientRect();
-      const clampIndex = (index: number) => Math.min(rows.length, Math.max(0, index));
-      const first = clampIndex(Math.floor((scrollRect.top - wrapperRect.top) / SESSION_TREE_ROW_HEIGHT) - SESSION_TREE_OVERSCAN);
-      const last = clampIndex(Math.ceil((scrollRect.bottom - wrapperRect.top) / SESSION_TREE_ROW_HEIGHT) + SESSION_TREE_OVERSCAN);
-      setRange({ start: first, end: Math.max(first, last) });
+      const viewTop = scrollRect.top - wrapperRect.top;
+      const rectHeight = typeof scrollRect.height === "number" ? scrollRect.height : scrollRect.bottom - scrollRect.top;
+      // 无布局环境（或首次尚未测量）给一个可视高度，避免把全部行判成不可见。
+      const viewportHeight = rectHeight > 0 ? rectHeight : 600;
+      const viewBottom = viewTop + viewportHeight;
+      if (layout.length === 0 || viewBottom <= 0 || viewTop >= totalHeight) {
+        setRange((previous) => previous.start === 0 && previous.end === 0 ? previous : { start: 0, end: 0 });
+        return;
+      }
+      const firstVisible = layout.findIndex((item) => item.top + item.height > viewTop && item.top < viewBottom);
+      let endVisible = Math.max(0, firstVisible);
+      while (endVisible < layout.length && layout[endVisible].top < viewBottom) endVisible += 1;
+      const start = Math.max(0, firstVisible - SESSION_TREE_OVERSCAN);
+      const end = Math.min(layout.length, endVisible + SESSION_TREE_OVERSCAN);
+      setRange((previous) => previous.start === start && previous.end === end ? previous : { start, end });
     };
     update();
     scroll.addEventListener("scroll", update, { passive: true });
@@ -667,16 +745,7 @@ function VirtualizedSessionTree({
       scroll.removeEventListener("scroll", update);
       resizeObserver.disconnect();
     };
-  }, [rows, treeProps.selectedSessionId, layoutVersion, SESSION_TREE_ROW_HEIGHT]);
-
-  const mountedRows = useMemo(() => {
-    const visible = rows.slice(range.start, range.end).map((row, offset) => ({ row, index: range.start + offset }));
-    const selectedIndex = rows.findIndex((row) => row.node.session.id === treeProps.selectedSessionId);
-    if (selectedIndex >= 0 && (selectedIndex < range.start || selectedIndex >= range.end)) {
-      visible.push({ row: rows[selectedIndex], index: selectedIndex });
-    }
-    return visible;
-  }, [range.end, range.start, rows, treeProps.selectedSessionId]);
+  }, [layout, totalHeight, treeProps.selectedSessionId, layoutVersion, isMobile]);
 
   useLayoutEffect(() => {
     const request = treeProps.locateSessionRequest;
@@ -696,32 +765,36 @@ function VirtualizedSessionTree({
 
     const wrapper = wrapperRef.current;
     const scroll = wrapper?.closest<HTMLElement>("[data-session-scroll]");
-    if (!wrapper || !scroll) return;
+    const targetLayout = layout[targetIndex];
+    if (!wrapper || !scroll || !targetLayout) return;
     const wrapperTop = scroll.scrollTop + wrapper.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
-    const targetTop = wrapperTop + targetIndex * SESSION_TREE_ROW_HEIGHT;
-    const top = Math.max(0, targetTop - (scroll.clientHeight - SESSION_TREE_ROW_HEIGHT) / 2);
+    const targetTop = wrapperTop + targetLayout.top;
+    const top = Math.max(0, targetTop - (scroll.clientHeight - targetLayout.height) / 2);
     scroll.scrollTo({ top, behavior: "auto" });
     handledLocateRevisionRef.current = request.revision;
-  }, [SESSION_TREE_ROW_HEIGHT, handledLocateRevisionRef, rows, tree, treeProps.locateSessionRequest]);
+  }, [handledLocateRevisionRef, layout, rows, tree, treeProps.locateSessionRequest]);
 
   return (
     <div
       ref={setWrapperRef}
+      data-session-tree
       onDragOver={rowReorder.handleContainerDragOver}
       onDragLeave={rowReorder.handleContainerDragLeave}
       onDrop={rowReorder.handleContainerDrop}
-      style={{ position: "relative", height: rows.length * SESSION_TREE_ROW_HEIGHT }}
+      style={{ position: "relative", height: totalHeight }}
     >
       {mountedRows.map(({ row: { node, depth }, index }) => {
         const collapsed = !expandedIds.has(node.session.id);
         const reorderStyle = rowReorder.getItemStyle(node.session.id);
+        const rowLayout = layout[index];
         return (
           <div
             key={node.session.id}
+            data-session-tree-row-id={node.session.id}
+            data-has-subagents={node.children.length > 0 ? "true" : undefined}
             style={{
               position: "absolute",
-              inset: `${index * SESSION_TREE_ROW_HEIGHT}px 0 auto`,
-              height: SESSION_TREE_ROW_HEIGHT,
+              inset: `${rowLayout.top}px 0 auto`,
               ...reorderStyle,
             }}
           >
@@ -795,7 +868,7 @@ function SessionTreeRow({
         const sourceId = event.dataTransfer.getData("text/plain");
         if (sourceId) onMoveSession(sourceId, node.session.id);
       }}
-      style={{ position: "relative", height: sessionRowHeight(isMobile), cursor: "grab" }}
+      style={{ position: "relative", minHeight: sessionRowMinHeight(isMobile, hasChildren), cursor: "grab" }}
     >
       {depth > 0 && <div style={{ position: "absolute", left: depth * 12 + 6, top: 0, bottom: 0, width: 1, background: "var(--border)", pointerEvents: "none" }} />}
       <SessionItem
@@ -814,7 +887,7 @@ function SessionTreeRow({
         }}
         mobile={{ enabled: isMobile, swipeOpen: openSwipeSessionId === node.session.id, onSwipeOpenChange: (open) => onOpenSwipeSessionChange(node.session.id, open) }}
         actions={{ onClick: () => onSelectSession(node.session), onRenamed, onDeleted: onSessionDeleted, onDeleteError: treeProps.onSessionDeleteError, onToggleTopPinned: onToggleTopPinned ? () => onToggleTopPinned(node.session.id) : undefined, onTogglePinned: () => onTogglePinned(node.session.id), onSetPinColor: (color) => onSetPinColor(node.session.id, color) }}
-        tree={{ depth, hasChildren, collapsed, onToggleCollapse }}
+        tree={{ depth, hasChildren, collapsed, onToggleCollapse, subagentCount: node.children.length }}
         project={resolveProject?.(node.session)}
       />
     </div>

@@ -4,7 +4,7 @@ import { ArrowUpToLine, MoreHorizontal, Pin as PinIcon, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { formatRelativeTime, formatShortRelativeTime } from "@/lib/i18n/format";
-import { sessionRowHeight } from "@/lib/session-row-metrics";
+import { sessionRowMinHeight } from "@/lib/session-row-metrics";
 import { useSessionItemMutations, type SessionDeleteMode, type SessionDeleteStep } from "@/hooks/useSessionItemMutations";
 import { useSwipeActions } from "@/hooks/useSwipeActions";
 import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
@@ -65,6 +65,8 @@ interface SessionItemTreeState {
   hasChildren?: boolean;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
+  /** 直接子代理数量；大于 0 时在模型图标下方显示机器人图标和数量，点它展开/折叠。 */
+  subagentCount?: number;
 }
 
 interface SessionItemProps {
@@ -139,11 +141,10 @@ function SessionActionButton({ mobile, open, label, title, shortLabel, pressed, 
 }
 
 /** 移动端左滑露出的操作：没滑开时不画（visibility），否则会透在半透明的选中底色下面。 */
-function SessionSwipeActions({ open, revealed, height, isPinned, isTopPinned, onToggleTopPinned, onTogglePinned, onRename, onDelete }: {
+function SessionSwipeActions({ open, revealed, isPinned, isTopPinned, onToggleTopPinned, onTogglePinned, onRename, onDelete }: {
   open: boolean;
   /** 正在滑或已经滑开。 */
   revealed: boolean;
-  height: number;
   isPinned: boolean;
   isTopPinned: boolean;
   onToggleTopPinned?: (event: MouseEvent<HTMLButtonElement>) => void;
@@ -154,7 +155,7 @@ function SessionSwipeActions({ open, revealed, height, isPinned, isTopPinned, on
   const { t } = useI18n();
   const swipeWidth = SESSION_SWIPE_ACTION_BUTTON_WIDTH * (onToggleTopPinned ? 4 : 3);
   return (
-    <div data-session-swipe-actions aria-hidden={!open} style={{ position: "absolute", inset: "0 0 0 auto", width: swipeWidth, height, display: "flex", zIndex: 0, visibility: revealed ? "visible" : "hidden" }}>
+    <div data-session-swipe-actions aria-hidden={!open} style={{ position: "absolute", inset: "0 0 0 auto", width: swipeWidth, height: "100%", display: "flex", zIndex: 0, visibility: revealed ? "visible" : "hidden" }}>
       {onToggleTopPinned && (
         <SessionActionButton mobile open={open} label={t(isTopPinned ? "sidebar.unpinTop" : "sidebar.pinTop")} shortLabel={t(isTopPinned ? "sidebar.swipeUntop" : "sidebar.swipeTop")} pressed={isTopPinned} tone="topPin" onClick={onToggleTopPinned}>
           <ArrowUpToLine size={17} strokeWidth={2} aria-hidden="true" />
@@ -494,6 +495,46 @@ function SessionRenameInput({ inputRef, value, onChange, onCommit, onCancel }: {
   );
 }
 
+/** 子代理行首与数量按钮共用的机器人图标。 */
+function SubagentGlyph({ size }: { size: number }) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true"><rect x="5" y="7" width="14" height="11" rx="2" /><path d="M9 11h.01M15 11h.01M9 15h6M12 7V4M10 4h4" /></svg>;
+}
+
+/**
+ * 子代理展开入口：无边框的「机器人图标 + 数量」，放在模型图标正下方。
+ * 图标固定在中间列，数量单独占右列，数字变化不会把图标推离模型图标的中轴。
+ */
+function SubagentToggle({ count, expanded, mobile, onToggle }: {
+  count: number;
+  expanded: boolean;
+  mobile: boolean;
+  onToggle?: () => void;
+}) {
+  const { t } = useI18n();
+  const label = `${t(expanded ? "sidebar.collapseSubagents" : "sidebar.expandSubagents")} · ${t("sidebar.subagentCount", { count })}`;
+  return (
+    <button
+      type="button"
+      className="session-subagent-toggle"
+      data-session-subagent-toggle
+      aria-expanded={expanded}
+      title={label}
+      aria-label={label}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => { event.stopPropagation(); onToggle?.(); }}
+      style={{
+        display: "grid", gridTemplateColumns: "minmax(0, 1fr) 14px minmax(0, 1fr)", gridTemplateRows: "1fr", alignItems: "center", justifyItems: "start",
+        width: "100%", height: mobile ? 26 : 20, flexShrink: 0, padding: 0, border: "none", borderRadius: 4, background: "transparent",
+        color: expanded ? "var(--accent)" : "var(--text-dim)", fontSize: mobile ? 12 : 11, fontWeight: 600, lineHeight: "14px",
+        fontVariantNumeric: "tabular-nums", cursor: "pointer", touchAction: "manipulation",
+      }}
+    >
+      <span style={{ gridColumn: 2, display: "inline-flex", alignItems: "center", justifyContent: "center" }}><SubagentGlyph size={14} /></span>
+      <span data-session-subagent-count style={{ gridColumn: 3, whiteSpace: "nowrap" }}>{count}</span>
+    </button>
+  );
+}
+
 function SessionRowContent({ session, view, actions }: {
   session: SessionInfo;
   view: {
@@ -502,7 +543,7 @@ function SessionRowContent({ session, view, actions }: {
     isMobile: boolean;
     hovered: boolean;
     menuAnchor: SidebarMenuAnchor | null;
-    tree: Required<Pick<SessionItemTreeState, "depth" | "hasChildren" | "collapsed">>;
+    tree: Required<Pick<SessionItemTreeState, "depth" | "hasChildren" | "collapsed">> & Pick<SessionItemTreeState, "subagentCount">;
     project?: { name: string; path: string };
   };
   actions: {
@@ -518,7 +559,7 @@ function SessionRowContent({ session, view, actions }: {
   const { status, isMobile, hovered, menuAnchor, tree, project } = view;
   const menuOpen = menuAnchor !== null;
   const { isSelected, isUnread, isPinned, isTopPinned, startingFirstMessage } = status;
-  const { depth, hasChildren, collapsed } = tree;
+  const { depth, collapsed, subagentCount = 0 } = tree;
   const { onToggleCollapse, onMenuAnchorChange, onToggleTopPinned, onTogglePinned, onPickPinColor, onRename, onDelete } = actions;
   const pinColorStyle = SESSION_PIN_COLORS[status.pinColor ?? DEFAULT_SESSION_PIN_COLOR];
   const { locale, t } = useI18n();
@@ -533,7 +574,7 @@ function SessionRowContent({ session, view, actions }: {
         return modelBrandIcon?.vendor ? `${modelBrandIcon.vendor} · ${label}` : label;
       })()
     : undefined;
-  // 标题单行省略，时间和图钉单独保留宽度，标记颜色仍可点击选择。
+  // 标题保持原字号：短标题一行，放不下时最多换成两行；时间和图钉仍单独保留宽度。
   const branchLine = session.currentBranch ? `\n${session.isWorktree ? "Worktree" : "当前分支"}: ${session.currentBranch}` : "";
   const rowTooltip = `${title}\n${formatRelativeTime(session.modified, locale)} · ${t("sidebar.messagesCount", { count: session.messageCount })}${project ? ` · ${project.path}` : ""}${branchLine}`;
   const showActions = !isMobile && (hovered || menuOpen);
@@ -544,11 +585,62 @@ function SessionRowContent({ session, view, actions }: {
   return (
     <>
       {depth > 0 && (
-        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true"><rect x="5" y="7" width="14" height="11" rx="2" /><path d="M9 11h.01M15 11h.01M9 15h6M12 7V4M10 4h4" /></svg>
+        <span style={{ display: "inline-flex", flexShrink: 0, color: "var(--accent)" }}><SubagentGlyph size={11} /></span>
       )}
-      <div title={rowTooltip} style={{ position: "relative", flex: 1, minWidth: 0, height: "100%", display: "flex", alignItems: "center", gap: 8, boxSizing: "border-box" }}>
-        {modelBrandIcon && <ModelBrandIcon resolved={modelBrandIcon} size={14} title={modelTooltip} />}
+      <div title={rowTooltip} style={{ position: "relative", flex: 1, minWidth: 0, alignSelf: "stretch", display: "flex", alignItems: "center", gap: 8, boxSizing: "border-box" }}>
+        <span data-session-leading style={{ display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", alignSelf: "stretch", flexShrink: 0, width: isMobile ? 44 : 28, gap: 1 }}>
+          {modelBrandIcon && <ModelBrandIcon resolved={modelBrandIcon} size={14} title={modelTooltip} />}
+          {subagentCount > 0 && <SubagentToggle count={subagentCount} expanded={!collapsed} mobile={isMobile} onToggle={onToggleCollapse} />}
+        </span>
         <div data-session-title-flow style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", color: isSelected ? "var(--session-selected-text)" : "var(--text)", fontSize: isMobile ? 14 : 13, fontWeight: isSelected ? 600 : isUnread || isPinned ? 500 : 400, lineHeight: "18px" }}>
+          <div data-session-title-content style={{ position: "relative", flex: 1, minWidth: 0, display: "flex", alignItems: "center", padding: "6px 0", boxSizing: "border-box" }}>
+            <span data-session-title style={{ flex: 1, minWidth: 0, display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflow: "hidden", whiteSpace: "normal", overflowWrap: "anywhere" }}>{title}</span>
+            <span data-session-meta style={{ flexShrink: 1, marginLeft: 6, maxWidth: "35%", overflow: "hidden", color: "var(--text-dim)", fontSize: 10, whiteSpace: "nowrap", visibility: showActions ? "hidden" : "visible" }}>
+              {session.isWorktree && session.currentBranch && (
+                <span style={{ display: "flex", alignItems: "center", gap: 3, color: "var(--accent)", minWidth: 0, overflow: "hidden" }}>
+                  <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></svg>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{session.currentBranch}</span>
+                </span>
+              )}
+              {project && (
+                <span data-session-project title={project.path} style={{ color: "var(--text-muted)", fontWeight: 500, minWidth: "2.5ch", overflow: "hidden", textOverflow: "ellipsis" }}>{project.name}</span>
+              )}
+            </span>
+            {!isMobile && (
+              <div
+                data-session-actions
+                style={{
+                  position: "absolute",
+                  top: "50%",
+                  right: 0,
+                  transform: "translateY(-50%)",
+                  flexShrink: 0,
+                  display: showActions ? "flex" : "none",
+                  width: DESKTOP_SESSION_ACTIONS_WIDTH,
+                  height: 24,
+                  background: "var(--bg-panel)",
+                  borderRadius: 5,
+                  visibility: showActions ? "visible" : "hidden",
+                  // 操作层悬浮在标题/元数据尾部，不参与排版，悬停不会让标题重新换行或把行撑高。
+                  pointerEvents: "none",
+                  zIndex: 2,
+                }}
+              >
+                {showActions && (
+                  <DesktopSessionActions
+                    isPinned={isPinned}
+                    isTopPinned={isTopPinned}
+                    menuAnchor={menuAnchor}
+                    onMenuAnchorChange={onMenuAnchorChange}
+                    onToggleTopPinned={onToggleTopPinned}
+                    onTogglePinned={onTogglePinned}
+                    onRename={onRename}
+                    onDelete={onDelete}
+                  />
+                )}
+              </div>
+            )}
+          </div>
           {isPinned ? (
             <button
               type="button"
@@ -559,7 +651,7 @@ function SessionRowContent({ session, view, actions }: {
               aria-haspopup={isMobile ? "dialog" : undefined}
               onClick={(event) => { event.stopPropagation(); onPickPinColor(event.currentTarget); }}
               style={{
-                ...timeLayout, order: 3, flexShrink: 0, display: "inline-flex", alignItems: "center",
+                ...timeLayout, flexShrink: 0, display: "inline-flex", alignItems: "center",
                 flexDirection: isMobile ? "column" : "row", justifyContent: isMobile ? "center" : "flex-end",
                 gap: isMobile ? 1 : 4, boxSizing: "border-box", height: isMobile ? 44 : 28,
                 border: "none", background: "transparent", color: "var(--text-muted)", fontSize: 11, fontWeight: 600,
@@ -569,58 +661,9 @@ function SessionRowContent({ session, view, actions }: {
               <PinIcon size={isMobile ? 16 : 13} fill="currentColor" aria-hidden="true" style={{ color: pinColorStyle.background, transform: "rotate(40deg)" }} />
               {formatShortRelativeTime(session.modified, locale)}
             </button>
-          ) : <span data-session-time title={session.modified} style={{ order: 3, flexShrink: 0, height: 18, boxSizing: "border-box", ...timeLayout, color: "var(--text-dim)", fontSize: 11, lineHeight: "18px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{formatShortRelativeTime(session.modified, locale)}</span>}
-          <span data-session-title style={{ order: 0, flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{title}</span>
-        <span data-session-meta style={{ order: 1, maxWidth: "35%", overflow: "hidden", color: "var(--text-dim)", fontSize: 10, whiteSpace: "nowrap", visibility: showActions ? "hidden" : "visible" }}>
-          {session.isWorktree && session.currentBranch && (
-            <span style={{ display: "flex", alignItems: "center", gap: 3, color: "var(--accent)", minWidth: 0, overflow: "hidden" }}>
-              <svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true"><line x1="6" y1="3" x2="6" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></svg>
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{session.currentBranch}</span>
-            </span>
-          )}
-          {project && (
-            <span data-session-project title={project.path} style={{ color: "var(--text-muted)", fontWeight: 500, minWidth: "2.5ch", overflow: "hidden", textOverflow: "ellipsis" }}>{project.name}</span>
-          )}
-        </span>
-        {!isMobile && (
-          <div
-            data-session-actions
-            style={{
-              position: "relative",
-              top: 0,
-              right: 0,
-              order: 2,
-              flexShrink: 0,
-              display: showActions ? "flex" : "none",
-              width: DESKTOP_SESSION_ACTIONS_WIDTH,
-              height: 24,
-              background: isPinned ? "transparent" : "var(--bg-panel)",
-              borderRadius: 5,
-              visibility: showActions ? "visible" : "hidden",
-              // 操作与时间并排，出现时只压缩标题，不遮住时间或选色入口。
-              pointerEvents: "none",
-              zIndex: 2,
-            }}
-          >
-            {showActions && (
-              <DesktopSessionActions
-                isPinned={isPinned}
-                isTopPinned={isTopPinned}
-                menuAnchor={menuAnchor}
-                onMenuAnchorChange={onMenuAnchorChange}
-                onToggleTopPinned={onToggleTopPinned}
-                onTogglePinned={onTogglePinned}
-                onRename={onRename}
-                onDelete={onDelete}
-              />
-            )}
-          </div>
-        )}
+          ) : <span data-session-time title={session.modified} style={{ flexShrink: 0, height: 18, boxSizing: "border-box", ...timeLayout, color: "var(--text-dim)", fontSize: 11, lineHeight: "18px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>{formatShortRelativeTime(session.modified, locale)}</span>}
         </div>
       </div>
-      {hasChildren && (
-        <button type="button" onClick={(event) => { event.stopPropagation(); onToggleCollapse?.(); }} title={collapsed ? "Expand forks" : "Collapse forks"} style={{ width: 20, height: 20, display: "flex", alignItems: "center", justifyContent: "center", padding: 0, flexShrink: 0, background: "none", border: "none", color: "var(--text-dim)", transform: collapsed ? "rotate(-90deg)" : "none", transition: "transform 0.15s" }}><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polyline points="2 3.5 5 6.5 8 3.5" /></svg></button>
-      )}
     </>
   );
 }
@@ -629,12 +672,12 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
   const { isSelected, isRunning, isAwaitingInput, backgroundCommands, nextScheduledTaskAt, startingFirstMessage, isUnread, isPinned = false, isTopPinned = false, pinColor = DEFAULT_SESSION_PIN_COLOR } = status;
   const { enabled: isMobile, swipeOpen, onSwipeOpenChange } = mobile;
   const { onClick, onRenamed, onDeleted, onToggleTopPinned, onTogglePinned, onSetPinColor } = actions;
-  const { depth = 0, hasChildren = false, collapsed = false, onToggleCollapse } = tree;
+  const { depth = 0, hasChildren = false, collapsed = false, onToggleCollapse, subagentCount = 0 } = tree;
   const [hovered, setHovered] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<SidebarMenuAnchor | null>(null);
   const menuOpen = menuAnchor !== null;
   const [pinColorButton, setPinColorButton] = useState<HTMLButtonElement | null>(null);
-  const rowHeight = sessionRowHeight(isMobile);
+  const rowHeight = sessionRowMinHeight(isMobile, hasChildren || subagentCount > 0);
   const displayFirstMessage = parseSkillMessage(session.firstMessage)?.displayText ?? session.firstMessage;
   const title = session.name || displayFirstMessage.slice(0, 50) || session.id.slice(0, 12);
   const mutations = useSessionItemMutations({ session, title, onRenamed, onDeleted, onDeleteError: actions.onDeleteError, onSwipeOpenChange });
@@ -725,12 +768,10 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
     mutations.requestDelete(!isMobile && event.shiftKey);
   };
 
-  // 删除确认优先显示警示色。选中时保留 Pin 色条，底色仍跟随选中态。
+  // Pin 只给图钉和右侧色条上色，整行底色仍跟随普通会话的悬停和选中态。
   const pinAccent = isPinned && !mutations.confirmDelete ? SESSION_PIN_COLORS[pinColor].background : undefined;
   const rowHighlighted = hovered || menuOpen;
-  const rowBackground = pinAccent
-    ? `color-mix(in srgb, ${pinAccent} ${rowHighlighted ? 16 : 11}%, var(--bg))`
-    : rowHighlighted ? "var(--bg-hover)" : isMobile ? "var(--bg)" : "transparent";
+  const rowBackground = rowHighlighted ? "var(--bg-hover)" : isMobile ? "var(--bg)" : "transparent";
 
   const colorPicker = showPinColorPicker ? (
     <SessionPinColorPicker
@@ -741,15 +782,15 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
     />
   ) : null;
   return (
-    <div style={{ height: rowHeight, position: "relative" }}>
+    <div style={{ minHeight: rowHeight, position: "relative" }}>
       {/* 状态槽放在卡片左侧那段空白里：不挤动卡片内的模型图标与标题，深度缩进也不影响它的位置。
           `left: -16` 是行容器到最前面空白区的偏移；内层仍裁切左滑操作。 */}
-      <span data-session-status style={{ position: "absolute", left: -16, top: 0, height: rowHeight, width: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>
+      <span data-session-status style={{ position: "absolute", left: -16, top: 0, bottom: 0, width: 14, display: "flex", alignItems: "center", justifyContent: "center" }}>
         <SessionRunIndicator isRunning={isRunning} isAwaitingInput={isAwaitingInput} backgroundCommands={backgroundCommands ?? 0} />
         {!isRunning && <SessionStatusIndicator backgroundCommands={backgroundCommands ?? 0} nextScheduledTaskAt={nextScheduledTaskAt ?? null} isUnread={isUnread} />}
       </span>
-    <div draggable={!isMobile && !mutations.renaming && !mutations.confirmDelete} style={{ height: rowHeight, position: "relative", overflow: "hidden" }}>
-      {isMobile && !mutations.confirmDelete && !mutations.renaming && <SessionSwipeActions open={swipeOpen} revealed={swipeOpen || swipe.dragging || swipe.offset !== 0} height={rowHeight} isPinned={isPinned} isTopPinned={isTopPinned} onToggleTopPinned={stopAndToggleTopPin} onTogglePinned={stopAndTogglePin} onRename={stopAndRename} onDelete={stopAndDelete} />}
+    <div draggable={!isMobile && !mutations.renaming && !mutations.confirmDelete} style={{ minHeight: rowHeight, padding: "1px 0", boxSizing: "border-box", position: "relative", overflow: "hidden" }}>
+      {isMobile && !mutations.confirmDelete && !mutations.renaming && <SessionSwipeActions open={swipeOpen} revealed={swipeOpen || swipe.dragging || swipe.offset !== 0} isPinned={isPinned} isTopPinned={isTopPinned} onToggleTopPinned={stopAndToggleTopPin} onTogglePinned={stopAndTogglePin} onRename={stopAndRename} onDelete={stopAndDelete} />}
       <div
         data-session-row
         data-session-id={session.id}
@@ -760,7 +801,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
         onContextMenu={isMobile || mutations.confirmDelete || mutations.renaming || showPinColorPicker ? undefined : handleContextMenu}
         onMouseEnter={handleRowMouseEnter}
         onMouseLeave={handleRowMouseLeave}
-        style={{ width: "100%", height: rowHeight - 2, marginTop: 1, boxSizing: "border-box", display: "flex", position: "relative", zIndex: 1, alignItems: "center", paddingLeft: depth > 0 ? depth * 12 + 10 : 10, paddingRight: 8, borderRadius: 7, cursor: mutations.confirmDelete || mutations.renaming ? "default" : "pointer",
+        style={{ width: "100%", minHeight: rowHeight - 2, boxSizing: "border-box", display: "flex", position: "relative", zIndex: 1, alignItems: "center", paddingLeft: depth > 0 ? depth * 12 + 10 : 10, paddingRight: 8, borderRadius: 7, cursor: mutations.confirmDelete || mutations.renaming ? "default" : "pointer",
           // 选中态是内缩圆角浅蓝块，不再画通栏底色和左侧蓝条。移动端底色必须不透明：
           // 左滑按钮就在它下面，半透明（深色主题的选中色）会让按钮透出来。
           background: mutations.confirmDelete ? "color-mix(in srgb, #ef4444 8%, var(--bg-panel))" : isSelected ? (isMobile ? "linear-gradient(var(--session-selected-bg), var(--session-selected-bg)) var(--bg)" : "var(--session-selected-bg)") : rowBackground,
@@ -768,7 +809,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
           transform: isMobile ? `translateX(${swipe.offset}px)` : "none", transition: swipe.dragging ? "none" : "background 0.1s, transform 0.18s ease-out", touchAction: isMobile ? "pan-y" : "auto", willChange: isMobile ? "transform" : "auto", gap: 6, overflow: "hidden" }}
       >
         {pinAccent && (
-          <span data-session-pin-stripe aria-hidden="true" style={{ position: "absolute", left: 0, top: 5, bottom: 5, width: 3, borderRadius: 3, background: pinAccent, pointerEvents: "none" }} />
+          <span data-session-pin-stripe aria-hidden="true" style={{ position: "absolute", right: 0, top: 5, bottom: 5, width: 3, borderRadius: 3, background: pinAccent, pointerEvents: "none" }} />
         )}
         {mutations.deleteStep ? (
           <SessionDeleteConfirm pending={mutations.deleting} title={title} step={mutations.deleteStep} onChoose={mutations.chooseDeleteMode} onConfirm={(mode) => void mutations.performDelete(mode)} onBack={mutations.backToDeleteChoice} onCancel={mutations.cancelDelete} />
@@ -785,7 +826,7 @@ export function SessionItem({ session, status, mobile, actions, tree = {}, proje
               isMobile,
               hovered,
               menuAnchor,
-              tree: { depth, hasChildren, collapsed },
+              tree: { depth, hasChildren, collapsed, subagentCount },
               project,
             }}
             actions={{ onToggleCollapse, onMenuAnchorChange: setMenuAnchor, onToggleTopPinned: stopAndToggleTopPin, onTogglePinned: stopAndTogglePin, onPickPinColor: (button) => { if (!swipe.consumeClick()) setPinColorButton(button); }, onRename: stopAndRename, onDelete: stopAndDelete }}

@@ -240,7 +240,7 @@ test("定位多级子代理时展开祖先并只滚动一次，手动收起后�
     const scroll = view.container.querySelector("[data-session-scroll]");
     scroll.getBoundingClientRect = () => ({ top: 28 * 34, bottom: 32 * 34 });
     fireEvent.scroll(scroll);
-    fireEvent.click(screen.getByText("Session 29").closest("[data-session-row]").querySelector('button[title="Collapse forks"]'));
+    fireEvent.click(screen.getByText("Session 29").closest("[data-session-row]").querySelector("[data-session-subagent-toggle]"));
 
     view.rerender(React.createElement(I18nProvider, null, renderTree(1)));
     assert.equal(scrollCalls.length, 1);
@@ -412,9 +412,11 @@ test("PinnedSessionsSection 中独立置顶的子代理作为独立根节点，�
   // 独立置顶的子代理始终可见，其余子代理默认收起。
   assert.ok(screen.getByText("Pinned Subagent"));
   assert.equal(screen.queryByText("Nested Subagent"), null);
-  fireEvent.click(screen.getByTitle("Expand forks"));
+  const parentToggle = screen.getByText("Parent Session").closest("[data-session-row]").querySelector("[data-session-subagent-toggle]");
+  assert.ok(parentToggle, "有子代理的会话在模型图标下方显示数量按钮");
+  fireEvent.click(parentToggle);
   assert.ok(screen.getByText("Nested Subagent"));
-  fireEvent.click(screen.getByTitle("Collapse forks"));
+  fireEvent.click(parentToggle);
   assert.ok(screen.getByText("Pinned Subagent"));
   assert.equal(screen.queryByText("Nested Subagent"), null);
   assert.equal(screen.getByTitle("/work/pi-web").querySelector("[data-pinned-group-count]").textContent, "2");
@@ -755,4 +757,51 @@ test("PinnedSessionsSection 按独立 projectOrder 稳定排序，删掉同项�
     },
   });
   assert.deepEqual(movedProjects, [["/work/test", "/work/alpha", ["/work/test", "/work/beta", "/work/alpha"]]]);
+});
+
+
+test("虚拟列表按实测行高累加位置，短行和两行标题不会重叠", () => {
+  const originalResizeObserver = globalThis.ResizeObserver;
+  const originalRect = dom.window.HTMLElement.prototype.getBoundingClientRect;
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  dom.window.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.hasAttribute("data-session-scroll")) {
+      return { top: 0, bottom: 1200, height: 1200, left: 0, right: 300, width: 300, x: 0, y: 0, toJSON() {} };
+    }
+    if (this.hasAttribute("data-session-tree-row-id")) {
+      const id = this.getAttribute("data-session-tree-row-id");
+      const height = id === "height-0" ? 50 : id === "height-1" ? 40 : 34;
+      return { top: 0, bottom: height, height, left: 0, right: 300, width: 300, x: 0, y: 0, toJSON() {} };
+    }
+    return originalRect.call(this);
+  };
+  try {
+    const sessions = Array.from({ length: 40 }, (_, index) => ({
+      id: `height-${index}`,
+      cwd: "/height",
+      path: `/sessions/height-${index}.jsonl`,
+      name: `Height ${index}`,
+      created: "2026-03-01T00:00:00.000Z",
+      modified: "2026-03-01T00:00:00.000Z",
+      messageCount: 1,
+      firstMessage: `Height ${index}`,
+    }));
+    const { container } = render(React.createElement(I18nProvider, null,
+      React.createElement("div", { "data-session-scroll": true },
+        React.createElement(ProjectSection, createProps({
+          project: { sessions, sessionOrder: sessions.map((session) => session.id) },
+        })),
+      ),
+    ));
+    const tree = container.querySelector("[data-session-tree]");
+    assert.ok(tree);
+    assert.equal(tree.style.height, "1382px", "50 + 40 + 38 × 34");
+    const rows = [...tree.children];
+    assert.match(rows[0].getAttribute("style"), /inset: 0px 0 auto/);
+    assert.match(rows[1].getAttribute("style"), /inset: 50px 0 auto/);
+    assert.match(rows[2].getAttribute("style"), /inset: 90px 0 auto/);
+  } finally {
+    globalThis.ResizeObserver = originalResizeObserver;
+    dom.window.HTMLElement.prototype.getBoundingClientRect = originalRect;
+  }
 });

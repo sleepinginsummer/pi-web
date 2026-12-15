@@ -2347,6 +2347,7 @@ export const enLocale: LocalePlugin = {
     "session.totalActive": "Active Time",
     "sidebar.expandSubagents": "Expand subagents",
     "sidebar.collapseSubagents": "Collapse subagents",
+    "sidebar.subagentCount": "{count} subagents",
     "chat.removeImage": "Remove image",
     "chat.previewImage": "Preview image",
     "i18n.largeMessageReveal": "Message content is very large ({size}). Click to view as plain text — markdown rendering is disabled to keep the page responsive.",

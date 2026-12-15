@@ -24,6 +24,8 @@ interface UseReorderDragOptions {
   onCommit: (sourceId: string, targetId: string) => void;
   /** 可选：固定行高列表（如虚拟化会话树）可直接提供静态坐标，无需读取 DOM。 */
   fixedItemHeight?: number;
+  /** 可选：已经算好的各行位置（如按实测高度布局的虚拟化会话树）。 */
+  itemRects?: readonly ReorderItemRect[];
 }
 
 /**
@@ -36,6 +38,7 @@ export function useReorderDrag({
   itemIds,
   onCommit,
   fixedItemHeight,
+  itemRects,
 }: UseReorderDragOptions) {
   const [dragState, setDragState] = useState<ActiveDragState | null>(null);
   const dragStateRef = useRef<ActiveDragState | null>(null);
@@ -60,6 +63,9 @@ export function useReorderDrag({
   }, []);
 
   const measureRects = useCallback((): ReorderItemRect[] => {
+    if (itemRects !== undefined) {
+      return itemRects.map((rect) => ({ ...rect }));
+    }
     if (fixedItemHeight !== undefined) {
       return itemIds.map((id, index) => ({
         id,
@@ -86,7 +92,7 @@ export function useReorderDrag({
       });
     }
     return rects;
-  }, [fixedItemHeight, itemIds]);
+  }, [fixedItemHeight, itemIds, itemRects]);
 
   const startDrag = useCallback((sourceId: string, event: DragEvent) => {
     const rects = measureRects();
