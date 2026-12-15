@@ -32,6 +32,8 @@ test("status reads of a session's state leave out its system prompt (#1302)", as
   const { GET } = await jiti.import("./[id]/route.ts");
   const started = await startRpcSession("__new__agent-state", "", cwd, {});
   session = started.session;
+  // 新建会话在后台绑定扩展；绑定完成会更新 Shadow 等运行时字段，对比前先等它稳定。
+  await session.whenExtensionsBound();
   const realSessionId = started.realSessionId;
 
   const read = async (path) => {
