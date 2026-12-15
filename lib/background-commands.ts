@@ -55,6 +55,68 @@ interface CommandRecord {
   wakeChain: Promise<void>;
 }
 
+const SECRET_REF_RE = /\{\{sec:[a-z][a-z0-9_-]{0,63}\}\}/;
+const SECRET_REDACTED = "{{sec:redacted}}";
+const SECRET_WAKE_FAILURE = "background command wake failed (secret refs present; details suppressed)";
+const MAX_RAW_CHARS = MAX_LOG_CHARS * 2;
+
+export interface BackgroundSecretExpansion {
+  command: string;
+  env: Record<string, string>;
+}
+
+/**
+ * Per-run bridge supplied by the session's secret consumer over pi.events.
+ * It is kept outside the serializable snapshot; the expanded command and env
+ * only exist while the child process is being started.
+ */
+export interface BackgroundSecretRuntime {
+  expand: () => BackgroundSecretExpansion | { blocked: string };
+  scrub: <T>(value: T) => T;
+  release?: () => void;
+}
+
+export function containsSecretRefs(text: string): boolean {
+  return SECRET_REF_RE.test(text);
+}
+
+interface SecretRunState {
+  runtime: BackgroundSecretRuntime;
+  /** 仅运行中暂存原始输出，不写入 record；finish 固化安全行后立即清空并释放 runtime。 */
+  raw: string;
+  /** 超窗且截断点无换行时，跳过当前行剩余分块直到下一个换行。 */
+  skipUntilNewline: boolean;
+}
+
+// runtime 闭包和运行中原文都不进 record/snapshot，持久化的 JSON 里只有占位命令和安全字段。
+const secretRuns = new WeakMap<CommandRecord, SecretRunState>();
+
+function scrubWithRuntime(runtime: BackgroundSecretRuntime, text: string): string {
+  try {
+    const out = runtime.scrub(text);
+    return typeof out === "string" ? out : SECRET_REDACTED;
+  } catch {
+    return SECRET_REDACTED;
+  }
+}
+
+function scrubRecordText(record: CommandRecord, text: string): string {
+  const state = secretRuns.get(record);
+  return state ? scrubWithRuntime(state.runtime, text) : text;
+}
+
+function releaseRecordSecrets(record: CommandRecord): void {
+  const state = secretRuns.get(record);
+  if (!state) return;
+  secretRuns.delete(record);
+  state.raw = "";
+  try {
+    state.runtime.release?.();
+  } catch {
+    // 释放失败不影响收尾。
+  }
+}
+
 declare global {
   var __piWebBackgroundCommands: Map<string, CommandRecord> | undefined;
 }
@@ -151,7 +213,71 @@ function appendLine(record: CommandRecord, line: string): void {
   record.logChars = trimLogPrefix(record.lines, record.logChars + line.length + 1, MAX_LOG_CHARS, (entry) => entry.length + 1);
 }
 
+function stripTerminalCodes(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "");
+}
+
+/** 运行中按需脱敏：只返回已结束的行，未完成行（可能含已知凭据前缀）绝不外露。 */
+function runningSecretLines(state: SecretRunState): string[] {
+  const lines = stripTerminalCodes(state.raw).split("\n");
+  lines.pop();
+  if (lines.length === 0) return [];
+  const scrubbed = scrubWithRuntime(state.runtime, lines.join("\n"));
+  return scrubbed.split("\n");
+}
+
+/** 结束时一次固化安全行写进 record，随后由 releaseRecordSecrets 清空原文与快照。 */
+function finalizeSecretOutput(record: CommandRecord, state: SecretRunState): void {
+  const raw = stripTerminalCodes(state.raw);
+  state.raw = "";
+  if (!raw) {
+    record.lines = [];
+    record.partial = "";
+    record.logChars = 0;
+    return;
+  }
+  const parts = raw.split("\n");
+  if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+  const scrubbed = scrubWithRuntime(state.runtime, parts.join("\n"));
+  const lines = scrubbed.split("\n");
+  let chars = lines.reduce((total, line) => total + line.length + 1, 0);
+  chars = trimLogPrefix(lines, chars, MAX_LOG_CHARS, (entry) => entry.length + 1);
+  record.lines = lines;
+  record.partial = "";
+  record.logChars = chars;
+}
+
+/** 超限时只从换行边界截断；截断点无换行则丢弃整行并记住跳过到下一次换行。 */
+function trimSecretRaw(state: SecretRunState, chunk: string): void {
+  let incoming = chunk;
+  if (state.skipUntilNewline) {
+    const newline = incoming.indexOf("\n");
+    if (newline === -1) return;
+    incoming = incoming.slice(newline + 1);
+    state.skipUntilNewline = false;
+  }
+  state.raw += incoming;
+  if (state.raw.length <= MAX_RAW_CHARS) return;
+  const start = state.raw.length - MAX_RAW_CHARS;
+  if (state.raw[start - 1] === "\n") {
+    state.raw = state.raw.slice(start);
+    return;
+  }
+  const newline = state.raw.indexOf("\n", start);
+  if (newline === -1) {
+    state.raw = "";
+    state.skipUntilNewline = true;
+    return;
+  }
+  state.raw = state.raw.slice(newline + 1);
+}
+
 function appendOutput(record: CommandRecord, chunk: string): void {
+  const secretState = secretRuns.get(record);
+  if (secretState) {
+    trimSecretRaw(secretState, chunk);
+    return;
+  }
   const lines = (record.partial + chunk.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")).split(/\r?\n/);
   record.partial = lines.pop() ?? "";
   if (record.partial.length > 8192) {
@@ -165,7 +291,10 @@ function pruneFinished(): void {
   const finished = [...registry().entries()]
     .filter(([, record]) => !isBackgroundCommandActive(record.snapshot.status))
     .sort(([, a], [, b]) => (a.snapshot.endedAt ?? 0) - (b.snapshot.endedAt ?? 0));
-  for (const [id] of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_RECORDS))) registry().delete(id);
+  for (const [id, record] of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_RECORDS))) {
+    releaseRecordSecrets(record);
+    registry().delete(id);
+  }
 }
 
 export function formatDuration(ms: number): string {
@@ -179,7 +308,10 @@ export function formatDuration(ms: number): string {
 export function readBackgroundCommandOutput(id: string, options: { lines?: number; search?: string } = {}): string[] | undefined {
   const record = registry().get(id);
   if (!record) return undefined;
-  let lines = record.partial ? [...record.lines, record.partial] : [...record.lines];
+  const secretState = secretRuns.get(record);
+  let lines = secretState
+    ? runningSecretLines(secretState)
+    : record.partial ? [...record.lines, record.partial] : [...record.lines];
   if (options.search) {
     const needle = options.search.toLowerCase();
     lines = lines.filter((line) => line.toLowerCase().includes(needle));
@@ -243,22 +375,28 @@ function wake(record: CommandRecord, content: string, delivery: WakeDelivery, ki
     durationMs: Math.max(0, (snapshot.endedAt ?? Date.now()) - snapshot.startedAt),
     endedAt: snapshot.endedAt,
   };
+  const safeContent = scrubRecordText(record, content);
+  // finish 在 wake 前已释放快照；带引用的命令唤醒失败只记录固定无敏感文本的原因。
+  const failureReason = (error: unknown): string =>
+    containsSecretRefs(snapshot.command) ? SECRET_WAKE_FAILURE : error instanceof Error ? error.message : String(error);
   record.wakeChain = record.wakeChain.then(async () => {
     try {
       await wakeSession({
         sessionId: snapshot.sessionId,
         cwd: snapshot.cwd,
         customType: BACKGROUND_COMMAND_MESSAGE_TYPE,
-        content,
+        content: safeContent,
         details,
         delivery,
-        onLateError: (error) => { snapshot.notifyError = error instanceof Error ? error.message : String(error); },
+        onLateError: (error) => {
+          snapshot.notifyError = failureReason(error);
+        },
       });
       snapshot.notifiedAt = Date.now();
       delete snapshot.notifyError;
       persist();
     } catch (error) {
-      snapshot.notifyError = error instanceof Error ? error.message : String(error);
+      snapshot.notifyError = failureReason(error);
       console.warn("[pi-web] background command wake failed", { commandId: snapshot.id, error: snapshot.notifyError });
       persist();
     }
@@ -293,7 +431,10 @@ function checkIn(record: CommandRecord): void {
 function finish(record: CommandRecord, result: { exitCode: number | null } | { error: string }): void {
   const { snapshot } = record;
   if (!isBackgroundCommandActive(snapshot.status)) return;
-  if (record.partial) {
+  const secretState = secretRuns.get(record);
+  if (secretState) {
+    finalizeSecretOutput(record, secretState);
+  } else if (record.partial) {
     appendLine(record, record.partial);
     record.partial = "";
   }
@@ -304,12 +445,13 @@ function finish(record: CommandRecord, result: { exitCode: number | null } | { e
     snapshot.status = "stopped";
   } else if ("error" in result) {
     snapshot.status = "failed";
-    snapshot.error = result.error;
+    snapshot.error = secretState ? scrubWithRuntime(secretState.runtime, result.error) : result.error;
   } else {
     snapshot.exitCode = result.exitCode;
     snapshot.status = result.exitCode === 0 ? "exited" : "failed";
   }
   record.abort = null;
+  releaseRecordSecrets(record);
   pruneFinished();
   persist();
   // The agent stopped it itself and already knows.
@@ -331,6 +473,8 @@ export interface StartBackgroundCommandInput {
   checkInSeconds?: number;
   delivery?: BackgroundCommandDelivery;
   shell?: ProjectShellSettings;
+  /** Supplied by the background-command extension for commands containing sec refs. */
+  secretRuntime?: BackgroundSecretRuntime;
 }
 
 export function startBackgroundCommand(input: StartBackgroundCommandInput): BackgroundCommandSnapshot {
@@ -354,13 +498,46 @@ export function startBackgroundCommand(input: StartBackgroundCommandInput): Back
     throw new Error(`This session already runs ${MAX_RUNNING_PER_SESSION} background commands. Stop one first.`);
   }
   if (running.length >= MAX_RUNNING_TOTAL) throw new Error(`pi-web already runs ${MAX_RUNNING_TOTAL} background commands. Stop some first.`);
+  const secretRuntime = input.secretRuntime;
+  const needsSecret = containsSecretRefs(command);
+  if (needsSecret && !secretRuntime) {
+    throw new Error(
+      "This command contains pi-secret references, but background secret expansion is not available in this session. " +
+      "Refusing to run the literal template; run it with the bash tool instead.",
+    );
+  }
+  let expandedCommand = command;
+  let expandedEnv: Record<string, string> | undefined;
+  if (needsSecret && secretRuntime) {
+    let expansion: ReturnType<BackgroundSecretRuntime["expand"]>;
+    try {
+      expansion = secretRuntime.expand();
+    } catch {
+      throw new Error("pi-secret could not expand this background command; it was not started.");
+    }
+    if (!expansion || typeof expansion !== "object") {
+      throw new Error("pi-secret could not expand this background command; it was not started.");
+    }
+    if ("blocked" in expansion) {
+      const reason = typeof expansion.blocked === "string" ? expansion.blocked : "pi-secret could not expand this background command.";
+      throw new Error(scrubWithRuntime(secretRuntime, reason));
+    }
+    if (typeof expansion.command !== "string" || expansion.env === null || typeof expansion.env !== "object"
+      || Array.isArray(expansion.env) || Object.values(expansion.env).some((value) => typeof value !== "string")) {
+      throw new Error("pi-secret returned an invalid background expansion; the command was not started.");
+    }
+    expandedCommand = expansion.command;
+    expandedEnv = expansion.env;
+  }
+  const rawLabel = input.label?.trim() ? input.label.trim().slice(0, 80) : undefined;
+  const label = rawLabel === undefined ? undefined : secretRuntime ? scrubWithRuntime(secretRuntime, rawLabel) : rawLabel;
 
   const snapshot: BackgroundCommandSnapshot = {
     id: randomBytes(4).toString("hex"),
     sessionId: input.sessionId,
     cwd: input.cwd,
     command,
-    ...(input.label?.trim() ? { label: input.label.trim().slice(0, 80) } : {}),
+    ...(label ? { label } : {}),
     status: "running",
     startedAt: Date.now(),
     delivery,
@@ -369,19 +546,30 @@ export function startBackgroundCommand(input: StartBackgroundCommandInput): Back
   };
   const abort = new AbortController();
   const record = emptyRecord(snapshot, abort);
+  if (secretRuntime) {
+    secretRuns.set(record, { runtime: secretRuntime, raw: "", skipUntilNewline: false });
+  }
   registry().set(snapshot.id, record);
   persist();
 
   const prefix = input.shell?.getShellCommandPrefix();
   const operations = createProjectCommandBashOperations({ shellPath: input.shell?.getShellPath() });
   const decoder = new TextDecoder();
-  operations.exec(prefix ? `${prefix}\n${command}` : command, input.cwd, {
-    onData: (data) => appendOutput(record, decoder.decode(data, { stream: true })),
-    signal: abort.signal,
-  }).then(
-    (result) => finish(record, { exitCode: result.exitCode }),
-    (error: unknown) => finish(record, { error: error instanceof Error ? error.message : String(error) }),
-  );
+  try {
+    const execution = operations.exec(prefix ? `${prefix}\n${expandedCommand}` : expandedCommand, input.cwd, {
+      onData: (data) => appendOutput(record, decoder.decode(data, { stream: true })),
+      signal: abort.signal,
+      ...(expandedEnv ? { env: { ...process.env, ...expandedEnv } } : {}),
+    });
+    expandedEnv = undefined;
+    execution.then(
+      (result) => finish(record, { exitCode: result.exitCode }),
+      (error: unknown) => finish(record, { error: error instanceof Error ? error.message : String(error) }),
+    );
+  } catch (error) {
+    expandedEnv = undefined;
+    finish(record, { error: error instanceof Error ? error.message : String(error) });
+  }
   if (checkInSeconds) {
     record.checkInTimer = setInterval(() => checkIn(record), checkInSeconds * 1000);
     record.checkInTimer.unref?.();
@@ -430,6 +618,7 @@ export function stopBackgroundCommandsForSession(sessionId: string): number {
 export function dismissBackgroundCommand(id: string): boolean {
   const record = registry().get(id);
   if (!record || isBackgroundCommandActive(record.snapshot.status)) return false;
+  releaseRecordSecrets(record);
   registry().delete(id);
   persist();
   return true;

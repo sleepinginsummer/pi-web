@@ -9,11 +9,65 @@ import {
   readBackgroundCommandOutput,
   startBackgroundCommand,
   stopBackgroundCommand,
+  containsSecretRefs,
+  type BackgroundSecretRuntime,
 } from "./background-commands";
 import type { ProjectShellSettings } from "./project-command-env";
 
 export const HOST_BACKGROUND_COMMAND_EXTENSION_NAME = "pi-web-background-commands";
 export const BACKGROUND_COMMAND_TOOL_NAMES = ["bash_background", "bash_background_output", "bash_background_stop"] as const;
+
+/**
+ * Per-session pi.events protocol shared with pi-secret-vault's consumer module.
+ * The capability query carries only a session id and a synchronous accept
+ * callback (no vault data); the runtime request carries the command template
+ * (refs intact) and receives non-serializable closures from the vault.
+ */
+export const BACKGROUND_SECRET_CAPABILITY_EVENT = "pi-secret:background-capability-v1";
+export const BACKGROUND_SECRET_RUNTIME_EVENT = "pi-secret:background-runtime-v1";
+const SECRET_PROTOCOL_VERSION = 1;
+
+interface EventBusLike {
+  emit?: (channel: string, data: unknown) => void;
+  on?: (channel: string, handler: (data: unknown) => void) => unknown;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function eventBusOf(pi: unknown): EventBusLike | undefined {
+  const candidate = (pi as { events?: unknown } | undefined)?.events;
+  return candidate && typeof candidate === "object" ? candidate as EventBusLike : undefined;
+}
+
+function isSecretRuntime(value: unknown): value is BackgroundSecretRuntime {
+  return isRecord(value) && typeof value.expand === "function" && typeof value.scrub === "function";
+}
+
+function requestSecretRuntime(
+  events: EventBusLike | undefined,
+  sessionId: string,
+  command: string,
+): BackgroundSecretRuntime | undefined {
+  if (!events || typeof events.emit !== "function" || !sessionId) return undefined;
+  let runtime: BackgroundSecretRuntime | undefined;
+  let accepted = false;
+  try {
+    events.emit(BACKGROUND_SECRET_RUNTIME_EVENT, {
+      sessionId,
+      command,
+      accept(candidate: unknown): void {
+        if (accepted || !isSecretRuntime(candidate)) return;
+        accepted = true;
+        runtime = candidate;
+      },
+    });
+  } catch {
+    return undefined;
+  }
+  return runtime;
+}
 
 /** Running a command is a shell capability: it follows the session's bash tool, like server_start. */
 const SHELL_TOOL_NAMES = ["bash", "powershell"];
@@ -37,6 +91,35 @@ export function createBackgroundCommandExtension(options: {
     factory: (pi) => {
       // Off in Settings › General: no tools and no prompt text. A reload applies a change.
       if (!options.isEnabled()) return;
+      const events = eventBusOf(pi);
+      let knownSessionId: string | undefined;
+      if (typeof pi.on === "function") {
+        pi.on("session_start", (_event, ctx) => {
+          try {
+            const id = ctx?.sessionManager?.getSessionId?.();
+            if (typeof id === "string" && id.length > 0) knownSessionId = id;
+          } catch {
+            // A host without a readable session id can still answer capability queries
+            // on its per-session event bus.
+          }
+        });
+      }
+      if (events && typeof events.on === "function") {
+        try {
+          events.on(BACKGROUND_SECRET_CAPABILITY_EVENT, (data: unknown) => {
+            try {
+              if (!isRecord(data)) return;
+              if (typeof data.sessionId !== "string" || typeof data.accept !== "function") return;
+              if (knownSessionId !== undefined && data.sessionId !== knownSessionId) return;
+              data.accept({ version: SECRET_PROTOCOL_VERSION });
+            } catch {
+              // Malformed queries are ignored; the vault sees no response and fails closed.
+            }
+          });
+        } catch {
+          // No event bus support: refs in background commands are rejected at execute.
+        }
+      }
       const shellActive = () => pi.getActiveTools().some((name) => SHELL_TOOL_NAMES.includes(name));
       const unavailable = () => !options.isEnabled()
         ? text("Background commands are turned off in pi-web Settings › General.", true)
@@ -80,6 +163,18 @@ To be woken when a line appears instead of when a process exits, run a second co
           const blocked = unavailable();
           if (blocked) return blocked;
           try {
+            let secretRuntime: BackgroundSecretRuntime | undefined;
+            if (containsSecretRefs(params.command)) {
+              const sessionId = ctx.sessionManager.getSessionId();
+              if (typeof sessionId === "string" && sessionId.length > 0) knownSessionId = sessionId;
+              secretRuntime = requestSecretRuntime(events, sessionId, params.command);
+              if (!secretRuntime) {
+                return text(
+                  "pi-secret: this command contains {{sec:…}} references, but this session's pi-secret extension did not provide background expansion (it may be disabled, old, or not loaded). Refusing to run the literal template; run the command with the bash tool instead.",
+                  true,
+                );
+              }
+            }
             const command = startBackgroundCommand({
               sessionId: ctx.sessionManager.getSessionId(),
               cwd: options.cwd,
@@ -88,6 +183,7 @@ To be woken when a line appears instead of when a process exits, run a second co
               checkInSeconds: params.check_in_seconds,
               delivery: params.delivery,
               shell: options.shell,
+              ...(secretRuntime ? { secretRuntime } : {}),
             });
             return text(`Started in the background: [${command.id}]${command.label ? ` "${command.label}"` : ""}. You will be woken when it exits${command.checkInSeconds ? ` and every ${command.checkInSeconds}s while it runs` : ""}. Do not wait or poll for it.`);
           } catch (error) {
