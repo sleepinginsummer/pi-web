@@ -63,7 +63,9 @@ export async function checkChatAppearance(page) {
       const input = document.querySelector(".chat-input-textarea");
       if (!(input instanceof HTMLTextAreaElement)) return false;
       const appliedHeight = Number.parseFloat(input.style.height);
-      return Number.isFinite(appliedHeight) && Math.abs(appliedHeight - Math.min(input.scrollHeight, 200)) < 1;
+      const cap = Math.max(200, window.visualViewport.height * 0.3);
+      return Math.abs(Number.parseFloat(getComputedStyle(input).maxHeight) - cap) < 1
+        && Math.abs(appliedHeight - Math.min(input.scrollHeight, cap)) < 1;
     });
     return textarea.evaluate((el) => el.clientHeight);
   };

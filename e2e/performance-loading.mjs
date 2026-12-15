@@ -227,8 +227,22 @@ try {
   const captureScriptBody = (response) => {
     // 重定向及 304 没有正文，保留已有快照，仅统计最终脚本响应。
     if (response.status() >= 300 && response.status() < 400) return;
-    if (response.request().resourceType() === "script") scriptBodies.set(response.url(), response.text().catch((error) => {
-      errors.push("读取脚本响应失败：" + error.message);
+    if (response.request().resourceType() !== "script") return;
+    const url = new URL(response.url());
+    // Chrome 偶尔在脚本加载成功后就释放响应体。只允许从同源生产静态目录
+    // 按原 URL 补读内容带版本的文件，浏览器请求失败和动态脚本读取失败仍报错。
+    const body = response.text().catch(async (error) => {
+      if (mode !== "start" || response.status() !== 200 || url.origin !== base
+        || !url.pathname.startsWith("/_next/static/chunks/") || !error.message.includes("Network.getResponseBody")) {
+        throw error;
+      }
+      console.warn("Chrome 未保留脚本响应，按构建 URL 补读", url.pathname);
+      const asset = await fetch(url, { redirect: "error" });
+      assert.equal(asset.status, 200, url.pathname);
+      return asset.text();
+    });
+    scriptBodies.set(response.url(), body.catch((error) => {
+      errors.push(`读取脚本响应失败（${url.pathname}）：${error.message}`);
       return "";
     }));
   };

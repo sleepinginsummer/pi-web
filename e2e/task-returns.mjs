@@ -84,6 +84,7 @@ export async function checkTaskReturns(page, { base, sessionId, artifacts }) {
     assert.ok(box.left >= 0 && box.right <= width + 1 && box.scroll <= box.client + 1, `任务条不得超出 ${width}px 视口`);
   }
   await summary.click();
+  await page.locator('.task-return-run-summary[aria-expanded="false"]').waitFor();
   assert.equal(await page.locator(".task-return-row").count(), 1);
   await page.screenshot({ path: join(artifacts, `task-returns-${width}.png`) });
   console.log(`PASS: task returns, trailing reply outside the fold, timestamps and usage footer (${width}px)`);
