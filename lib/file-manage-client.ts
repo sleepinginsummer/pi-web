@@ -52,3 +52,31 @@ export function readFileEntryMention(dataTransfer: DragSource): string | null {
     return null;
   }
 }
+
+export type SaveTextFileResult =
+  | { ok: true; sha256: string }
+  | { ok: false; conflict: true }
+  | { ok: false; conflict: false; error: string };
+
+/**
+ * 文件查看器的保存（`?type=write`，ADR 0009）：`base` 是编辑器起始文件字节的哈希。
+ * 返回冲突表示文件在磁盘上已变化，服务端没有写入任何内容。
+ */
+export async function saveTextFile(filePath: string, text: string, base: string): Promise<SaveTextFileResult> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/files/${encodeFilePathForApi(filePath)}?type=write`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, base }),
+    });
+  } catch (error) {
+    return { ok: false, conflict: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  const data = await res.json().catch(() => ({})) as { sha256?: string; error?: string };
+  if (res.status === 409) return { ok: false, conflict: true };
+  if (!res.ok || typeof data.sha256 !== "string") {
+    return { ok: false, conflict: false, error: data.error ?? `Request failed (HTTP ${res.status})` };
+  }
+  return { ok: true, sha256: data.sha256 };
+}

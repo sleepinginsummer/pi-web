@@ -1,7 +1,7 @@
 import { execFile } from "child_process";
 import { existsSync, mkdirSync, readFileSync, realpath, realpathSync } from "fs";
 import { access, lstat } from "fs/promises";
-import { basename, dirname, join, resolve } from "path";
+import { basename, dirname, join, normalize, resolve } from "path";
 import { promisify } from "util";
 import { getUpstreamDisplayBranch } from "./git-remote-display";
 import { allowFileRoot } from "./allowed-roots";
@@ -170,6 +170,14 @@ function checkInferredRepo(repoRoot: string): Promise<string | null> {
   return task;
 }
 
+// 仓库的工作树目录为仓库路径拼接此后缀；removedWorktreeRepo() 会把它剥回去。
+const DEFAULT_WORKTREE_BASE_SUFFIX = "-worktrees";
+
+/** 读取 PI_WEB_WORKTREE_BASE_SUFFIX；空白值回退到默认后缀。 */
+function worktreeBaseSuffix(): string {
+  return process.env.PI_WEB_WORKTREE_BASE_SUFFIX?.trim() || DEFAULT_WORKTREE_BASE_SUFFIX;
+}
+
 async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | null> {
   const repoRoot = removedWorktreeRepo(cwd);
   const projectRoot = repoRoot && await checkInferredRepo(repoRoot);
@@ -177,23 +185,24 @@ async function inferRemovedWorktreeAsync(cwd: string): Promise<ProjectInfo | nul
 }
 
 function removedWorktreeRepo(cwd: string): string | null {
+  // 与 resolveWorktreeBaseDir() 拼出的目录一致：使用平台分隔符（Windows 上 `/wt` 是 `\wt`）且不带尾分隔符。
+  const suffix = normalize(worktreeBaseSuffix()).replace(/[\\/]+$/, "");
   const parent = dirname(cwd);
-  return parent.endsWith("-worktrees") ? parent.slice(0, -"-worktrees".length) || null : null;
+  if (!suffix || !parent.endsWith(suffix)) return null;
+  return parent.slice(0, -suffix.length) || null;
 }
 
 /**
- * addWorktree() places worktrees in `<repoRoot>-worktrees/<dir>`. When such a
- * directory no longer exists (worktree removed), group its sessions back
- * under the main repo instead of letting them dangle as a phantom project.
- * The dir name is the sanitized branch name — close enough for display.
+ * addWorktree() 把工作树放在 `<repoRoot><后缀>/<dir>`（默认后缀 `-worktrees`）。
+ * 该目录不存在（工作树已删除）时，把会话重新归到主仓库下，而不是悬空成幽灵项目。
+ * 目录名是清理后的分支名——用于展示已经足够。
  *
- * Inference is by that naming convention and a sibling that is a repository
- * (`<repoRoot>/.git`, or a bare clone), never by `git worktree list`: `git worktree remove`
- * deletes the directory *and* its admin entry, so nothing survives to ask. It names one
- * folder and nothing else — the parent of the cwd with a `-worktrees` suffix stripped.
- * `/api/models`, which answers *for* such a cwd, takes the repo as just another cwd and
- * re-checks it against the allowed roots itself. `resolveProject()` asks the same
- * question without blocking (`inferRemovedWorktreeAsync()`).
+ * 推断只依赖这个命名约定和一个同级仓库（`<repoRoot>/.git` 或裸仓库），
+ * 从不依赖 `git worktree list`：`git worktree remove` 会同时删掉目录和管理项，
+ * 没有东西留下来可查。它只认一个目录：cwd 的父目录去掉
+ * `PI_WEB_WORKTREE_BASE_SUFFIX`（默认 `-worktrees`）后缀。
+ * `/api/models` 为这种 cwd 回答时把仓库当作另一个 cwd，并自行重新核对允许根。
+ * `resolveProject()` 以非阻塞方式询问同一问题（`inferRemovedWorktreeAsync()`）。
  */
 export function inferRemovedWorktree(cwd: string): ProjectInfo | null {
   const repoRoot = removedWorktreeRepo(cwd);
@@ -413,6 +422,31 @@ export function findCurrentWorktreePath(worktrees: readonly WorktreeInfo[], cwd:
   return findWorktreeByPath(worktrees, realPathOrSelf(cwd))?.path ?? null;
 }
 
+/**
+ * 判断 `cwd` 是仓库根（主检出、裸仓库或 `.bare` 布局的项目根）还是链接工作树的
+ * 顶层目录，而不是仓库内的子目录。`cwd` 不在 Git 仓库内（或被 Git 拒绝）时返回 `null`。
+ */
+export async function isWorktreeRoot(cwd: string): Promise<boolean | null> {
+  let repoRoot: string;
+  try {
+    repoRoot = await getRepoRoot(cwd);
+  } catch {
+    return null;
+  }
+  const realCwd = await realPathOrSelfAsync(cwd);
+  if (samePath(repoRoot, realCwd)) return true;
+  try {
+    return findCurrentWorktreePath(await listWorktrees(cwd), realCwd) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** 仓库链接工作树的父目录。 */
+export function resolveWorktreeBaseDir(repoRoot: string): string {
+  return resolve(`${resolve(repoRoot)}${worktreeBaseSuffix()}`);
+}
+
 export function listWorktrees(cwd: string): Promise<WorktreeInfo[]> {
   const cache = getWorktreeListCache();
   const cached = cache.get(cwd);
@@ -463,7 +497,7 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
   // Missing entries too: a deleted folder's entry still holds the branch.
   const holder = (await listRegisteredWorktrees(repoRoot)).find((worktree) => worktree.branch === trimmed);
   if (holder) throw new WorktreeBranchInUseError(trimmed, holder.path, holder.missing);
-  const baseDir = `${resolve(repoRoot)}-worktrees`;
+  const baseDir = resolveWorktreeBaseDir(repoRoot);
   const worktreePath = join(baseDir, dirName);
   if (existsSync(worktreePath)) {
     throw new Error(`Directory already exists: ${worktreePath}`);

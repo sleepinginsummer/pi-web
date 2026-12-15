@@ -19,7 +19,7 @@ import {
 } from "@/lib/file-types";
 import { encodeFilePathForApi, getFileApiUrl, getFileDirectory, getFileName, getRelativeFilePath } from "@/lib/file-paths";
 import { resolveLocalFileHref, resolveLocalFileLink, shouldOpenLocalFileInApp, type FileLineRange, type FileLinkTarget } from "@/lib/file-links";
-import { parseFrontmatter } from "@/lib/frontmatter";
+import { splitMarkdownMetadata } from "@/lib/frontmatter";
 import { isExternalMarkdownHref, jumpToMarkdownFragment, markdownAppUrlTransform, markdownPreviewRehypePlugins, markdownPreviewRemarkPlugins, markdownUrlTransform, normalizeDisplayMath } from "@/lib/markdown";
 import { useMarkdownMath } from "@/hooks/useMarkdownMath";
 import { useMarkdownHtml } from "@/hooks/useMarkdownHtml";
@@ -29,6 +29,8 @@ import { isPlantUmlLang } from "@/lib/plantuml";
 import { DelimitedTable } from "./DelimitedTable";
 import { isDelimitedTablePath } from "@/lib/delimited-table";
 import { FrontmatterCard } from "./FrontmatterCard";
+import { FileTextEditor } from "./FileTextEditor";
+import "./FileViewer.editor.css";
 import { RevealFileButton } from "./RevealFileButton";
 import { CopyPathIcon, MentionIcon } from "./SidebarIcons";
 import { diffGapLabel, parseUnifiedPatch, unifiedDiffLines, type SplitDiffCell, type SplitDiffCellType, type SplitDiffGap, type SplitDiffRow, type UnifiedDiffLine } from "@/lib/patch";
@@ -42,6 +44,20 @@ import {
   type FileViewerDisplayMode as DisplayMode,
   type FileViewerState,
 } from "@/lib/file-viewer-state";
+import {
+  endFileDraft,
+  fileDraftAfterSave,
+  getFileDraft,
+  getFileDraftRevision,
+  isFileDraftDirty,
+  markFileDraftConflict,
+  rebaseFileDraft,
+  startFileDraft,
+  useFileDraft,
+} from "@/lib/file-drafts";
+import { saveTextFile } from "@/lib/file-manage-client";
+import type { TextEditBlockReason, TextEditInfo } from "@/lib/text-edit";
+import { editableText } from "@/lib/text-editor";
 
 export type { FileViewerState } from "@/lib/file-viewer-state";
 
@@ -72,7 +88,16 @@ interface FileData {
   truncated: boolean;
   // A NUL in the first bytes (lib/text-preview.ts): no text view, only the download.
   binary?: boolean;
+  // 完整文本首块携带的是否可编辑信息（ADR 0009）。
+  edit?: TextEditInfo;
 }
+
+const NOT_EDITABLE_KEYS: Record<TextEditBlockReason, string> = {
+  size: "files.notEditableSize",
+  encoding: "files.notEditableEncoding",
+  lineEndings: "files.notEditableLineEndings",
+  access: "files.notEditableAccess",
+};
 
 const SOURCE_HIGHLIGHT_MAX_LINES = 1_000;
 const DISPLAY_MODE_LABELS: Record<DisplayMode, string> = {
@@ -1409,6 +1434,126 @@ function TextFileViewer({
 
   const { watching, bust } = useFileWatch({ filePath, sourceSessionId, enabled: watchEnabled });
 
+  // 原地编辑（ADR 0009）。草稿保存在页面级 store 中，因此组件重新挂载
+  // （切换标签、切换工作区后返回）仍能找回。
+  const draft = useFileDraft(filePath);
+  const editing = draft !== undefined;
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [draftCopied, setDraftCopied] = useState(false);
+  const [focusEditor, setFocusEditor] = useState(false);
+
+  useEffect(() => {
+    setSaveError(null);
+    setDraftCopied(false);
+    setFocusEditor(false);
+  }, [filePath]);
+
+  const startEditing = useCallback(() => {
+    if (!data?.edit?.editable) return;
+    setSaveError(null);
+    setFocusEditor(true);
+    startFileDraft(filePath, {
+      text: editableText(data.content),
+      base: data.edit.sha256,
+      returnMode: displayMode,
+    });
+  }, [data, displayMode, filePath]);
+
+  const finishEditing = useCallback(() => {
+    const current = getFileDraft(filePath);
+    endFileDraft(filePath);
+    setSaveError(null);
+    setDraftCopied(false);
+    setFocusEditor(false);
+    if (current) updateDisplayMode(current.returnMode);
+  }, [filePath, updateDisplayMode]);
+
+  const confirmDiscard = useCallback(() => {
+    return !isFileDraftDirty(getFileDraft(filePath))
+      || window.confirm(t("files.discardEdit", { file: getFileName(filePath) }));
+  }, [filePath, t]);
+
+  const cancelEditing = useCallback(() => {
+    if (confirmDiscard()) finishEditing();
+  }, [confirmDiscard, finishEditing]);
+
+  const saveDraft = useCallback(async () => {
+    const current = getFileDraft(filePath);
+    if (!current || savingRef.current) return;
+    // 内容没改：Save 实际只是结束编辑，不写盘。
+    if (!isFileDraftDirty(current) && !current.conflict) {
+      finishEditing();
+      return;
+    }
+    const { text, base, revision } = current;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const result = await saveTextFile(filePath, text, base);
+      // 保存响应只属于发送它的那个草稿，按 revision 查找：期间取消并重新开始
+      // 的同路径新草稿不能被触碰；期间文件被重命名时草稿和标签已移到新路径，
+      // 响应仍要 settle 那里的草稿。
+      if (!result.ok) {
+        if (result.conflict) markFileDraftConflict(revision);
+        else if (getFileDraftRevision(filePath, revision)) setSaveError(result.error);
+        return;
+      }
+      const after = fileDraftAfterSave(revision, text);
+      const moved = after.kind !== "gone" && after.filePath !== filePath;
+      if (after.kind === "done") {
+        if (moved) endFileDraft(after.filePath);
+        else finishEditing();
+      }
+      // 保存后直接重读让视图显示最新内容，即使没有 watch；git diff 交给 watch 的
+      // change 事件再读（与 agent 写入后的路径一致）。重命名后的新查看器会自行读取。
+      if (!moved) await fetchContent(filePath);
+      // 保存期间继续输入：从已保存文本继续，重新读取之后再 rebase，
+      // 让新内容与新 base 一起落地。
+      if (after.kind === "typed") rebaseFileDraft(revision, text, result.sha256);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }, [fetchContent, filePath, finishEditing]);
+
+  // 回到磁盘上的文件并丢弃草稿（先询问）。
+  const reloadDraft = useCallback(async () => {
+    if (!confirmDiscard()) return;
+    const confirmed = getFileDraft(filePath);
+    if (!confirmed) return;
+    const { revision, text } = confirmed;
+    const fresh = await fetchContent(filePath);
+    // 只替换用户同意丢弃且此后未再输入的那个草稿：读取期间继续输入、
+    // 读取失败、或被更新的 watch 读取取代（null）都保留草稿，可再次点击重新载入。
+    const current = getFileDraftRevision(filePath, revision);
+    if (!fresh || !current || current.text !== text) return;
+    setSaveError(null);
+    if (fresh.edit?.editable) {
+      startFileDraft(filePath, {
+        text: editableText(fresh.content),
+        base: fresh.edit.sha256,
+        returnMode: current.returnMode,
+      });
+    } else {
+      finishEditing();
+    }
+  }, [confirmDiscard, fetchContent, filePath, finishEditing]);
+
+  const copyDraft = useCallback(() => {
+    const current = getFileDraft(filePath);
+    if (!current) return;
+    copyText(current.text).then(() => setDraftCopied(true), () => setDraftCopied(false));
+  }, [filePath]);
+
+  // 磁盘文件已不再是草稿起始时的那个：最近一次保存回报冲突，或 watch 带来新的读取。
+  const changedOnDisk = editing && (
+    draft.conflict
+    || (data?.edit !== undefined && (!data.edit.editable || data.edit.sha256 !== draft.base))
+  );
+
   // 文件版本变化时重新读取内容与 diff；重连但版本未变时保留 iframe 的预览状态。
   // HTML 预览用同一个版本号刷新 iframe，不再需要单独的 revision 状态。
   const loadedBustRef = useRef(bust);
@@ -1462,16 +1607,16 @@ function TextFileViewer({
     }
   }, [requestedInitialDisplayMode, hasGitDiff, updateDisplayMode]);
 
-  const markdownPreview = useMemo(
-    () => (data?.language === "markdown" ? normalizeDisplayMath(data.content) : ""),
+  const frontmatter = useMemo(
+    () => (data?.language === "markdown" ? splitMarkdownMetadata(data.content) : null),
     [data],
+  );
+  const markdownPreview = useMemo(
+    () => (frontmatter ? normalizeDisplayMath(frontmatter.body) : ""),
+    [frontmatter],
   );
   useMarkdownMath(markdownPreview);
   useMarkdownHtml(markdownPreview);
-  const frontmatter = useMemo(
-    () => (data?.language === "markdown" ? parseFrontmatter(data.content) : null),
-    [data],
-  );
 
   const viewerContent = data?.content ?? "";
   const sourceLines = useMemo(() => viewerContent.split("\n"), [viewerContent]);
@@ -1723,7 +1868,7 @@ function TextFileViewer({
     );
   }
 
-  if (error && !isDeletedDiff) {
+  if (error && !isDeletedDiff && !editing) {
     return (
       <div style={{ height: "100%", display: "flex", flexDirection: "column", background: "var(--bg)" }}>
         <div style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 6, padding: "5px 12px", borderBottom: "1px solid var(--border)" }}>
@@ -1737,7 +1882,7 @@ function TextFileViewer({
     );
   }
 
-  if (!data && !isDeletedDiff) return null;
+  if (!data && !isDeletedDiff && !editing) return null;
 
   const content = viewerContent;
   const lines = sourceLines;
@@ -1750,9 +1895,12 @@ function TextFileViewer({
       ];
   const metadata = isDeletedDiff
     ? t("files.deleted")
-    : isBinary
-      ? `${t("files.binary")} · ${formatSize(data!.size)}`
-      : `${language} · ${lines.length} lines · ${formatSize(data!.size)}`;
+    : !data
+      ? language
+      : isBinary
+        ? `${t("files.binary")} · ${formatSize(data.size)}`
+        : `${language} · ${lines.length} lines · ${formatSize(data.size)}`;
+  const draftDirty = isFileDraftDirty(draft);
 
   return (
     <div className="file-viewer-shell" style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden", position: "relative" }}>
@@ -1788,7 +1936,34 @@ function TextFileViewer({
         )}
 
         <div className="file-viewer-controls">
-          {displayModes.length > 1 && (
+          {editing && (
+            <div className="file-viewer-mode-switch">
+              <button
+                type="button"
+                onClick={cancelEditing}
+                className="file-viewer-mode-button"
+                style={{ background: "transparent", color: "var(--text-muted)" }}
+              >
+                {t("files.cancelEdit")}
+              </button>
+              {/* 对磁盘上已变化的文件保存一定会被拒绝：出路是提示条里的重新载入或复制文本。 */}
+              <button
+                type="button"
+                onClick={() => void saveDraft()}
+                disabled={saving || changedOnDisk}
+                title={changedOnDisk ? t("files.changedOnDisk") : undefined}
+                className="file-viewer-mode-button"
+                style={{
+                  background: draftDirty && !changedOnDisk ? "var(--accent)" : "transparent",
+                  color: changedOnDisk ? "var(--text-dim)" : draftDirty ? "var(--accent-contrast)" : "var(--text-muted)",
+                  cursor: changedOnDisk ? "not-allowed" : undefined,
+                }}
+              >
+                {saving ? t("files.saving") : t("files.save")}
+              </button>
+            </div>
+          )}
+          {displayModes.length > 1 && !editing && (
             <div className="file-viewer-mode-switch" aria-label={t("i18n.fileViewMode")}>
               {displayModes.map((mode) => {
                 const active = effectiveDisplayMode === mode;
@@ -1813,7 +1988,22 @@ function TextFileViewer({
           )}
 
           <div className="file-viewer-actions">
-            {(onAtMention || onMentionLines) && (
+            {!editing && !isBinary && !isDeletedDiff && data?.edit && (
+              <button
+                type="button"
+                onClick={startEditing}
+                aria-disabled={!data.edit.editable}
+                title={data.edit.editable ? t("files.edit") : t(NOT_EDITABLE_KEYS[data.edit.reason])}
+                aria-label={t("files.edit")}
+                className="file-viewer-icon-button"
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
+              </button>
+            )}
+            {(onAtMention || onMentionLines) && !editing && (
               <button
                 type="button"
                 onPointerDown={(event) => event.preventDefault()}
@@ -1840,7 +2030,7 @@ function TextFileViewer({
               </button>
             )}
             {/* A split diff always wraps (see SplitDiffView): no wrap choice to offer there. */}
-            {(effectiveDisplayMode === "source" || (effectiveDisplayMode === "diff" && diffLayout === "stacked")) && !isBinary && (
+            {(editing || effectiveDisplayMode === "source" || (effectiveDisplayMode === "diff" && diffLayout === "stacked")) && !isBinary && (
               <>
                 <button
                   type="button"
@@ -1865,13 +2055,13 @@ function TextFileViewer({
             )}
           </div>
 
-          {!isDeletedDiff && <CopyIconButton text={content} label={t("i18n.copyFileContent")} icon={COPY_CONTENT_ICON} />}
+          {!isDeletedDiff && <CopyIconButton text={draft ? draft.text : content} label={t("i18n.copyFileContent")} icon={COPY_CONTENT_ICON} />}
           <CopyPathButton filePath={filePath} />
           {!isDeletedDiff && <FileViewerFileActions filePath={filePath} sourceSessionId={sourceSessionId} />}
         </div>
       </div>
 
-      {data?.truncated && (
+      {!editing && data?.truncated && (
         <div
           className="file-viewer-load-more"
           style={{
@@ -1909,9 +2099,37 @@ function TextFileViewer({
           viewerStateRef.current.scrollTop = event.currentTarget.scrollTop;
           viewerStateRef.current.scrollLeft = event.currentTarget.scrollLeft;
         }}
-        style={{ flex: 1, overflow: "auto", background: "var(--bg)", paddingBottom: data?.truncated ? 48 : undefined }}
+        style={editing
+          ? { flex: 1, minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden", background: "var(--bg)" }
+          : { flex: 1, overflow: "auto", background: "var(--bg)", paddingBottom: data?.truncated ? 48 : undefined }}
       >
-        {effectiveDisplayMode === "diff" && hasGitDiff ? (
+        {editing ? (
+          <>
+            {(changedOnDisk || saveError) && (
+              <div className="file-editor-notice" role="status">
+                <span>{changedOnDisk ? t("files.changedOnDisk") : t("files.saveFailed", { error: saveError ?? "" })}</span>
+                {changedOnDisk && (
+                  <div className="file-viewer-mode-switch">
+                    <button type="button" className="file-viewer-mode-button" onClick={() => void reloadDraft()}>
+                      {t("files.reloadFromDisk")}
+                    </button>
+                    <button type="button" className="file-viewer-mode-button" onClick={copyDraft}>
+                      {draftCopied ? t("files.copied") : t("files.copyText")}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            <FileTextEditor
+              filePath={filePath}
+              draft={draft}
+              label={getFileName(filePath)}
+              wrapLines={wrapLines}
+              focusOnMount={focusEditor}
+              onSave={() => { if (!changedOnDisk) void saveDraft(); }}
+            />
+          </>
+        ) : effectiveDisplayMode === "diff" && hasGitDiff ? (
           <MemoizedDiffView
             patch={gitDiff.patch!}
             wrapLines={wrapLines}

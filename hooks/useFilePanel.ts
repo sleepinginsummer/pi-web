@@ -8,8 +8,10 @@ import {
   type OpenFileOptions,
 } from "@/lib/file-panel-model";
 import type { FileViewerState } from "@/lib/file-viewer-state";
+import { dropFileDrafts, moveFileDrafts } from "@/lib/file-drafts";
 import {
   dropDeletedFileTabs,
+  movedFilePath,
   openFileTab as openFileTabState,
   retargetFileTabId,
   retargetFileTabs,
@@ -102,6 +104,8 @@ export function useFilePanel({ isMobile, onMobileOpen }: { isMobile: boolean; on
   }, []);
 
   const retargetEntry = useCallback((from: string, to: string) => {
+    // 资源管理器移动/重命名条目时，未保存草稿随路径一起迁移。
+    moveFileDrafts((filePath) => movedFilePath(filePath, from, to));
     setState((current) => ({
       ...current,
       tabs: retargetFileTabs(current.tabs as Parameters<typeof retargetFileTabs>[0], from, to) as ViewerTab[],
@@ -117,6 +121,8 @@ export function useFilePanel({ isMobile, onMobileOpen }: { isMobile: boolean; on
   }, []);
 
   const dropEntry = useCallback((deleted: string, hasOtherTabs: boolean) => {
+    // 资源管理器删除条目时，对应（含其下）的草稿一并丢弃。
+    dropFileDrafts((filePath) => movedFilePath(filePath, deleted, deleted) !== null);
     setState((current) => {
       const remaining = dropDeletedFileTabs(current.tabs as Parameters<typeof dropDeletedFileTabs>[0], deleted) as ViewerTab[];
       if (remaining === current.tabs) return current;

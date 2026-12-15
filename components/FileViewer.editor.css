@@ -1,0 +1,69 @@
+/* 文件查看器的原地编辑器（ADR 0009）：源码视图字体下的普通 textarea。 */
+.file-text-editor {
+  display: block;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  margin: 0;
+  padding: 6px 12px 24px;
+  box-sizing: border-box;
+  border: 0;
+  outline: none;
+  resize: none;
+  overflow: auto;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-weight: var(--font-mono-weight);
+  font-size: 13px;
+  line-height: 1.6;
+  tab-size: 4;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.file-text-editor.is-wrapped {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* iOS 聚焦 16px 以下的输入框会放大页面。 */
+@media (pointer: coarse) {
+  .file-text-editor {
+    font-size: 16px;
+  }
+}
+
+.file-editor-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--warning);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.file-editor-notice .file-viewer-mode-switch {
+  margin-left: auto;
+}
+
+.file-editor-notice .file-viewer-mode-button {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+/* 编辑按钮不可用（文件不可编辑原因见 title）时保留禁用态外观。 */
+.file-viewer-shell .file-viewer-icon-button[aria-disabled="true"] {
+  color: var(--text-dim);
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.file-viewer-shell .file-viewer-icon-button[aria-disabled="true"]:hover {
+  background: transparent !important;
+  color: var(--text-dim);
+}

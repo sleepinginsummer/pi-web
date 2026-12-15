@@ -373,6 +373,12 @@ button {
   font: inherit;
 }
 
+/* 仅在双指放大时解开页面滚动锁，允许 Safari 平移可视区域。 */
+html[data-zoomed],
+html[data-zoomed] body {
+  overflow: visible;
+  overscroll-behavior: auto;
+}
 body {
   height: 100vh;
   height: 100dvh;
@@ -870,6 +876,39 @@ html[data-keyboard-open] .terminal-extra-keys {
   background: var(--terminal-hover-bg);
 }
 
+.terminal-extra-keys.has-paste {
+  grid-template-columns: repeat(7, minmax(0, 1fr)) minmax(0, 1.3fr);
+}
+
+.terminal-extra-keys .terminal-extra-keys-paste {
+  grid-column: 8;
+  grid-row: 1 / span 2;
+  border-left: 1px solid var(--terminal-border);
+}
+
+/* WebKit 只为可选择且不透明的文本框显示粘贴菜单，单独隐藏文字和光标。 */
+.terminal-xterm .xterm.touch-paste .xterm-helper-textarea {
+  opacity: 1;
+  background: transparent;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: transparent;
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+
+/* 长按期间覆盖 xterm 给输入框写入的行内位置。 */
+.terminal-xterm .xterm.touch-paste.touch-paste-held .xterm-helper-textarea {
+  left: var(--touch-paste-x) !important;
+  top: var(--touch-paste-y) !important;
+  width: 44px !important;
+  height: 44px !important;
+  z-index: 20 !important;
+}
 .terminal-extra-keys .is-rotated {
   display: inline-block;
   transform: rotate(90deg);

@@ -10,9 +10,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { checkFilePanel, filePanelFixture } from "./file-panel.mjs";
+import { checkFileEditing, prepareFileEditing } from "./file-editing.mjs";
 import { checkExtensionDialogSizing, checkExtensionDialogs, extensionSource } from "./extension-dialog.mjs";
 import { checkChatAppearance } from "./chat-appearance.mjs";
-import { checkComposerFocus } from "./composer-focus.mjs";
+import { checkComposerFastTyping, checkComposerFocus } from "./composer-focus.mjs";
 import { checkCodeBackground } from "./code-background.mjs";
 import { checkModelDiscovery } from "./model-discovery.mjs";
 import { checkModelContext } from "./model-context.mjs";
@@ -34,6 +35,7 @@ const sessionDir = join(agentDir, "sessions", "e2e");
 mkdirSync(project);
 const previewFile = join(project, "preview.html");
 writeFileSync(previewFile, filePanelFixture);
+const editingFiles = prepareFileEditing(project);
 mkdirSync(join(project, "src"));
 writeFileSync(join(project, "src", "layout-example.ts"), "export const layoutExample = true;\n");
 mkdirSync(sessionDir, { recursive: true });
@@ -671,6 +673,7 @@ try {
     await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
     await page.locator(".markdown-code-block pre").waitFor();
     await checkFilePanel(page, previewFile);
+    if (viewport.width > 640) await checkFileEditing(page, editingFiles);
     await checkExtensionDialogs(page, artifacts, viewport.width);
     await checkExtensionDialogSizing(page, viewport.width);
     // 扩展场景会留下完成通知；设置场景从干净页面开始，避免移动端通知遮住侧栏按钮。
@@ -712,6 +715,7 @@ try {
     await checkTaskReturns(page, { base, sessionId: TASK_RETURNS, artifacts });
     await checkTaskReturnRegressions(page, { base, sessionId: TASK_RETURN_REGRESSIONS, otherSessionId: TASK_RETURNS });
     await checkComposerFocus(page, { base, sessionId: RICH });
+    await checkComposerFastTyping(page, { base, sessionId: RICH });
     if (viewport.width > 600) {
       await page.goto(`${base}/?session=${BRANCH}`, { waitUntil: "domcontentloaded" });
       const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });

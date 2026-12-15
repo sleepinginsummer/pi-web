@@ -35,7 +35,7 @@ import {
   uniqueUploadName,
   validateUploadPaths,
 } from "@/lib/file-upload";
-import { parseFormDataWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
+import { parseFormDataWithinLimit, readBodyWithinLimit, RequestBodyTooLargeError } from "@/lib/bounded-form-data";
 import { filePathFromApiSegments, samePath } from "@/lib/paths";
 import { hasParentDirectorySegment } from "@/lib/path-security";
 import { readTextPreviewChunk } from "@/lib/text-preview";
@@ -49,6 +49,8 @@ import { contentDisposition } from "@/lib/content-disposition";
 import { frameAncestorsDirective } from "@/lib/frame-ancestors";
 import { errorMessage } from "@/lib/errors";
 import { createDirectory, deleteEntry, FileManageError, moveEntry, resolveManagedDirectory } from "@/lib/file-manage";
+import { MAX_TEXT_EDIT_REQUEST_BYTES, TextEditError } from "@/lib/text-edit";
+import { resolveEditableFile, writeEditedTextFile } from "@/lib/text-edit-write";
 
 const FILE_REQUEST_TYPES = ["list", "read", "download", "meta", "preview", "raw", "watch"] as const;
 type FileRequestType = typeof FILE_REQUEST_TYPES[number];
@@ -208,6 +210,38 @@ async function manageEntry(request: NextRequest, segments: string[], type: strin
   }
 }
 
+// 文件查看器保存（ADR 0009）：路径必须是已有文件，请求体 { text, base }
+// 是编辑后的文本以及编辑器起始字节的哈希。
+async function writeTextFile(request: NextRequest, segments: string[]): Promise<NextResponse> {
+  if (!hasJsonContentType(request)) {
+    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
+  }
+  let body: { text?: unknown; base?: unknown } | null;
+  try {
+    const bytes = await readBodyWithinLimit(request, MAX_TEXT_EDIT_REQUEST_BYTES);
+    body = JSON.parse(new TextDecoder().decode(bytes)) as { text?: unknown; base?: unknown } | null;
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return NextResponse.json({ error: "File too large to edit here" }, { status: 413 });
+    }
+    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
+  }
+  try {
+    const result = await writeEditedTextFile(
+      filePathFromApiSegments(segments),
+      body?.text,
+      body?.base,
+      await getAllowedFileRoots(),
+    );
+    return NextResponse.json(result);
+  } catch (error) {
+    if (error instanceof FileManageError || error instanceof TextEditError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+    return NextResponse.json({ error: errorMessage(error) }, { status: 500 });
+  }
+}
+
 function parseUploadPaths(value: unknown): string[] | null {
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) return null;
   return value;
@@ -226,6 +260,7 @@ export async function POST(
     const type = request.nextUrl.searchParams.get("type") ?? "upload";
     if (type === "allow-link") return allowLinkedDirectory(request, segments);
     if (MANAGE_TYPES.has(type)) return manageEntry(request, segments, type);
+    if (type === "write") return await writeTextFile(request, segments);
     if (type !== "upload" && type !== "upload-check") {
       return NextResponse.json({ error: "Invalid upload request type" }, { status: 400 });
     }
@@ -299,6 +334,18 @@ export async function POST(
     const paths: string[] = [];
     const skipped: string[] = [];
     const errors: Array<{ name: string; error: string }> = [];
+    // 本次上传已经写过的文件（按设备号与 inode 标识）：在大小写不敏感磁盘上
+    // `a.txt` 与 `A.txt` 是同一个文件，第二个绝不能覆盖第一个写入的内容。
+    const written = new Set<string>();
+    // 检查之后名字已被删除时拿不到 key：照旧重新写入，只拒绝本次上传自己写出的文件。
+    const fileKey = (target: string): string | undefined => {
+      try {
+        const stat = fs.lstatSync(target);
+        return `${stat.dev}:${stat.ino}`;
+      } catch {
+        return undefined;
+      }
+    };
 
     for (const [index, file] of files.entries()) {
       const uploadPath = uploadPaths[index];
@@ -339,10 +386,16 @@ export async function POST(
 
         // `wx` refuses whatever appeared there since, a link included.
         if (strategy === "overwrite" && conflictSet.has(uploadPath)) {
+          const existingKey = fileKey(destination);
+          if (existingKey && written.has(existingKey)) {
+            throw Object.assign(new Error("Already exists"), { code: "EEXIST" });
+          }
           await replaceUploadFile(destination, content());
         } else {
           await fs.promises.writeFile(destination, content(), { flag: "wx" });
         }
+        const writtenKey = fileKey(destination);
+        if (writtenKey) written.add(writtenKey);
         uploaded.push(uploadPath);
         paths.push(destination);
       } catch (error) {
@@ -561,6 +614,15 @@ ${bodyHtml}
 </html>`;
 }
 
+function isEditableFile(filePath: string, allowedRoots: Set<string>): boolean {
+  try {
+    resolveEditableFile(filePath, allowedRoots);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ path: string[] }> }
@@ -662,6 +724,11 @@ export async function GET(
       }
       const chunk = readTextPreviewChunk(filePath, stat.size, offset);
       const language = getLanguage(filePath);
+      // 编辑沿用资源管理器的写入检查：仅被会话引用的项目外文件、符号链接
+      // 或 .git 内文件可以展示，但不能编辑。
+      if (chunk.edit?.editable && !isEditableFile(filePath, allowedRoots)) {
+        chunk.edit = { editable: false, reason: "access" };
+      }
       return NextResponse.json({ ...chunk, language, size: stat.size, mtime: stat.mtime.toISOString() });
     }
 

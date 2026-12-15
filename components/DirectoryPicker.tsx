@@ -132,25 +132,33 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
   const createBackdropPressRef = useRef(false);
   const pathInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(false);
+  // 每次目录列表请求都编号，只有最新一次请求的响应可以生效：
+  // 开发模式 StrictMode 会连续发起两次打开请求，较早的一次迟到时不能覆盖列表或提前结束 loading。
+  const browseRef = useRef(0);
+  // 记录路径输入框的编辑次数：请求迟到时仍展示它列出的目录，但保留用户已经输入的文本，交给“选择此文件夹”再浏览。
+  const editRef = useRef(0);
 
-  // Resolves to the listed folder's path, or null when it could not be listed.
+  // 返回实际列出的目录路径；无法列出或被更新的请求取代时返回 null。
   const navigateTo = useCallback(async (directory?: string): Promise<string | null> => {
+    const browse = ++browseRef.current;
+    const edit = editRef.current;
     setLoading(true);
     setLoadError(null);
     try {
       const data = await loadDirectories(directory);
+      if (browse !== browseRef.current) return null;
       const nextPath = data.path ?? directory ?? "/";
       setCurrentPath(nextPath);
       setParentDirectory(data.parentPath ?? null);
-      setPathInput(nextPath);
+      if (edit === editRef.current) setPathInput(nextPath);
       setDirectories(data.directories ?? []);
       setDrives(data.drives ?? null);
       return nextPath;
     } catch (cause) {
-      setLoadError(errorMessage(cause));
+      if (browse === browseRef.current) setLoadError(errorMessage(cause));
       return null;
     } finally {
-      setLoading(false);
+      if (browse === browseRef.current) setLoading(false);
     }
   }, []);
 
@@ -287,6 +295,7 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
             autoComplete="off"
             spellCheck={false}
             onChange={(event) => {
+              editRef.current += 1;
               setPathInput(event.target.value);
               setLoadError(null);
             }}

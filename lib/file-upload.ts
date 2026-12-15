@@ -19,12 +19,13 @@ export function parseUploadConflictStrategy(value: string | null): UploadConflic
 }
 
 /**
- * `.git` is never listed, so nothing the explorer shows is it or inside it.
- * Compared as a case-insensitive disk (macOS, Windows) and Windows' dropping
- * of trailing dots and spaces would: `.GIT` and `.git.` are the same folder there.
+ * `.git` 永远不会被列出，所以资源管理器不会显示它或其内部内容。
+ * 按 Git 自己的 `is_ntfs_dotgit()` 逻辑在所有平台匹配：大小写不敏感磁盘和
+ * NTFS 会把 `.GIT`、`.git.`、`.git::$INDEX_ALLOCATION`（冒号后的数据流）
+ * 以及 8.3 短名 `GIT~1` 当作同一个目录。
  */
 export function isGitName(name: string): boolean {
-  return name.replace(/[. ]+$/, "").toLowerCase() === ".git";
+  return /^(?:\.git|git~1)[. ]*(?::|$)/i.test(name);
 }
 
 function invalidNameError(name: string): string | null {
@@ -43,6 +44,10 @@ export function validateUploadFileNames(fileNames: string[]): string | null {
     if (invalid) return invalid;
     if (fileName.includes("/") || fileName.includes("\\") || path.basename(fileName) !== fileName) {
       return `File names must not contain a path: ${fileName}`;
+    }
+    // Windows 上冒号用于引入 NTFS 数据流（如 `file:stream`），不能作为文件名。
+    if (process.platform === "win32" && fileName.includes(":")) {
+      return `Invalid file name: ${fileName}`;
     }
     if (seen.has(fileName)) return `Duplicate file name in upload: ${fileName}`;
     seen.add(fileName);
@@ -69,9 +74,11 @@ export function validateUploadPaths(paths: string[]): string | null {
     for (const segment of segments) {
       const invalid = invalidNameError(segment);
       if (invalid) return `${invalid} in ${uploadPath || "(empty)"}`;
-      // A drive (`C:`) or anything else the platform reads as more than a name.
-      if (path.basename(segment) !== segment) return `Invalid file name: ${segment} in ${uploadPath}`;
       if (isGitName(segment)) return `Cannot upload into .git: ${uploadPath}`;
+      // 盘符（`C:`）、NTFS 数据流（`name:stream`）或其它被平台视作路径的名称都拒绝。
+      if (path.basename(segment) !== segment || (process.platform === "win32" && segment.includes(":"))) {
+        return `Invalid file name: ${segment} in ${uploadPath}`;
+      }
     }
     if (seen.has(uploadPath)) return `Duplicate file name in upload: ${uploadPath}`;
     seen.add(uploadPath);
@@ -182,28 +189,63 @@ export function prepareUploadDestination(directory: string, uploadPath: string):
   return path.join(current, segments[segments.length - 1]);
 }
 
-/** Keep the old entry intact until its complete replacement can be renamed over it. */
-export async function replaceUploadFile(destination: string, bytes: Buffer | AsyncIterable<Uint8Array>): Promise<void> {
-  const stat = await fs.promises.lstat(destination);
+function replaceableMode(stat: fs.Stats): number {
   if (!stat.isFile() || stat.isSymbolicLink()) {
     throw new Error("Cannot replace a directory or symbolic link");
   }
+  return stat.mode & 0o777;
+}
 
-  // A private directory beside the destination keeps the rename on the same
-  // filesystem and gives us ownership of the staging file, even on write failure.
-  const stagingDirectory = await fs.promises.mkdtemp(path.join(path.dirname(destination), ".pi-upload-"));
+// 在目标文件旁创建私有暂存目录：保证 rename 落在同一文件系统，
+// 并在写入失败时也能由我们清理暂存文件。
+function stagingDirectoryPrefix(destination: string): string {
+  return path.join(path.dirname(destination), ".pi-upload-");
+}
+
+/** 先完整写入暂存文件，再用 rename 原子替换旧文件；失败时保留旧文件。 */
+export async function replaceFileContents(
+  destination: string,
+  bytes: Buffer | AsyncIterable<Uint8Array>,
+): Promise<void> {
+  const mode = replaceableMode(await fs.promises.lstat(destination));
+  const stagingDirectory = await fs.promises.mkdtemp(stagingDirectoryPrefix(destination));
   const stagingFile = path.join(stagingDirectory, "upload");
   try {
-    await fs.promises.writeFile(stagingFile, bytes, { flag: "wx", mode: stat.mode & 0o777 });
-    await fs.promises.chmod(stagingFile, stat.mode & 0o777);
-    // The destination may have changed since the multipart upload was inspected.
-    // Check and rename synchronously so nothing runs between the two.
-    const current = fs.lstatSync(destination);
-    if (!current.isFile() || current.isSymbolicLink()) {
-      throw new Error("Cannot replace a directory or symbolic link");
-    }
+    await fs.promises.writeFile(stagingFile, bytes, { flag: "wx", mode });
+    await fs.promises.chmod(stagingFile, mode);
+    // 上传检查之后目标可能已被替换；检查与 rename 同步执行，中间不让出事件循环。
+    replaceableMode(fs.lstatSync(destination));
     fs.renameSync(stagingFile, destination);
   } finally {
     await fs.promises.rm(stagingDirectory, { recursive: true, force: true });
+  }
+}
+
+/** 兼容既有上传调用名；流式写入仍走异步实现，避免大文件阻塞事件循环。 */
+export async function replaceUploadFile(
+  destination: string,
+  bytes: Buffer | AsyncIterable<Uint8Array>,
+): Promise<void> {
+  await replaceFileContents(destination, bytes);
+}
+
+/**
+ * `replaceFileContents()` 的同步版本，供文件查看器保存（`lib/text-edit-write.ts`）使用：
+ * 调用方刚刚完成授权，因此暂存目录、暂存文件与 rename 全都落在授权检查看到的目录里，
+ * 中间没有任何 await。`beforeRename` 可抛错以保持原文件不变。
+ * 上传仍使用异步版本：100MB 同步写入会阻塞服务，而一次保存最多几 MB。
+ */
+export function replaceFileContentsSync(destination: string, bytes: Buffer, beforeRename?: () => void): void {
+  const mode = replaceableMode(fs.lstatSync(destination));
+  const stagingDirectory = fs.mkdtempSync(stagingDirectoryPrefix(destination));
+  const stagingFile = path.join(stagingDirectory, "upload");
+  try {
+    fs.writeFileSync(stagingFile, bytes, { flag: "wx", mode });
+    fs.chmodSync(stagingFile, mode);
+    replaceableMode(fs.lstatSync(destination));
+    beforeRename?.();
+    fs.renameSync(stagingFile, destination);
+  } finally {
+    fs.rmSync(stagingDirectory, { recursive: true, force: true });
   }
 }

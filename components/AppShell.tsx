@@ -17,7 +17,7 @@ import { SessionChatPanel } from "./SessionChatPanel";
 import { createSideChat, deleteSideChat } from "@/lib/side-chat-client";
 import { sideChatHit } from "@/lib/session-search-hit";
 import { agentOverlayTabId, boardOverlayTabId, serverOverlayTabId, type OverlayTab } from "./overlay-tabs";
-import { newTerminalTab, restoreTerminalTabs, TERMINAL_TABS_KEY, type TerminalTab } from "./terminal-tab-state";
+import { newTerminalTab, nextTerminalNumber, restoreTerminalTabs, terminalTabLabel, TERMINAL_TABS_KEY, type TerminalTab } from "./terminal-tab-state";
 import { appendSideTab, restoreSideTabs, sideTabsKey } from "./side-tab-state";
 import { useFontPreferences } from "@/hooks/useFontPreferences";
 import { useI18n } from "@/hooks/useI18n";
@@ -26,12 +26,14 @@ import { useTheme } from "@/hooks/useTheme";
 import { useViewportHeight } from "@/hooks/useViewportHeight";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useFilePanel } from "@/hooks/useFilePanel";
+import { endFileDraft, hasUnsavedFileDraft } from "@/lib/file-drafts";
 import { useTopPanel, type TopPanel } from "@/hooks/useTopPanel";
 import { useSessionNavigation } from "@/hooks/useSessionNavigation";
 import { useProjectTrust } from "@/hooks/useProjectTrust";
 import { useSessionPresentation } from "@/hooks/useSessionPresentation";
 import { useSessionAutoName } from "@/hooks/useSessionAutoName";
 import { useWorktreeState } from "@/hooks/useWorktreeState";
+import { planNewSessionDirectory } from "@/lib/worktree-client";
 import { useSessionNotifications } from "@/hooks/useSessionNotifications";
 import { useRunningSessions } from "@/hooks/useRunningSessions";
 import { useRunningSessionTransitions } from "@/hooks/useRunningSessionTransitions";
@@ -40,7 +42,7 @@ import { useSessionListRefreshCoordinator } from "@/hooks/useSessionListRefreshC
 import { FloatingSessionNotifications } from "./FloatingSessionNotifications";
 import { useGlobalAttentionNotifications } from "@/hooks/useGlobalAttentionNotifications";
 import { openNotificationTarget } from "@/lib/notification-navigation";
-import { getFileName } from "@/lib/file-paths";
+import { getFileName, normalizeFilePathSlashes } from "@/lib/file-paths";
 import { buildAtMentionText, buildAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
 import { errorMessage } from "@/lib/errors";
 import type { FileLinkTarget } from "@/lib/file-links";
@@ -63,15 +65,26 @@ import type { ChatInputHandle } from "./ChatInput";
 import { AppTopPanels } from "./AppTopPanels";
 import { AgentMiniStrip } from "./AgentMiniStrip";
 import { getLastSettingsSection, type SettingsSection } from "@/lib/settings-navigation";
-import { getAgentStripMembers, getAgentsBadge, getSessionFamily, isHiddenRelation } from "@/lib/session-family";
+import { getAgentStripMembers, getAgentsBadge, getForkOrigin, getSessionFamily, isHiddenRelation } from "@/lib/session-family";
 import { focusIfLost } from "@/lib/stacked-dialog";
 import { startPageVisibilityTracking } from "@/lib/page-debug";
 import type { DebugClientSession } from "@/lib/debug-types";
 import type { SessionInfo, WorktreeInfo } from "@/lib/types";
 import { PRESET_READ_ONLY, type ToolEntry } from "@/lib/tool-presets";
 import { loadAgentStripLocked, saveAgentStripLocked } from "@/lib/agent-strip-lock";
-import { LazyToolSettingsDialog } from "./lazy";
+import { LazyDirectoryPicker, LazyToolSettingsDialog } from "./lazy";
 
+async function validateSessionDirectory(cwd: string, signal?: AbortSignal) {
+  const response = await fetch("/api/cwd/validate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cwd }),
+    signal,
+  });
+  const data = await response.json().catch(() => ({})) as { cwd?: string; error?: string };
+  if (!response.ok || !data.cwd) throw new Error(data.error ?? `HTTP ${response.status}`);
+  return data.cwd;
+}
 // 这些面板只有打开后才挂载，避免把终端和设置表单放进首屏依赖。
 const TerminalPanel = dynamic(() => import("./TerminalPanel").then((module) => module.TerminalPanel), { ssr: false });
 const SettingsPanel = dynamic(() => import("./SettingsPanel").then((module) => module.SettingsPanel));
@@ -188,7 +201,8 @@ export function AppShell() {
   ) => {
     setActiveTerminalTabId(null);
     setActiveOverlayTabId(null);
-    openFileTab(filePath, fileName, options);
+    // Windows 变更列表返回反斜杠，统一为文件树路径以便移动、删除和草稿复用。
+    openFileTab(normalizeFilePathSlashes(filePath), fileName, options);
   }, [openFileTab]);
   const toggleFilePanel = useCallback(() => {
     if (rightPanelOpen) {
@@ -200,7 +214,7 @@ export function AppShell() {
   const [panelTabOrder, setPanelTabOrder] = useState<string[]>([]);
   const panelTabs: Tab[] = orderPanelTabs([...fileTabs, ...terminalTabs.map((tab) => ({
     id: tab.id,
-    label: getFileName(tab.cwd) || tab.cwd,
+    label: terminalTabLabel(tab, getFileName(tab.cwd) || tab.cwd),
     filePath: tab.cwd,
     kind: "terminal" as const,
     closing: Boolean(tab.closing),
@@ -211,9 +225,10 @@ export function AppShell() {
     kind: tab.kind === "agent" && tab.side ? "side" as const : tab.kind,
   }))], panelTabOrder);
   // A closed tab leaves the saved order, so reopening it appends it like any new tab.
-  const panelTabIds = panelTabs.map((tab) => tab.id).join("\n");
+  // 文件名允许换行，不能拿换行符分隔标签 ID。
+  const panelTabIds = JSON.stringify(panelTabs.map((tab) => tab.id));
   useEffect(() => {
-    const open = new Set(panelTabIds.split("\n"));
+    const open = new Set<string>(JSON.parse(panelTabIds));
     setPanelTabOrder((order) => order.every((id) => open.has(id)) ? order : order.filter((id) => open.has(id)));
   }, [panelTabIds]);
   const activePanelTabId = activeTerminalTabId ?? activeOverlayTabId ?? activeFileTabId;
@@ -258,7 +273,7 @@ export function AppShell() {
     if (!terminalsRestored) return;
     try {
       window.sessionStorage.setItem(TERMINAL_TABS_KEY, JSON.stringify({
-        tabs: terminalTabs.map(({ id, cwd }) => ({ id, cwd })),
+        tabs: terminalTabs.map(({ id, cwd, n }) => ({ id, cwd, n })),
         activeId: activeTerminalTabId,
         open: rightPanelOpen,
       }));
@@ -453,7 +468,7 @@ export function AppShell() {
     isNavigationActive,
     leaveWorkspace,
     markInitialDraftTopPin,
-    newSession: handleNewSession,
+    newSession: startNewSession,
     newSessionCwd,
     notificationSessionLocateRequest,
     pendingNewSessions,
@@ -657,24 +672,15 @@ export function AppShell() {
     setInitialCwdStatus("validating");
     setInitialCwdError(null);
 
-    void fetch("/api/cwd/validate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cwd: requestedCwd }),
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        const data = await response.json().catch(() => ({})) as { cwd?: string; error?: string };
-        if (!response.ok || !data.cwd) {
-          throw new Error(data.error ?? `HTTP ${response.status}`);
-        }
-
+    void validateSessionDirectory(requestedCwd, controller.signal)
+      .then((validatedCwd) => {
+        if (controller.signal.aborted) return;
         // The sidebar will notify us when it adopts this cwd. Avoid remounting
         // the just-created empty chat during that initial synchronization.
-        beginInitialCwd(data.cwd, { topPinOnCreate: initialNavigation.newSessionTopPin === true });
+        beginInitialCwd(validatedCwd, { topPinOnCreate: initialNavigation.newSessionTopPin === true });
         setInitialCwdStatus("ready");
         if (!new URLSearchParams(window.location.search).get("cwd")) {
-          router.replace(`?cwd=${encodeURIComponent(data.cwd)}`, { scroll: false });
+          router.replace(`?cwd=${encodeURIComponent(validatedCwd)}`, { scroll: false });
         }
       })
       .catch((error: unknown) => {
@@ -686,7 +692,20 @@ export function AppShell() {
     return () => controller.abort();
   }, [beginInitialCwd, initialNavigation, router]);
   const worktreeCwd = selectedSession?.cwd ?? newSessionCwd ?? activeCwd;
-  const { snapshot: worktreeState, create: createWorktree } = useWorktreeState(worktreeCwd);
+  const { snapshot: worktreeState, create: createWorktree, removedDirectory } = useWorktreeState(worktreeCwd);
+  const [folderRequest, setFolderRequest] = useState<{
+    key: number; topPinOnCreate?: boolean; busy?: boolean; error?: string;
+  } | null>(null);
+  const handleNewSession = useCallback<typeof startNewSession>((id, cwd, options) => {
+    // 仅调整新会话的目录，历史会话仍按原 cwd 读取。
+    const plan = planNewSessionDirectory(cwd, removedDirectory?.cwd ?? null,
+      removedDirectory?.projectRoot ?? selectedSession?.projectRoot ?? null);
+    if (plan.needsFolderPicker) {
+      setFolderRequest({ key: sessionKey, ...options });
+      return;
+    }
+    startNewSession(id, plan.cwd ?? cwd, options);
+  }, [removedDirectory, selectedSession?.projectRoot, sessionKey, startNewSession]);
 
   const handleCwdChange = useCallback((cwd: string | null, projectRoot?: string | null, projectKey?: string | null) => {
     setActiveCwd(cwd);
@@ -823,6 +842,15 @@ export function AppShell() {
     if (isMobile) setSidebarOpen(false);
   }, [activatePanelTab, terminalTabs, isMobile]);
 
+  const handleNewTerminal = useCallback((cwd: string) => {
+    const tab = newTerminalTab(cwd);
+    // 按实际提交时的标签列表编号，连续点击也不会重号。
+    setTerminalTabs((tabs) => [...tabs, { ...tab, n: nextTerminalNumber(tabs, cwd) }]);
+    setActiveTerminalTabId(tab.id);
+    setActiveOverlayTabId(null);
+    activatePanelTab(tab.id);
+  }, [activatePanelTab]);
+
   // Subagent work opens in a right-panel tab instead of hijacking the main chat.
   const handleOpenSubagentTab = useCallback((sessionId: string, label: string, side?: boolean) => {
     const id = agentOverlayTabId(sessionId);
@@ -946,7 +974,7 @@ export function AppShell() {
   }, [runningSideTabs]);
 
   const handleTerminalClosed = (tab: TerminalTab) => {
-    const replacement = tab.closing === "restart" ? newTerminalTab(tab.cwd) : null;
+    const replacement = tab.closing === "restart" ? newTerminalTab(tab.cwd, tab.n) : null;
     const remaining = terminalTabs.filter((item) => item.id !== tab.id);
     setTerminalTabs((tabs) => tabs.flatMap((item) => item.id !== tab.id ? [item] : replacement ? [replacement] : []));
     if (activeTerminalTabId === tab.id) {
@@ -978,6 +1006,14 @@ export function AppShell() {
     }
   }, [activeOverlayTabId, overlayTabs, activeTerminalTabId, terminalTabs, fileTabs.length, rightPanelOpen, activatePanelTab, closeFilePanel]);
 
+  const confirmCloseFileDrafts = useCallback((tabs: typeof fileTabs) => {
+    // 全部确认后再丢弃草稿，避免取消最后一项时丢掉前面的修改。
+    for (const tab of tabs) {
+      if (hasUnsavedFileDraft(tab.filePath) && !window.confirm(translate("files.discardEdit", { file: tab.label }))) return false;
+    }
+    for (const tab of tabs) endFileDraft(tab.filePath);
+    return true;
+  }, [translate]);
   const handleClosePanelTab = useCallback((tabId: string) => {
     if (terminalTabs.some((tab) => tab.id === tabId)) {
       setTerminalTabs((tabs) => tabs.map((tab) => tab.id === tabId && !tab.closing ? { ...tab, closing: "close" } : tab));
@@ -987,6 +1023,7 @@ export function AppShell() {
       closeOverlayTab(tabId);
       return;
     }
+    if (!confirmCloseFileDrafts(fileTabs.filter((tab) => tab.id === tabId))) return;
     const closingActiveFile = activeTerminalTabId === null && activeOverlayTabId === null && activeFileTabId === tabId;
     const remainingFiles = fileTabs.filter((tab) => tab.id !== tabId);
     closeFileTab(tabId);
@@ -1001,9 +1038,10 @@ export function AppShell() {
         openFilePanel();
       }
     }
-  }, [activatePanelTab, activeOverlayTabId, activeFileTabId, activeTerminalTabId, overlayTabs, closeFileTab, closeOverlayTab, fileTabs, openFilePanel, terminalTabs]);
+  }, [activatePanelTab, activeOverlayTabId, activeFileTabId, activeTerminalTabId, overlayTabs, closeFileTab, confirmCloseFileDrafts, closeOverlayTab, fileTabs, openFilePanel, terminalTabs]);
 
   const handleCloseAllFileTabs = useCallback(() => {
+    if (!confirmCloseFileDrafts(fileTabs)) return;
     const nextTerminalId = activeTerminalTabId ?? (activeOverlayTabId ? null : terminalTabs.at(-1)?.id ?? null);
     const nextAgentId = nextTerminalId ? null : activeOverlayTabId ?? overlayTabs.at(-1)?.id ?? null;
     clearFileTabs();
@@ -1011,7 +1049,7 @@ export function AppShell() {
     setActiveOverlayTabId(nextAgentId);
     if (nextTerminalId) activatePanelTab(nextTerminalId);
     else if (nextAgentId) openFilePanel();
-  }, [activatePanelTab, activeOverlayTabId, activeTerminalTabId, overlayTabs, clearFileTabs, openFilePanel, terminalTabs]);
+  }, [activatePanelTab, activeOverlayTabId, activeTerminalTabId, overlayTabs, clearFileTabs, confirmCloseFileDrafts, fileTabs, openFilePanel, terminalTabs]);
 
   // An extension's ctx.shutdown() ended the session's runtime, as pi quits: leave it the
   // way a deleted session is left (the refreshed list shows whether its file remains).
@@ -1020,15 +1058,13 @@ export function AppShell() {
     closeOverlayTab(agentOverlayTabId(sessionId));
   }, [handleSessionDeleted, closeOverlayTab]);
 
-  // The Agents switcher's Delete on a side chat: its tab goes with it, and the
-  // main chat showing it goes back to the parent, as the Main agent row does
-  // (`handleSessionDeleted` would leave the family for a fresh composer).
+  // 从智能体面板归档时，正在查看的会话回到主会话，其他会话只关对应标签。
   const handleDeleteSideChat = useCallback(async (sessionId: string, root: SessionInfo): Promise<string | null> => {
     const result = await deleteSideChat(sessionId);
     if (result) return result.error;
     clearDraft(sessionId);
     closeOverlayTab(agentOverlayTabId(sessionId));
-    // 请求可能等到用户切走后才返回，只在此刻仍选中这条侧聊时回到主会话。
+    // 请求可能等到用户切走后才返回，只在此刻仍选中这个会话时回到主会话。
     if (isActiveSession(sessionId)) {
       handleSelectSession(root);
       setRefreshKey((key) => key + 1);
@@ -1437,6 +1473,7 @@ export function AppShell() {
               copiedField: copiedSessionField,
               isMobile,
               selectedSession,
+              forkOrigin: activeTopPanel === "session" ? getForkOrigin(selectedSession, sessionCatalog) : undefined,
               stats: sessionStats,
             }}
             systemPrompt={systemPrompt}
@@ -1670,6 +1707,7 @@ export function AppShell() {
               <TerminalPanel
                 tab={tab}
                 active={rightPanelOpen && tab.id === activeTerminalTabId}
+                onNew={() => handleNewTerminal(tab.cwd)}
                 onRestart={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: "restart" } : item))}
                 onClosed={() => handleTerminalClosed(tab)}
                 onCloseError={() => setTerminalTabs((tabs) => tabs.map((item) => item.id === tab.id ? { ...item, closing: undefined } : item))}
@@ -1744,6 +1782,26 @@ export function AppShell() {
       <LazyToolSettingsDialog
         cwd={projectTrustCwd ?? null}
         onClose={() => setToolSettingsOpen(false)}
+      />
+    )}
+    {folderRequest?.key === sessionKey && (
+      <LazyDirectoryPicker
+        busy={folderRequest.busy}
+        error={folderRequest.error}
+        onCancel={() => setFolderRequest(null)}
+        onSelect={async (path) => {
+          setFolderRequest({ ...folderRequest, busy: true, error: undefined });
+          try {
+            const cwd = await validateSessionDirectory(path);
+            if (!isNavigationActive(folderRequest.key)) return;
+            setFolderRequest(null);
+            startNewSession(cwd, cwd, { topPinOnCreate: folderRequest.topPinOnCreate });
+          } catch (error) {
+            if (isNavigationActive(folderRequest.key)) {
+              setFolderRequest({ ...folderRequest, busy: false, error: errorMessage(error) });
+            }
+          }
+        }}
       />
     )}
     {settingsSection && (

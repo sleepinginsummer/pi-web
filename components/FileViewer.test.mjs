@@ -109,8 +109,9 @@ test("lightweight source rows are skipped for highlighted, diff, and preview vie
 });
 
 test("renders parsed frontmatter in markdown preview", () => {
-  assert.match(source, /import \{ parseFrontmatter \} from "@\/lib\/frontmatter"/);
+  assert.match(source, /import \{ splitMarkdownMetadata \} from "@\/lib\/frontmatter"/);
   assert.match(source, /const frontmatter = useMemo/);
+  assert.match(source, /normalizeDisplayMath\(frontmatter\.body\)/);
   assert.match(source, /frontmatter\?\.data && <FrontmatterCard data=\{frontmatter\.data\} \/>/);
 });
 test("the diff view wraps when the viewer wraps, and the key reaches the diff", () => {
@@ -130,7 +131,9 @@ test("the diff view wraps when the viewer wraps, and the key reaches the diff", 
 
   // The wrap control is offered for the diff as well as the source, never for a
   // rendered preview (markdown, HTML, table), where there are no lines to wrap.
-  assert.match(source, /\(effectiveDisplayMode === "source" \|\| \(effectiveDisplayMode === "diff" && diffLayout === "stacked"\)\) && !isBinary/);
+  // The wrap control is offered for the diff, the source and the editor, never
+  // for a rendered preview (markdown, HTML, table), where there are no lines to wrap.
+  assert.match(source, /\(editing \|\| effectiveDisplayMode === "source" \|\| \(effectiveDisplayMode === "diff" && diffLayout === "stacked"\)\) && !isBinary/);
 });
 
 test("markdown preview keeps app links and opens web and app links in a new tab (#1108)", () => {

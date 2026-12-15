@@ -19,7 +19,7 @@ const handlers = vm.runInNewContext(`(props) => {
   ${stripTypeScriptTypes(source.slice(start, end))}
   return handleDeleteSideChat;
 }`, {
-  useCallback, useLayoutEffect, agentOverlayTabId,
+  useCallback, useLayoutEffect, agentOverlayTabId, translate: (key) => key,
   activeFileTabId: null, rightPanelOpen: true, isActiveSession: () => false,
   clearDraft() {}, handleSessionDeleted() {}, clearFileTabs() {}, openFilePanel() {},
   closeFileTab: assert.fail, handleSelectSession: assert.fail,

@@ -60,8 +60,16 @@ try {
     assert.ok(i < 120 && server.exitCode === null, "Server did not become ready");
     await delay(500);
   }
-  browser = await chromium.launch();
-  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  // 开发模式会在第一次输入时编译 POST 路由，可能耗尽写入期限。先用不存在的 ID 只读预热。
+  if (mode === "dev") {
+    const probe = await fetch(`${base}/api/terminal/00000000000000000000000000000000`);
+    assert.equal(probe.status, 404);
+  }
+  const channel = process.env.E2E_BROWSER_CHANNEL?.trim();
+  browser = await chromium.launch(channel ? { channel } : {});
+  // E2E_ONLY=touch-paste 只运行该部分。
+  const only = process.env.E2E_ONLY?.split(",");
+  for (const viewport of only && !only.includes("basic") ? [] : [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     const context = await newContext(browser, { viewport, locale: "en-US" });
     const page = await context.newPage();
     page.setDefaultTimeout(30_000);
@@ -107,6 +115,30 @@ try {
       await showSidebar();
       await page.getByRole("button", { name: "Open workspace terminal", exact: true }).click();
       await ready();
+      // Windows 使用 PowerShell，验证两个独立 shell 及刷新后恢复，不执行下面的 Bash 命令。
+      if (process.platform === "win32") {
+        const pid = async (label) => {
+          await ready();
+          await run(`"${label}:" + $PID + ':' + (Split-Path -Leaf $PWD)`);
+          await waitOutput(`${label}:[0-9]+:workspace-a`);
+          return (await text()).match(new RegExp(`${label}:([0-9]+):workspace-a`))[1];
+        };
+        const first = await pid("FIRST");
+        await page.getByRole("button", { name: "New terminal in this folder", exact: true }).click();
+        const secondTab = page.getByRole("tab", { name: "Terminal: workspace-a (2)", exact: true });
+        await secondTab.waitFor();
+        const second = await pid("SECOND");
+        assert.notEqual(first, second);
+        await page.reload();
+        await secondTab.waitFor();
+        assert.equal(await pid("RESUME"), second);
+        await page.getByRole("tab", { name: "Terminal: workspace-a", exact: true }).click();
+        assert.equal(await pid("BACK"), first);
+        assert.equal(created.size, 2);
+        assert.deepEqual(errors, []);
+        console.log(`PASS ${viewport.width}: two PowerShell sessions and reconnect`);
+        continue;
+      }
       await run("export PR695_TOKEN=alive; printf '\\nTOKEN:%s:%s\\n' \"$PR695_TOKEN\" \"$$\"");
       await waitOutput("TOKEN:alive:[0-9]+");
       const pid = (await text()).match(/TOKEN:alive:(\d+)/)[1];
@@ -281,6 +313,36 @@ try {
       await page.getByRole("button", { name: "Open workspace terminal", exact: true }).click();
       await ready();
       await run("export PR695_WORKSPACE=retained");
+
+      // 同一目录的第二个终端：自己的 shell、带编号的标签，刷新后两个都保留。
+      const createdBeforeSecond = created.size;
+      await page.getByRole("button", { name: "New terminal in this folder", exact: true }).click();
+      await page.getByRole("tab", { name: "Terminal: workspace-a (2)", exact: true }).waitFor();
+      await ready();
+      assert.equal(created.size, createdBeforeSecond + 1);
+      // 由 shell 自己比较目录：长临时路径在 xterm 文本里会折行，无法完整读回。
+      await run(`printf '\\nSECOND:%s:%s:%s\\n' "\${PR695_WORKSPACE:-none}" "$$" "$([ "$PWD" = ${JSON.stringify(workspace)} ] && echo same-folder || echo other-folder)"`);
+      await waitOutput("SECOND:none:[0-9]+:same-folder");
+      const secondPid = (await text()).match(/SECOND:none:(\d+)/)[1];
+      await page.reload();
+      await ready();
+      assert.equal(created.size, createdBeforeSecond + 1, "refresh must reconnect both, not create");
+      await run("printf '\\nSECOND_AGAIN:%s\\n' \"$$\"");
+      await waitOutput(`SECOND_AGAIN:${secondPid}`);
+      await page.getByRole("tab", { name: "Terminal: workspace-a", exact: true }).click();
+      await run("printf '\\nFIRST_AGAIN:%s\\n' \"$PR695_WORKSPACE\"");
+      await waitOutput("FIRST_AGAIN:retained");
+      // Files 面板的终端按钮仍只显示该目录已有的终端，不再新建 shell。
+      await hidePanel();
+      await showSidebar();
+      await page.getByRole("button", { name: "Open workspace terminal", exact: true }).click();
+      await ready();
+      assert.equal(created.size, createdBeforeSecond + 1, "the terminal button must not start another shell");
+      await page.getByRole("tab", { name: "Terminal: workspace-a (2)", exact: true }).click();
+      await page.getByRole("button", { name: "Terminate terminal workspace-a (2)", exact: true }).click();
+      await page.getByRole("tab", { name: "Terminal: workspace-a (2)", exact: true }).waitFor({ state: "detached" });
+      await page.getByRole("tab", { name: "Terminal: workspace-a", exact: true }).click();
+      await ready();
       await hidePanel();
       await showSidebar();
       // fork 的项目标题只负责折叠；显式选中另一项目的会话，才切换终端的工作目录。
@@ -306,7 +368,7 @@ try {
       await page.waitForFunction(() => document.querySelectorAll(".terminal-panel").length === 0);
       for (const terminalId of created) assert.equal((await fetch(`${base}/api/terminal/${terminalId}`)).status, 404);
       assert.deepEqual(errors, []);
-      console.log(`PASS ${viewport.width}: real shell, files, sessions, refresh, reconnect, restart, exit, close during creation, workspace isolation`);
+      console.log(`PASS ${viewport.width}: real shell, files, sessions, refresh, reconnect, restart, exit, close during creation, a second terminal in one folder, workspace isolation`);
     } catch (error) {
       await page.screenshot({ path: join(artifacts, `failure-${viewport.width}.png`), fullPage: true });
       console.error(await page.locator("body").innerText());
@@ -315,9 +377,127 @@ try {
       await context.close();
     }
   }
+  if (!only || only.includes("touch-paste")) await touchPaste(browser);
 } finally {
   await browser?.close();
   server.kill("SIGTERM");
   await serverExit;
   log.end();
+}
+
+// --- 手机粘贴：粘贴键与长按（lib/terminal-touch-paste.ts） ---
+
+async function touchPaste(browser) {
+  const context = await newContext(browser, {
+    viewport: { width: 390, height: 844 }, locale: "en-US",
+    hasTouch: true, isMobile: true, permissions: ["clipboard-read", "clipboard-write"],
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(60_000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const run = async (command) => {
+    await page.locator(".terminal-panel:visible .xterm-helper-textarea").focus();
+    await page.keyboard.type(command);
+    await page.keyboard.press("Enter");
+  };
+  const waitOutput = (pattern) => page.waitForFunction((source) => {
+    const panel = [...document.querySelectorAll(".terminal-panel")].find((element) => element.getBoundingClientRect().width > 0);
+    return new RegExp(source).test(panel?.querySelector(".xterm-rows")?.textContent ?? "");
+  }, pattern);
+  const count = async (pattern) => ((await page.locator(".terminal-panel:visible .xterm-rows").innerText()).match(new RegExp(pattern, "g")) ?? []).length;
+  const readLine = async (label) => {
+    // READY_<label> 只由命令本身打印，不回显命令行：read 正在等待输入。
+    if (process.platform === "win32") {
+      await run(`'READY_' + '${label}'; $v = Read-Host; '${label}:[' + $v + ']'`);
+    } else {
+      await run(`printf '%s_%s\\n' READY ${label}; read -r X; printf '\\n${label}:[%s]\\n' "$X"`);
+    }
+    await waitOutput(`READY_${label}`);
+    await page.waitForTimeout(200);
+  };
+  try {
+    await page.goto(`${base}/?session=terminal-a1`);
+    await page.getByText("Terminal session one message", { exact: true }).waitFor();
+    const showSidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
+    if (await showSidebar.count() && await showSidebar.isVisible()) await showSidebar.click();
+    await page.getByRole("button", { name: "Open workspace terminal", exact: true }).click();
+    await page.locator(".terminal-panel:visible .is-ready").waitFor();
+    const textarea = page.locator(".terminal-panel:visible .xterm-helper-textarea");
+
+    // 粘贴键读取剪贴板并只向终端输入一次。
+    const pasteKey = page.getByRole("button", { name: "Paste", exact: true });
+    await pasteKey.waitFor();
+    await readLine("KEY");
+    await page.evaluate(() => navigator.clipboard.writeText("key-pw-1"));
+    await pasteKey.click();
+    await page.waitForTimeout(300);
+    await page.keyboard.press("Enter");
+    await waitOutput("KEY:\\[key-pw-1\\]");
+    assert.equal(await count("KEY:\\[key-pw-1\\]"), 1);
+    assert.ok(await textarea.evaluate((el) => el === document.activeElement), "the Paste key keeps the focus in the terminal");
+
+    // 触摸把 xterm 隐藏文本框移到手指下，可编辑且不透明，让 iOS 长按菜单（粘贴）作用在它上面。
+    const cdp = await context.newCDPSession(page);
+    const screen = await page.locator(".terminal-panel:visible .xterm-screen").boundingBox();
+    const point = { x: Math.round(screen.x + screen.width / 2), y: Math.round(screen.y + screen.height / 2) };
+    await readLine("HOLD");
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [point] });
+    const held = await textarea.evaluate((el, { x, y }) => {
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return {
+        under: document.elementFromPoint(x, y) === el,
+        centre: [Math.round(rect.left + rect.width / 2), Math.round(rect.top + rect.height / 2)],
+        size: [rect.width, rect.height],
+        opacity: style.opacity,
+        userSelect: style.webkitUserSelect || style.userSelect,
+        color: style.color,
+      };
+    }, point);
+    assert.deepEqual(held, {
+      under: true, centre: [point.x, point.y], size: [44, 44], opacity: "1", userSelect: "text", color: "rgba(0, 0, 0, 0)",
+    });
+    // 模拟菜单的粘贴：向文本框派发带剪贴板文本的 paste 事件。
+    const left = await textarea.evaluate((el) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", "hold-pw-2");
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      return el.value;
+    });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    assert.equal(left, "", "the pasted text must not stay in the hidden text box");
+    await page.keyboard.press("Enter");
+    await waitOutput("HOLD:\\[hold-pw-2\\]");
+    assert.equal(await count("HOLD:\\[hold-pw-2\\]"), 1, "pasted once");
+    // 粘贴后 xterm 已把文本框放回光标处。
+    await page.waitForFunction(() => !document.querySelector(".terminal-panel .xterm.touch-paste-held"));
+    const back = await textarea.evaluate((el) => el.getBoundingClientRect().width);
+    assert.ok(back < 44, `text box back at the cursor (${back}px wide)`);
+
+    // 拖动保持开始时命中的目标（输出），而不是移到手指下的文本框。
+    // （xterm 6.0 自身没有触摸滚动；这里为以后保留这条路径。）避开光标处：浏览器触摸调整会把光标旁的触摸送到文本框。
+    const drag = { x: Math.round(screen.x + screen.width - 40), y: Math.round(screen.y + screen.height - 120) };
+    await page.evaluate(() => {
+      window.__touchTargets = [];
+      document.addEventListener("touchmove", (event) => window.__touchTargets.push(event.target.className), { capture: true });
+    });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [drag] });
+    for (let step = 1; step <= 5; step++) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: drag.x, y: drag.y - step * 20 }] });
+    }
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    const targets = await page.evaluate(() => window.__touchTargets);
+    assert.ok(targets.length > 0 && targets.every((name) => !String(name).includes("xterm-helper-textarea")), JSON.stringify(targets));
+    await page.screenshot({ path: join(artifacts, "touch-paste.png") });
+    await page.getByRole("button", { name: /^Terminate terminal/ }).click();
+    await page.locator(".terminal-panel").waitFor({ state: "detached" });
+    assert.deepEqual(errors, []);
+    console.log("PASS touch paste: Paste key, press-and-hold text box, drag target");
+  } catch (error) {
+    await page.screenshot({ path: join(artifacts, "failure-touch-paste.png") });
+    throw error;
+  } finally {
+    await context.close();
+  }
 }

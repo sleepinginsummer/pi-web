@@ -80,9 +80,11 @@ interface Props {
   disabled?: boolean;
   onKey: (key: TerminalExtraKey) => void;
   onToggleModifier: (modifier: TerminalModifier) => void;
+  /** 在末尾追加一个占两行的粘贴键；读取剪贴板需要用户点击触发。 */
+  onPaste?: () => void;
 }
 
-export function TerminalExtraKeys({ modifiers, onKey, onToggleModifier, disabled = false }: Props) {
+export function TerminalExtraKeys({ modifiers, onKey, onToggleModifier, disabled = false, onPaste }: Props) {
   const { t } = useI18n();
   const repeatTimer = useRef<number | null>(null);
 
@@ -110,7 +112,7 @@ export function TerminalExtraKeys({ modifiers, onKey, onToggleModifier, disabled
   };
 
   return (
-    <div className="terminal-extra-keys" role="toolbar" aria-label={t("terminal.extraKeys")}>
+    <div className={onPaste ? "terminal-extra-keys has-paste" : "terminal-extra-keys"} role="toolbar" aria-label={t("terminal.extraKeys")}>
       {TERMINAL_EXTRA_KEY_ROWS.flat().map((key) => {
         const modifier = key === "ctrl" || key === "alt";
         return (
@@ -133,6 +135,22 @@ export function TerminalExtraKeys({ modifiers, onKey, onToggleModifier, disabled
           </button>
         );
       })}
+      {onPaste && (
+        <button
+          type="button"
+          disabled={disabled}
+          tabIndex={-1}
+          className="terminal-extra-keys-paste"
+          aria-label={t("terminal.paste")}
+          // 与其他按键一样保住终端焦点和软键盘；剪贴板读取在 click 时进行。
+          onPointerDown={(event) => event.preventDefault()}
+          onMouseDown={(event) => event.preventDefault()}
+          onContextMenu={(event) => event.preventDefault()}
+          onClick={onPaste}
+        >
+          PASTE
+        </button>
+      )}
     </div>
   );
 }

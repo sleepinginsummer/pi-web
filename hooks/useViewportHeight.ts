@@ -53,7 +53,10 @@ const SETTLE_DELAYS_MS = [48, 120, 240, 420, 720];
 /**
  * Keep the app height aligned with the visual viewport while a mobile keyboard
  * is open. iOS standalone PWAs can leave 100dvh at the layout viewport height,
- * which puts the composer behind the keyboard and may scroll the page itself.
+ * which puts the composer behind the keyboard, and may scroll the page itself.
+ *
+ * 未缩放时保留根节点滚动锁，页面被键盘动画顶偏后照旧拉回；只有放大（双指或自动缩放）
+ * 的页面才解开锁（`html[data-zoomed]`），让 Safari 能在文档层级平移可视区域（#2006）。
  */
 export function useViewportHeight(): void {
   useEffect(() => {
@@ -83,8 +86,14 @@ export function useViewportHeight(): void {
         delete root.dataset.keyboardOpen;
       }
 
-      const pageWasShifted = window.scrollX !== 0 || window.scrollY !== 0;
       const isUnscaled = Math.abs(viewport.scale - 1) < 0.01;
+      const isZoomedIn = !isUnscaled && viewport.scale > 1;
+      // 只有放大后的页面允许文档级平移；缩小的页面没有平移，保留滚动锁。
+      if (isZoomedIn) root.dataset.zoomed = "true";
+      else delete root.dataset.zoomed;
+
+      // 未缩放的页面维持原有行为：WebKit 可能在键盘动画后留下偏移，需要拉回原位。
+      const pageWasShifted = window.scrollX !== 0 || window.scrollY !== 0;
       if (pageWasShifted && isUnscaled) {
         window.scrollTo(0, 0);
       }
@@ -162,6 +171,7 @@ export function useViewportHeight(): void {
       settleTimers.clear();
       root.style.removeProperty("--app-viewport-height");
       delete root.dataset.keyboardOpen;
+      delete root.dataset.zoomed;
     };
   }, []);
 }

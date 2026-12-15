@@ -57,6 +57,21 @@ export function hasParentDirectorySegment(target: string): boolean {
   return target.split(separator).includes("..");
 }
 
+/**
+ * 判断 Windows 路径是否带有 NTFS 备用数据流或属性选择器（`:...`，如
+ * `::$INDEX_ALLOCATION`、`:$I30:$INDEX_ALLOCATION`、`::$DATA`）。
+ * Windows NTFS 上 `fs.statSync` / `fs.lstatSync` / `fs.realpathSync` 会把
+ * `<dir>::$INDEX_ALLOCATION` 解析成 `<dir>` 却保留后缀，导致针对 `.git`
+ * 或嵌套项目根的字符串检查漏判。非 Windows 路径里的 `:` 是普通文件名字符。
+ */
+export function hasWindowsStreamSegment(target: string): boolean {
+  if (process.platform !== "win32" && !isWindowsAbsolutePath(target)) return false;
+  // 去掉可选的扩展长度/设备前缀（`\\?\` 或 `\\.\`）和盘符（`C:`，Windows 上唯一合法的 `:`）。
+  const withoutPrefix = target.replace(/^[\\/]{2}[?.][\\/]/, "");
+  const afterDrive = /^[a-zA-Z]:/.test(withoutPrefix) ? withoutPrefix.slice(2) : withoutPrefix;
+  return afterDrive.includes(":");
+}
+
 export function isExistingPathWithinRoots(target: string, roots: Set<string>): boolean {
   if (hasParentDirectorySegment(target)) return false;
   let realTarget: string;

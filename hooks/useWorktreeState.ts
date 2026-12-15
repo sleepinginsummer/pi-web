@@ -2,7 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { WorktreeInfo, WorktreeState } from "@/lib/types";
-import { createWorktreeRequest, removeWorktreeRequest, WorktreeMutationError } from "../lib/worktree-client";
+import {
+  createWorktreeRequest,
+  directoryIssueFromListing,
+  fetchWorktreeListing,
+  removeWorktreeRequest,
+  WorktreeMutationError,
+  type WorktreeDirectoryIssue,
+} from "../lib/worktree-client";
+
+export { newSessionCwdIsGone, newSessionCwdOf, planNewSessionDirectory } from "../lib/worktree-client";
 
 interface WorktreeResponse extends Partial<WorktreeState> {
   error?: string;
@@ -49,6 +58,7 @@ export function selectMatchedWorktreeState(
  */
 export function useWorktreeState(cwd: string | null) {
   const [snapshot, setSnapshot] = useState<WorktreeState | null>(null);
+  const [removedDirectory, setRemovedDirectory] = useState<WorktreeDirectoryIssue | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
@@ -79,28 +89,48 @@ export function useWorktreeState(cwd: string | null) {
   useEffect(() => {
     if (!cwd) {
       setSnapshot(null);
+      setRemovedDirectory(null);
       return;
     }
 
     const controller = new AbortController();
-    fetch(`/api/worktrees?cwd=${encodeURIComponent(cwd)}`, { signal: controller.signal })
-      .then(async (response) => {
-        const data = await response.json() as WorktreeResponse;
-        if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
-        if (cwdRef.current === cwd) {
-          setSnapshot(parseWorktreeState(cwd, data));
+    let active = true;
+    void fetchWorktreeListing(cwd, fetch, controller.signal)
+      .then((result) => {
+        if (!active || controller.signal.aborted || cwdRef.current !== cwd) return;
+        if (result.kind === "error") {
+          console.error("加载 worktree 失败", { cwd, error: result.error });
+          setSnapshot(null);
+          setRemovedDirectory(null);
+          return;
         }
+        if (result.kind === "ok") setSnapshot(parseWorktreeState(cwd, result.body));
+        else setSnapshot(null);
+        // 目录不在了或工作树已移除：仍记录失效状态给新会话入口提示/回退；
+        // 当前会话历史由 ChatWindow 独立加载，不因这里失败而清空。
+        setRemovedDirectory(directoryIssueFromListing(result));
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (!active || controller.signal.aborted) return;
         console.error("加载 worktree 失败", { cwd, error });
         if (cwdRef.current === cwd) {
           setSnapshot(null);
+          setRemovedDirectory(null);
         }
       });
 
-    return () => controller.abort();
+    return () => {
+      active = false;
+      controller.abort();
+    };
   }, [cwd, refreshKey]);
 
-  return { snapshot: matchedSnapshot, create, remove };
+  const matchedRemovedDirectory = removedDirectory && removedDirectory.cwd === cwd ? removedDirectory : null;
+  return {
+    snapshot: matchedSnapshot,
+    removedCwd: matchedRemovedDirectory?.cwd ?? null,
+    removedDirectory: matchedRemovedDirectory,
+    create,
+    remove,
+  };
 }

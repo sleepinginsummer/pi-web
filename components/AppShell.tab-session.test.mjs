@@ -18,10 +18,17 @@ test("恢复会话更新 URL，显式新会话在本标签记住 cwd 与置顶�
 });
 
 test("刷新恢复空白草稿时把标签页里的置顶意图交给创建入口", () => {
-  assert.match(shell, /beginInitialCwd\(data\.cwd, \{ topPinOnCreate: initialNavigation\.newSessionTopPin === true \}\)/);
+  assert.match(shell, /beginInitialCwd\(validatedCwd, \{ topPinOnCreate: initialNavigation\.newSessionTopPin === true \}\)/);
   assert.match(shell, /withTabOpen\(initialNavigation, getTabOpen\(\)\)/);
   // 布局阶段先记下目录，避免首帧旧闭包把置顶意图覆盖成普通新建。
   assert.match(shell, /if \(next\.newSessionTopPin && next\.requestedCwd\) markInitialDraftTopPin\(next\.requestedCwd\)/);
+});
+
+test("移除工作树后新会话走目录选择，保留置顶意图并丢弃已经切走的结果", () => {
+  assert.match(shell, /planNewSessionDirectory\(cwd, removedDirectory\?\.cwd/);
+  assert.match(shell, /if \(plan\.needsFolderPicker\)[\s\S]*?setFolderRequest\(\{ key: sessionKey, \.\.\.options \}\)/);
+  assert.match(shell, /startNewSession\(id, plan\.cwd \?\? cwd, options\)/);
+  assert.match(shell, /await validateSessionDirectory\(path\);\s*if \(!isNavigationActive\(folderRequest\.key\)\) return;[\s\S]*?topPinOnCreate: folderRequest\.topPinOnCreate/);
 });
 
 test("创建完成回调捕获各自草稿的置顶意图，旧异步完成后不污染同目录新草稿", () => {

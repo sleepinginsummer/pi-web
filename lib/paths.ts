@@ -29,6 +29,14 @@ export function isWindowsAbsolutePath(filePath: string): boolean {
   return WINDOWS_ABSOLUTE_RE.test(filePath) || filePath.startsWith("\\\\") || filePath.startsWith("//");
 }
 
+/**
+ * `~/x` 以及 Windows 上的 `~\x` 都表示主目录下的 x。POSIX 上反斜杠是合法
+ * 文件名字符，因此只在 Windows 把 `~\` 当作主目录前缀。
+ */
+export function isHomeRelative(directory: string, platform: NodeJS.Platform = process.platform): boolean {
+  return directory.startsWith("~/") || (platform === "win32" && directory.startsWith("~\\"));
+}
+
 /** Rebuild an absolute filesystem path from Next.js catch-all route segments. */
 export function filePathFromApiSegments(segments: string[]): string {
   const joined = segments.join("/");

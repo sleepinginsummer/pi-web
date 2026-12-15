@@ -1,4 +1,6 @@
 import { randomUUID } from "crypto";
+import { execFile } from "child_process";
+import { readFile } from "fs/promises";
 import { homedir } from "os";
 import type { IPty } from "node-pty";
 import { getPowerShellConfig } from "@earendil-works/pi-coding-agent";
@@ -36,6 +38,31 @@ declare global {
 // ponytail: bounded replay; use terminal serialization if full-screen snapshots become necessary.
 const MAX_BACKLOG = 128 * 1024;
 export const TERMINAL_RECONNECT_MS = 120_000;
+
+/**
+ * 判断 shell 是否正在前台运行程序：pty 的前台进程组（tpgid）在提示符处是 shell 自己，
+ * 执行命令时是命令的进程组。不能看 shell 的子进程：提示主题可能在空闲提示符旁留有长期助手进程
+ * （powerlevel10k 的 gitstatusd、zsh-async worker），那样终端永远不会被回收；后台或暂停的作业也不算。
+ * Linux 从 /proc 读取 tpgid；macOS 调用 ps。Windows 没有对应检查，始终返回 false，到期照旧关闭。
+ */
+async function runsForegroundProgram(shellPid: number): Promise<boolean> {
+  if (process.platform === "win32") return false;
+  // pty 的 shell 是其会话的首进程，所以它的进程组 id 就是自己的 pid。
+  const foreign = (tpgid: number) => tpgid > 0 && tpgid !== shellPid;
+  try {
+    // "pid (comm) state ppid pgrp session tty_nr tpgid …"，comm 可能包含空格和括号。
+    const stat = await readFile(`/proc/${shellPid}/stat`, "utf8");
+    return foreign(Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[5]));
+  } catch {
+    // 非 Linux。
+  }
+  return new Promise((resolve) => {
+    execFile("ps", ["-o", "tpgid=", "-p", String(shellPid)], { timeout: 5000 }, (error, stdout) => resolve(!error && foreign(Number(stdout.trim()))));
+  });
+}
+
+/** 测试中可替换。 */
+export const terminalChecks = { runsForegroundProgram };
 
 function registry(): Map<string, TerminalRecord> {
   if (!globalThis.__piWebTerminals) {
@@ -85,8 +112,22 @@ function emit(record: TerminalRecord, event: TerminalEvent): void {
 function scheduleCleanup(id: string, record: TerminalRecord): void {
   if (record.cleanupTimer || record.listeners.size || registry().get(id) !== record) return;
   record.cleanupAt = Date.now() + TERMINAL_RECONNECT_MS;
-  record.cleanupTimer = setTimeout(() => killTerminal(id), TERMINAL_RECONNECT_MS);
+  record.cleanupTimer = setTimeout(() => void expire(id, record), TERMINAL_RECONNECT_MS);
   record.cleanupTimer.unref?.();
+}
+
+/**
+ * 超过 TERMINAL_RECONNECT_MS 没有监听连接。停在提示符的 shell 关闭；仍在前台运行程序
+ * （开发服务器、构建）的保留，并再过同样时间检查一次。
+ */
+async function expire(id: string, record: TerminalRecord): Promise<void> {
+  record.cleanupTimer = null;
+  record.cleanupAt = null;
+  const busy = !record.exited && await terminalChecks.runsForegroundProgram(record.pty.pid);
+  // 检查期间可能有新连接回来，或终端已被关闭。
+  if (record.listeners.size || record.cleanupTimer || registry().get(id) !== record) return;
+  if (busy) scheduleCleanup(id, record);
+  else killTerminal(id);
 }
 
 function dimension(value: number, fallback: number): number {

@@ -38,9 +38,14 @@ export async function listWindowsDrives(): Promise<BrowsableDirectory[]> {
   return candidates.filter((drive): drive is BrowsableDirectory => drive !== null);
 }
 
+/** `~/x`，以及 Windows 上的 `~\x`，都表示主目录下的 x；POSIX 上反斜杠只是普通文件名字符。 */
+export function isHomeRelative(directory: string, platform: NodeJS.Platform = process.platform): boolean {
+  return directory.startsWith("~/") || (platform === "win32" && directory.startsWith("~\\"));
+}
+
 export function normalizeDirectory(directory: string): string {
   if (directory === "~") return homedir();
-  if (directory.startsWith("~/")) return path.resolve(homedir(), directory.slice(2));
+  if (isHomeRelative(directory)) return path.resolve(homedir(), directory.slice(2));
   return path.resolve(directory);
 }
 

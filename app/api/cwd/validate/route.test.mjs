@@ -31,3 +31,17 @@ test("validated cwd responses include server-resolved project identity", async (
     projectKey: projectIdentityKey(cwd),
   });
 });
+
+
+test("on Windows, a ~\\ path is the folder under home, not under the server's cwd", { skip: process.platform !== "win32" }, async (t) => {
+  const inside = await mkdtemp(path.join(os.homedir(), ".pi-web-cwd-validate-"));
+  t.after(() => rm(inside, { recursive: true, force: true }));
+
+  const response = await POST(new Request("http://localhost/api/cwd/validate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cwd: `~\\${path.basename(inside)}` }),
+  }));
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).cwd, inside);
+});
