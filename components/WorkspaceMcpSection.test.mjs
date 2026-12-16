@@ -91,7 +91,8 @@ test("切换会话立即清空旧列表，迟到响应不覆盖新会话", async
   assert.match(container.textContent, /only-b/);
   assert.doesNotMatch(container.textContent, /only-a/);
   await render(null);
-  await expand();
+  // 栏目开合已保存在前端缓存：切到无会话的新实例仍保持展开，无需再次点击。
+  assert.ok(container.querySelector(".workspace-hud-sec-list"));
   assert.equal(requests.length, 2);
   assert.doesNotMatch(container.textContent, /only-b/);
   assert.match(container.textContent, /No MCP connections/);

@@ -344,7 +344,7 @@ async function withHudDom(t, renderInitial) {
   }
   const { createRoot } = await import("react-dom/client");
   const container = document.querySelector("#root");
-  const root = createRoot(container);
+  let root = createRoot(container);
   t.after(async () => {
     await React.act(() => root.unmount());
     window.close();
@@ -358,8 +358,13 @@ async function withHudDom(t, renderInitial) {
       root.render(React.createElement(I18nProvider, null, React.createElement(WorkspaceHud, props)));
     });
   };
+  const remount = async (props) => {
+    await React.act(() => root.unmount());
+    root = createRoot(container);
+    await render(props);
+  };
   await render(renderInitial);
-  return { container, render };
+  return { container, render, remount };
 }
 
 function makeStubSharedPolling(servers = []) {
@@ -743,4 +748,76 @@ test("产物行展示文件名和相对目录，整行悬浮保留全路径", as
   assert.equal(row.querySelector(".workspace-hud-row-main .workspace-hud-row-sub").textContent, "docs/plans");
   await React.act(() => row.click());
   assert.deepEqual(opened, [[filePath, "report.md"]]);
+});
+
+test("工作区卡片的折叠与栏目开合保存在前端缓存并对所有会话共享", async (t) => {
+  const git = {
+    branches: {
+      isGit: true,
+      projectRoot: "/repo",
+      currentBranch: "main",
+      isWorktree: false,
+      branches: ["main"],
+      canSwitch: true,
+    },
+    status: {
+      isGitRepository: true,
+      repositoryRoot: "/repo",
+      files: [{ filePath: "/repo/a.ts", status: "modified", code: "M", indexStatus: " ", worktreeStatus: "M" }],
+      additions: 3,
+      deletions: 1,
+    },
+    loading: false,
+    switchingBranch: false,
+    error: null,
+    refresh() {},
+    async switchBranch() { return { ok: true }; },
+  };
+  const baseProps = {
+    cwd: "/repo",
+    sessionId: "sess-a",
+    isNewSession: false,
+    git,
+    worktrees: [{ path: "/repo", branch: "main", isMain: true }],
+    artifacts: [],
+    onSwitchBranch: async () => ({ ok: true }),
+    onSelectWorktree() {},
+    onOpenFileDiff() {},
+    onOpenArtifactFile() {},
+    onHideArtifact() {},
+    onDeleteArtifactFile: async () => ({ ok: true }),
+    ...makeStubSharedPolling(),
+  };
+  const { container, render, remount } = await withHudDom(t, baseProps);
+  // 已有会话且有改动，未保存过偏好时仍按原逻辑展开。
+  assert.ok(container.querySelector(".workspace-hud-anchor.is-expanded"));
+
+  // 在 A 会话折叠整卡，选择写入前端缓存。
+  await React.act(() => container.querySelector(".workspace-hud-title-btn").click());
+  assert.ok(container.querySelector(".workspace-hud-collapsed"));
+  assert.equal(window.localStorage.getItem("pi-web:workspace-hud-collapsed"), "true");
+
+  // 切到另一条同样有改动的会话：保持折叠，不被会话活动默认展开。
+  await render({ ...baseProps, sessionId: "sess-b" });
+  assert.ok(container.querySelector(".workspace-hud-collapsed"));
+  assert.equal(container.querySelector(".workspace-hud-anchor.is-expanded"), null);
+
+  // 在 B 会话展开整卡和「Changed files」栏目，两个状态都写入前端缓存。
+  await React.act(() => container.querySelector(".workspace-hud-title-btn").click());
+  assert.ok(container.querySelector(".workspace-hud-anchor.is-expanded"));
+  const changesHeader = [...container.querySelectorAll(".workspace-hud-sec-header")]
+    .find((button) => button.textContent.includes("Changed files"));
+  assert.ok(changesHeader);
+  await React.act(() => changesHeader.click());
+  assert.ok(container.querySelector(".workspace-hud-sec-list"));
+  assert.equal(JSON.parse(window.localStorage.getItem("pi-web:workspace-hud-sections")).changes, true);
+  assert.equal(window.localStorage.getItem("pi-web:workspace-hud-collapsed"), "false");
+
+  // 真实切换会话时 ChatWindow 会重新挂载：新实例仍从缓存恢复展开状态和栏目开合。
+  await remount({ ...baseProps, sessionId: "sess-a" });
+  assert.ok(container.querySelector(".workspace-hud-anchor.is-expanded"));
+  assert.equal(container.querySelector(".workspace-hud-collapsed"), null);
+  const openSectionList = container.querySelector(".workspace-hud-sec-list");
+  assert.ok(openSectionList);
+  assert.match(openSectionList.textContent, /a\.ts/);
 });

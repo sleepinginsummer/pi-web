@@ -4,6 +4,12 @@ import React, { useId, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import { usePolledJson } from "@/hooks/usePolledJson";
 import type { SessionMcpServer, SessionMcpSnapshot } from "@/lib/session-mcp";
+import {
+  loadWorkspaceHudMcpExpandedServers,
+  loadWorkspaceHudMcpOpen,
+  saveWorkspaceHudMcpExpandedServers,
+  saveWorkspaceHudMcpOpen,
+} from "@/lib/workspace-hud-preference";
 
 const STATE_KEYS: Record<SessionMcpServer["state"], string> = {
   "not-connected": "workspaceHud.mcpNotConnected",
@@ -29,8 +35,8 @@ function mcpDotTone(state: SessionMcpServer["state"]): "ok" | "warn" | "err" | "
 /** 与工作区其它栏目共用折叠样式；组件仅在整卡展开时挂载，隐藏标签页暂停轮询。 */
 export function WorkspaceMcpSection({ sessionId }: { sessionId?: string | null }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  const [expandedServers, setExpandedServers] = useState<Record<string, boolean>>({});
+  const [open, setOpen] = useState(() => loadWorkspaceHudMcpOpen());
+  const [expandedServers, setExpandedServers] = useState<Record<string, boolean>>(() => loadWorkspaceHudMcpExpandedServers());
   const id = useId();
   const { data, error, refresh } = usePolledJson<SessionMcpSnapshot>(
     sessionId ? `/api/agent/${encodeURIComponent(sessionId)}?view=mcp` : null,
@@ -49,8 +55,16 @@ export function WorkspaceMcpSection({ sessionId }: { sessionId?: string | null }
   const countLabel = counts ? t("workspaceHud.mcpCounts", { connected: counts.connected, total: counts.total }) : t("workspaceHud.mcpStatusUnavailable");
   const countText = loading ? "…" : (!counts || (!snapshot && error)) ? "—" : `${counts.connected}/${counts.total}`;
 
+  const toggleOpen = () => {
+    const next = !open;
+    setOpen(next);
+    saveWorkspaceHudMcpOpen(next);
+  };
+
   const toggleServer = (key: string) => {
-    setExpandedServers((prev) => ({ ...prev, [key]: !prev[key] }));
+    const next = { ...expandedServers, [key]: !expandedServers[key] };
+    setExpandedServers(next);
+    saveWorkspaceHudMcpExpandedServers(next);
   };
 
   return (
@@ -62,7 +76,7 @@ export function WorkspaceMcpSection({ sessionId }: { sessionId?: string | null }
         title={countLabel}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
-        onClick={() => setOpen((value) => !value)}
+        onClick={toggleOpen}
       >
         <span className="workspace-hud-sec-left">
           <span aria-hidden="true">{open ? "▾" : "▸"}</span>

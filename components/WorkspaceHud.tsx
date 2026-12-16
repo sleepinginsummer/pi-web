@@ -12,6 +12,15 @@ import type { WorkspaceGitState } from "@/hooks/useWorkspaceGit";
 import type { SessionArtifact } from "@/lib/session-artifacts";
 import type { ExtensionWidgetItem, SessionInfo, WorktreeInfo } from "@/lib/types";
 import { WorkspaceMcpSection } from "./WorkspaceMcpSection";
+import {
+  loadWorkspaceHudCollapsed,
+  loadWorkspaceHudSections,
+  loadWorkspaceHudSubagentsVisible,
+  saveWorkspaceHudCollapsed,
+  saveWorkspaceHudSections,
+  saveWorkspaceHudSubagentsVisible,
+  type WorkspaceHudSectionKey,
+} from "@/lib/workspace-hud-preference";
 
 
 export interface ParsedTodoLine {
@@ -79,7 +88,7 @@ export interface WorkspaceHudProps {
   sharedBackground?: ReturnType<typeof useBackgroundCommands>;
 }
 
-type SectionKey = "changes" | "artifacts" | "servers" | "tasks" | "todos" | "subagents";
+type SectionKey = WorkspaceHudSectionKey;
 
 function formatShortTime(ts: number | undefined): string {
   if (!ts) return "";
@@ -143,16 +152,21 @@ export const WorkspaceHud = memo(function WorkspaceHud({
   const mobilePanelId = useId();
 
   // 新会话默认极简收起；手机端入口固定在顶栏，只有用户点击才展开工作区。
-  const [collapsed, setCollapsed] = useState<boolean>(() => (
-    isNewSession
-    || !(
-      artifacts.length > 0
-      || sessionMutationCount > 0
-      || (git.status?.files?.length ?? 0) > 0
-      || parseTodoWidgetLines(todoWidget).length > 0
-    )
-  ));
-  const userToggledRef = useRef(false);
+  // 用户手动切换过整卡折叠后，该选择存入当前浏览器并对所有会话生效，不再被会话切换或自动展开覆盖。
+  const hasCollapsedPreferenceRef = useRef(false);
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    const remembered = loadWorkspaceHudCollapsed();
+    hasCollapsedPreferenceRef.current = remembered !== null;
+    if (remembered !== null) return remembered;
+    return isNewSession
+      || !(
+        artifacts.length > 0
+        || sessionMutationCount > 0
+        || (git.status?.files?.length ?? 0) > 0
+        || parseTodoWidgetLines(todoWidget).length > 0
+      );
+  });
+  const userToggledRef = useRef(hasCollapsedPreferenceRef.current);
   const startedFromNewRef = useRef(isNewSession);
   const prevIsNewRef = useRef(isNewSession);
   const prevSessionIdRef = useRef<string | null | undefined>(sessionId);
@@ -160,16 +174,13 @@ export const WorkspaceHud = memo(function WorkspaceHud({
   const baselineServerInstancesRef = useRef<Set<string> | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [showSubagentsSection, setShowSubagentsSection] = useState(true);
+  const [showSubagentsSection, setShowSubagentsSection] = useState(() => loadWorkspaceHudSubagentsVisible());
+  const showSubagentsRef = useRef(showSubagentsSection);
+  showSubagentsRef.current = showSubagentsSection;
   const [openPicker, setOpenPicker] = useState<"branch" | "worktree" | null>(null);
-  const [sections, setSections] = useState<Record<SectionKey, boolean>>({
-    changes: false,
-    artifacts: false,
-    servers: false,
-    tasks: false,
-    todos: false,
-    subagents: false,
-  });
+  const [sections, setSections] = useState<Record<SectionKey, boolean>>(() => loadWorkspaceHudSections());
+  const sectionsRef = useRef(sections);
+  sectionsRef.current = sections;
   const [copiedPath, setCopiedPath] = useState(false);
   const [creatingWt, setCreatingWt] = useState(false);
   const [newWtBranch, setNewWtBranch] = useState("");
@@ -227,9 +238,18 @@ export const WorkspaceHud = memo(function WorkspaceHud({
   }, [isMobile, menuOpen, mobileOpen, openPicker, pendingDelete]);
 
   const toggleSection = useCallback((key: SectionKey) => {
-    setSections((prev) => ({ ...prev, [key]: !prev[key] }));
+    const next = { ...sectionsRef.current, [key]: !sectionsRef.current[key] };
+    sectionsRef.current = next;
+    setSections(next);
+    saveWorkspaceHudSections(next);
   }, []);
 
+  const toggleSubagentsSection = useCallback(() => {
+    const next = !showSubagentsRef.current;
+    showSubagentsRef.current = next;
+    setShowSubagentsSection(next);
+    saveWorkspaceHudSubagentsVisible(next);
+  }, []);
   const currentWorktree = useMemo(
     () => (cwd ? worktrees.find((wt) => wt.path === cwd) ?? null : null),
     [cwd, worktrees],
@@ -323,11 +343,11 @@ export const WorkspaceHud = memo(function WorkspaceHud({
 
     if (isNewSession) {
       if (!prevIsNew) {
-        userToggledRef.current = false;
+        userToggledRef.current = hasCollapsedPreferenceRef.current;
         startedFromNewRef.current = true;
         baselineGitSigRef.current = gitChangeSig;
         baselineServerInstancesRef.current = activeServerInstanceKeys ? new Set(activeServerInstanceKeys) : null;
-        setCollapsed(true);
+        if (!hasCollapsedPreferenceRef.current) setCollapsed(true);
       } else {
         // 新会话尚未发送消息前，仓库已有的未提交变更与已运行项目服务器均作为基线，不触发自动展开
         if (gitChangeSig !== null) {
@@ -354,19 +374,21 @@ export const WorkspaceHud = memo(function WorkspaceHud({
 
     if (prevSessionId !== sessionId) {
       // 直接切换到另一条已有会话：按该会话是否已有活动决定默认形态
-      userToggledRef.current = false;
+      userToggledRef.current = hasCollapsedPreferenceRef.current;
       startedFromNewRef.current = false;
       baselineGitSigRef.current = null;
       baselineServerInstancesRef.current = null;
       setMobileOpen(false);
-      setCollapsed(!(
-        hasArtifacts
-        || hasSessionFileMutations
-        || changedFiles.length > 0
-        || hasTodos
-        || activeServers.length > 0
-        || hasSessionRunningWork
-      ));
+      if (!hasCollapsedPreferenceRef.current) {
+        setCollapsed(!(
+          hasArtifacts
+          || hasSessionFileMutations
+          || changedFiles.length > 0
+          || hasTodos
+          || activeServers.length > 0
+          || hasSessionRunningWork
+        ));
+      }
     }
   }, [
     activeServerInstanceKeys,
@@ -382,7 +404,7 @@ export const WorkspaceHud = memo(function WorkspaceHud({
   ]);
 
   useEffect(() => {
-    if (isNewSession || userToggledRef.current || !collapsed) return;
+    if (isNewSession || userToggledRef.current || hasCollapsedPreferenceRef.current || !collapsed) return;
     if (startedFromNewRef.current) {
       if (baselineGitSigRef.current === null && gitChangeSig !== null) {
         baselineGitSigRef.current = gitChangeSig;
@@ -440,11 +462,16 @@ export const WorkspaceHud = memo(function WorkspaceHud({
       return;
     }
     userToggledRef.current = true;
-    setCollapsed((v) => !v);
-  }, [isMobile, mobileOpen]);
+    hasCollapsedPreferenceRef.current = true;
+    const next = !collapsed;
+    saveWorkspaceHudCollapsed(next);
+    setCollapsed(next);
+  }, [isMobile, mobileOpen, collapsed]);
 
   const handleExpandCollapsedCard = useCallback(() => {
     userToggledRef.current = true;
+    hasCollapsedPreferenceRef.current = true;
+    saveWorkspaceHudCollapsed(false);
     setCollapsed(false);
   }, []);
   // 判断待删除产物是否大概率已被 Git 追踪（在仓库内且不在 untracked 列表中）
@@ -1248,7 +1275,7 @@ export const WorkspaceHud = memo(function WorkspaceHud({
             <button
               type="button"
               className="composer-context-pop-toggle"
-              onClick={() => setShowSubagentsSection((v) => !v)}
+              onClick={toggleSubagentsSection}
             >
               <span>{t("workspaceHud.subagents")}</span>
               <span className={`composer-context-switch${showSubagentsSection ? " is-on" : ""}`} aria-hidden="true" />
