@@ -294,6 +294,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     setSessionTopPinned,
     moveTopPinnedSession,
     moveTopPinnedProject,
+    removeTopPinnedProject,
     setSessionPinColor,
     moveProject,
     collapsedProjects,
@@ -1345,6 +1346,8 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
                 collapsedGroups={collapsedTopPinnedProjects}
                 onSetGroupCollapsed={(identity, collapsedGroupsValue) => setCollapsedGroups("top-pinned-project", [identity], collapsedGroupsValue)}
                 onMoveProject={moveTopPinnedProject}
+                onRemoveProject={removeTopPinnedProject}
+                formatRemoveProjectLabel={(name) => t("sidebar.removePinnedProject", { name })}
                 onNewSession={(path) => handleNewSession(path, { topPinOnCreate: true })}
                 formatNewSessionLabel={(name) => t("sidebar.newPinnedSessionInProject", { name })}
                 treeProps={{

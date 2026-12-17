@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronRight, Folder, FolderOpen } from "lucide-react";
+import { ChevronRight, Folder, FolderOpen, Minus } from "lucide-react";
 import type { BackgroundActivityMap } from "@/hooks/useRunningSessions";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent, type ReactNode } from "react";
 import type { SessionInfo } from "@/lib/types";
@@ -256,6 +256,14 @@ function groupPinnedSessions(
     }
     groups.set(identity, { identity, path, name: path && path !== project?.path ? path.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? path : project?.name ?? "", tree: [node] });
   }
+  // 目录由偏好持有。优先沿用会话提供的原始路径和名称，只补空组。
+  for (const path of pinnedProjectOrder ?? []) {
+    const identity = portablePathIdentity(path);
+    if (!groups.has(identity)) {
+      const name = path.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? path;
+      groups.set(identity, { identity, path, name, tree: [] });
+    }
+  }
   const list = [...groups.values()];
   if (!pinnedProjectOrder || pinnedProjectOrder.length === 0) return list;
   const named = list.filter((group) => group.identity !== "");
@@ -274,6 +282,8 @@ export function PinnedSessionsSection({
   collapsedGroups: controlledCollapsedGroups,
   onSetGroupCollapsed,
   onMoveProject,
+  onRemoveProject,
+  formatRemoveProjectLabel,
   treeProps,
   onNewSession,
   formatNewSessionLabel,
@@ -286,6 +296,8 @@ export function PinnedSessionsSection({
   collapsedGroups?: ReadonlySet<string>;
   onSetGroupCollapsed?: (identity: string, collapsed: boolean) => void;
   onMoveProject?: (source: string, target: string, visibleIds: string[]) => void;
+  onRemoveProject?: (identity: string) => void;
+  formatRemoveProjectLabel?: (name: string) => string;
   treeProps: SessionTreeSharedProps;
   onNewSession?: (path: string) => void;
   formatNewSessionLabel?: (name: string) => string;
@@ -360,6 +372,8 @@ export function PinnedSessionsSection({
             key={group.identity}
             group={group}
             treeProps={treeProps}
+            onRemove={group.tree.length === 0 && onRemoveProject ? () => onRemoveProject(group.identity) : undefined}
+            removeLabel={formatRemoveProjectLabel?.(group.name)}
             onNewSession={onNewSession}
             formatNewSessionLabel={formatNewSessionLabel}
             layoutVersion={collapsedGroups}
@@ -381,9 +395,16 @@ export function PinnedSessionsSection({
   );
 }
 
+const pinnedGroupActionStyle: CSSProperties = {
+  width: 26, height: 26, padding: 0, marginRight: 2, flexShrink: 0,
+  display: "flex", alignItems: "center", justifyContent: "center",
+  border: 0, borderRadius: 5, background: "transparent", color: "var(--text-dim)", cursor: "pointer",
+};
 function PinnedProjectGroupSection({
   group,
   treeProps,
+  onRemove,
+  removeLabel,
   onNewSession,
   formatNewSessionLabel,
   layoutVersion,
@@ -393,6 +414,8 @@ function PinnedProjectGroupSection({
 }: {
   group: PinnedProjectGroup;
   treeProps: SessionTreeSharedProps;
+  onRemove?: () => void;
+  removeLabel?: string;
   onNewSession?: (path: string) => void;
   formatNewSessionLabel?: (name: string) => string;
   layoutVersion: ReadonlySet<string>;
@@ -498,6 +521,18 @@ function PinnedProjectGroupSection({
             <span data-pinned-group-name style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12, fontWeight: 600 }}>{group.name}</span>
             <span data-pinned-group-count style={{ flexShrink: 0, color: "var(--text-dim)", fontSize: 11, fontWeight: 500 }}>{group.tree.length}</span>
           </button>
+          {onRemove && (
+            <button
+              type="button"
+              data-pinned-group-remove
+              onClick={onRemove}
+              title={removeLabel}
+              aria-label={removeLabel}
+              style={pinnedGroupActionStyle}
+            >
+              <Minus size={12} aria-hidden="true" />
+            </button>
+          )}
           {onNewSession && (
             <button
               type="button"
@@ -505,21 +540,7 @@ function PinnedProjectGroupSection({
               onClick={() => onNewSession(group.path)}
               title={formatNewSessionLabel ? formatNewSessionLabel(group.name) : group.name}
               aria-label={formatNewSessionLabel ? formatNewSessionLabel(group.name) : group.name}
-              style={{
-                width: 26,
-                height: 26,
-                padding: 0,
-                marginRight: 2,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                border: 0,
-                borderRadius: 5,
-                background: "transparent",
-                color: "var(--text-dim)",
-                cursor: "pointer",
-                flexShrink: 0,
-              }}
+              style={pinnedGroupActionStyle}
             >
               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
                 <line x1="6" y1="1" x2="6" y2="11" />

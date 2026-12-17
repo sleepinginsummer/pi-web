@@ -19,7 +19,7 @@ test("共享 reducer 同时驱动乐观状态和服务端动作", () => {
 });
 
 test("普通更新通过 adapter 在冲突后有界重放", () => {
-  assert.match(source, /patchSidebarPreferencesWithRetry\(revisionRef\.current, pendingAction\)/);
+  assert.match(source, /patchSidebarPreferencesWithRetry\(revisionRef\.current, action\)/);
   assert.match(clientSource, /rebaseSidebarPreferenceAction\(first\.preferences, action\)/);
   assert.equal((clientSource.match(/if \(!first\.conflict\)/g) ?? []).length, 1);
 });
@@ -43,7 +43,7 @@ test("toggleSessionTopPinned 读取最新偏好 ref，未进列表的新置顶�
   assert.doesNotMatch(source, /!topPinnedSessionIdSet\.has\(sessionId\)/);
 });
 
-test("较旧的会话列表不会改乱服务端置顶项目组序，仅在明确取消置顶或删除最后一个置顶会话时清理", async () => {
+test("会话列表缺项、取消置顶和删除末条会话都保留目录，手动移除才清理", async () => {
   const { JSDOM } = await import("jsdom");
   const { createJiti } = await import("jiti");
   const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http://localhost" });
@@ -95,15 +95,18 @@ test("较旧的会话列表不会改乱服务端置顶项目组序，仅在明�
     assert.deepEqual(server.topPinnedProjectOrder, ["/repo-a", "/repo-b", "/repo-c"]);
     assert.equal(patches.length, 0);
 
-    // 明确取消置顶 b 后，同步清理 /repo-b。
     await act(async () => hook.result.current.toggleSessionTopPinned("b"));
     await act(async () => {});
-    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-a", "/repo-c"]);
+    assert.deepEqual(server.topPinnedSessionIds, ["a", "c"]);
+    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-a", "/repo-b", "/repo-c"]);
 
-    // 明确从完整列表移除 a 后，同步清理 /repo-a。
     await act(async () => hook.rerender({ sessions: [session("b"), session("c")] }));
     await act(async () => {});
-    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-c"]);
+    assert.deepEqual(server.topPinnedSessionIds, ["c"]);
+    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-a", "/repo-b", "/repo-c"]);
+    await act(async () => hook.result.current.removeTopPinnedProject("/repo-a"));
+    assert.deepEqual(server.topPinnedProjectOrder, ["/repo-b", "/repo-c"]);
+    assert.deepEqual(server.topPinnedSessionIds, ["c"]);
 
     cleanup();
   } finally {

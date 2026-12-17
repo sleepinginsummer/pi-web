@@ -691,6 +691,24 @@ test("Windows 当前 worktree 收起父组后再次定位，按等价路径展�
   assert.equal(screen.getByTitle(groups[0].path).getAttribute("aria-expanded"), "true");
 });
 
+test("置顶列表重开后保留空目录，只有空目录能手动移除，也能继续新建会话", () => {
+  const removed = [];
+  const created = [];
+  const session = { id: "s", cwd: "/work/b", created: "", modified: "", firstMessage: "会话", messageCount: 1 };
+  const { container } = render(React.createElement(I18nProvider, null, React.createElement(PinnedSessionsSection, {
+    sessions: [session], sessionOrder: ["s"], projectOrder: ["/work/a", "/work/b"],
+    onNewSession: (path) => created.push(path),
+    onRemoveProject: (path) => removed.push(path),
+    formatRemoveProjectLabel: (name) => "移除 " + name,
+    treeProps: { ...createProps().treeProps, resolveProject: () => ({ path: session.cwd, name: "b" }) },
+  })));
+  assert.deepEqual([...container.querySelectorAll("[data-pinned-group-count]")].map((node) => node.textContent), ["0", "1"]);
+  assert.equal(container.querySelectorAll("[data-pinned-group-remove]").length, 1);
+  fireEvent.click(container.querySelector("[data-pinned-group-new-session]"));
+  fireEvent.click(screen.getByRole("button", { name: "移除 a" }));
+  assert.deepEqual(created, ["/work/a"]);
+  assert.deepEqual(removed, ["/work/a"]);
+});
 test("PinnedSessionsSection 置顶分组与 worktree 子分组支持直接新建会话且不触发折叠", () => {
   const main = { id: "s-main", path: "/s/main.jsonl", cwd: "/repo", projectRoot: "/repo", isWorktree: false, created: "", modified: "2026-04-01T00:00:00Z", messageCount: 1, firstMessage: "主仓库" };
   const wt = { id: "s-wt", path: "/s/wt.jsonl", cwd: "/repo-worktrees/feat", projectRoot: "/repo", isWorktree: true, created: "", modified: "2026-04-02T00:00:00Z", messageCount: 1, firstMessage: "分支" };
