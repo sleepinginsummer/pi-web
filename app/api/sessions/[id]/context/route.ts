@@ -9,6 +9,8 @@ import { sessionExternalWritePayload } from "@/lib/session-external-write";
 import { attachTranscriptNotices, hasAnyNoticeEnabled, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
 import type { SessionEntry } from "@/lib/types";
 import { readSessionShadowMindEnabled } from "@/lib/shadow-session-protocol";
+import { computeSessionStats } from "@/lib/session-stats";
+import { sideOwnEntries } from "@/lib/side-session";
 
 export async function GET(
   req: Request,
@@ -125,6 +127,10 @@ export async function GET(
     const payload = JSON.stringify({
       context,
       leafId: activeLeafId,
+      // 翻旧页只扩展窗口，不更新累计值，也不必再遍历存活会话。
+      stats: before ? undefined : live
+        ? computeSessionStats(sideOwnEntries(live.entries as unknown as SessionEntry[]))
+        : indexed!.stats,
       totalActiveMs: live ? computeSessionTotalActiveMs(live.entries) : indexed!.totalActiveMs,
       // 平均吐字速度按整条活动分支算，与这一页取多少条无关：翻页改不了它。
       throughput: live

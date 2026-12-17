@@ -95,6 +95,7 @@ import {
   invalidateSessionContext,
   peekSessionContextCache,
 } from "@/lib/session-load-client";
+import { computeMessageStats, type SessionFileStats } from "@/lib/session-stats";
 import { withPageDeadline } from "@/lib/request-deadline";
 import { backfillFirstPage, mergeOlderPage, sameSessionView } from "@/lib/first-page-backfill";
 import { LatestContextLoader } from "@/lib/latest-context-loader";
@@ -752,7 +753,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     { sid: null, oldestEntryId: null, hasMore: false, turnsBefore: 0, loading: false, failed: false },
   );
   // 卸载时从 ref 读取最终已分页窗口，避免 mount effect 的闭包捕获首帧状态。
-  const viewSnapshotRef = useRef({ leafId: activeLeafId, page: historyPage, model: contextModel, thinkingLevel: "off", totalActiveMs: 0 });
+  const viewSnapshotRef = useRef({ leafId: activeLeafId, page: historyPage, model: contextModel, thinkingLevel: "off", totalActiveMs: 0, stats: undefined as SessionFileStats | undefined });
   // 仅正文订阅者处理增量，hook 自身不再因每帧文本更新而重渲。
   const [streamingStore] = useState(createStreamingStore);
   const dispatch = streamingStore.dispatch;
@@ -873,6 +874,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   /** 活动分支最近一次压缩之后的生成量。来自 /context 快照或实时状态，不随展示分页变化。 */
   const [sessionThroughput, setSessionThroughput] = useState<SessionThroughput | undefined>(undefined);
   const [sessionTotalActiveMs, setSessionTotalActiveMs] = useState(0);
+  const [fileStats, setFileStats] = useState<SessionFileStats>();
   const [extensionDialog, setExtensionDialog] = useState<ExtensionUiDialogRequest | null>(null);
   // 同步弹窗状态：settlement 判定需要知道当前是否有 dialog 在等用户输入
   const extensionDialogRef = useRef<ExtensionUiDialogRequest | null>(null);
@@ -1277,44 +1279,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       ...(totalActiveMs > 0 ? { totalActiveMs } : {}),
       ...(throughput ? { throughput } : {}),
     };
-    const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
-    let cost = 0;
-    let userMessages = 0;
-    let assistantMessages = 0;
-    let toolResults = 0;
-    let toolCalls = 0;
-    for (const msg of messages) {
-      if (msg.role === "user") userMessages += 1;
-      if (msg.role === "toolResult") toolResults += 1;
-      if (msg.role !== "assistant") continue;
-      assistantMessages += 1;
-      const u = (msg as import("@/lib/types").AssistantMessage).usage;
-      toolCalls += (msg as import("@/lib/types").AssistantMessage).content.filter((c) => c.type === "toolCall").length;
-      if (!u) continue;
-      tokens.input += u.input ?? 0;
-      tokens.output += u.output ?? 0;
-      tokens.cacheRead += u.cacheRead ?? 0;
-      tokens.cacheWrite += u.cacheWrite ?? 0;
-      cost += u.cost?.total ?? 0;
-    }
-    tokens.total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
-    if (tokens.total === 0 && messages.length === 0) return null;
+    // entryIds 与已持久化的历史一一对应，翻页时两者同步前插。只累加快照之后的实时消息。
+    if (!fileStats && !messages.length) return null;
+    const stats = computeMessageStats(messages, fileStats, fileStats ? entryIds.length : 0);
     return {
       sessionFile: details?.filePath || undefined,
       sessionId: sessionIdRef.current ?? session?.id ?? "",
       sessionName: session?.name,
-      userMessages,
-      assistantMessages,
-      toolCalls,
-      toolResults,
-      totalMessages: messages.length,
-      tokens,
-      cost,
+      ...stats,
       ...(contextUsage ? { contextUsage } : {}),
       ...(totalActiveMs > 0 ? { totalActiveMs } : {}),
       ...(throughput ? { throughput } : {}),
     } satisfies SessionStatsInfo;
-  }, [messages, sessionStatsOverride, contextUsage, liveTotalActiveMs, details?.filePath, session?.id, session?.name, sessionTotalActiveMs, sessionThroughput]);
+  }, [messages, fileStats, entryIds.length, sessionStatsOverride, contextUsage, liveTotalActiveMs, details?.filePath, session?.id, session?.name, sessionTotalActiveMs, sessionThroughput]);
 
   // 只让已成功读取的较新用量覆盖旧值；失败的新请求不影响仍在等待的旧请求。
   const applyContextUsage = useCallback((sid: string, runId: number, requestId: number, usage: AgentRuntimeState["contextUsage"]) => {
@@ -1509,6 +1486,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     contextVersionRef.current = snapshot.version;
     setContextVersion(snapshot.version);
     setSessionTotalActiveMs(snapshot.totalActiveMs ?? 0);
+    setFileStats(snapshot.stats);
+    viewSnapshotRef.current.stats = snapshot.stats;
     // 快照里的速度按整条活动分支算，与这一页取多少条无关。
     setSessionThroughput(snapshot.throughput);
     setActiveLeafId(leafId);
@@ -1884,6 +1863,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           thinkingLevel: savedView.thinkingLevel,
           model: savedView.model,
           totalActiveMs: savedView.totalActiveMs,
+          stats: savedView.stats,
           version: savedView.revision,
         };
         if (commitContextSnapshot(sid, optimisticSnapshot, savedView.leafId)) {
@@ -1942,6 +1922,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               setDetailsState(null);
               setActiveLeafId(null);
               setMessages([]);
+              setFileStats(undefined);
+              viewSnapshotRef.current.stats = undefined;
               setEntryIds([]);
               setBranchTailEntryIds(undefined);
               branchTailEntryIdsRef.current = undefined;
@@ -5801,13 +5783,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // viewSnapshotRef 是随会话推进的一份记录，清理时要的是它最新的值，
         // 所以这里刻意不预先捕获（捕获到的会是挂载那一刻的空快照）。
         // eslint-disable-next-line react-hooks/exhaustive-deps -- 清理需要 ref 的最新值
-        const { leafId, page, model, thinkingLevel, totalActiveMs } = viewSnapshotRef.current;
+        const { leafId, page, model, thinkingLevel, totalActiveMs, stats } = viewSnapshotRef.current;
         if (!agentRunningRef.current && !bashRunningRef.current && contextVersionRef.current
           && page.sid === sid && messagesRef.current.length === entryIdsRef.current.length) {
           setSessionViewSnapshot({ sessionId: sid, revision: contextVersionRef.current,
             messages: messagesRef.current, entryIds: entryIdsRef.current, leafId,
             oldestEntryId: page.oldestEntryId, hasMore: page.hasMore, turnsBefore: page.turnsBefore,
-            thinkingLevel, model, totalActiveMs, loadedEntryIds: entryIdsRef.current });
+            thinkingLevel, model, totalActiveMs, stats, loadedEntryIds: entryIdsRef.current });
         }
         if (agentRunningRef.current || bashRunningRef.current) deleteSessionViewSnapshot(sid);
         // After the snapshot above, so the bubble of a send given back leaves it.

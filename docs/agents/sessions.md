@@ -1,5 +1,7 @@
 # Sessions, branching and live events
 
+顶栏与输入框的累计用量来自 `/context` 首屏的 `stats`，包括已压缩历史和压缩费用，侧聊只算自身记录。存活会话按完整条目计算，其余复用内容索引。页面快照保留这份基准，`useAgentSession` 只追加 `entryIds.length` 之后的实时消息。翻旧页同步前插消息与 ID，不替换基准。
+
 ## 连接与发送诊断日志
 
 - `lib/request-diagnostics.ts` 为事件连接和消息提交生成 traceId，记录收到请求、固定阶段名、阶段/总耗时、每 5 秒的等待状态、客户端取消和最终结果；异常只记类型，不记消息正文、图片或任意上游错误文本。提交保留浏览器 requestId，与原有接受日志关联。

@@ -78,9 +78,10 @@ function finishStats(stats: SessionFileStats): SessionFileStats {
   return stats;
 }
 
-function computeMessageStats(messages: AgentMessage[]): SessionFileStats {
-  const stats = emptyStats();
-  for (const message of messages) {
+export function computeMessageStats(messages: AgentMessage[], base?: SessionFileStats, start = 0): SessionFileStats {
+  const stats = base ? { ...base, tokens: { ...base.tokens } } : emptyStats();
+  for (let i = start; i < messages.length; i++) {
+    const message = messages[i];
     if (message.role !== "custom") addMessage(stats, message);
   }
   return finishStats(stats);

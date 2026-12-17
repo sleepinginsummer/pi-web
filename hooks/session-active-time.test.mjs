@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-// fork：这些用例绑定上游 useAgentSession / onAgentRunComplete 的内部结构，fork 的实现不同，暂时跳过。
-import { skip as test } from "node:test";
+import test from "node:test";
+import { createJiti } from "jiti";
+const { computeMessageStats, createEmptySessionStats } = await createJiti(import.meta.url).import("../lib/session-stats.ts");
 import { Script, createContext } from "node:vm";
 import ts from "typescript";
 
@@ -16,20 +17,33 @@ function callback(name) {
   return new Script(ts.transpileModule(`(${node.initializer.arguments[0].getText(source)})`, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText);
 }
 
-function setup({ snapshotActiveMs, liveActiveMs, liveSessionId = "a", sessionId = "a" } = {}) {
+function setup({ snapshotActiveMs = 0, liveActiveMs, liveSessionId = "a", sessionId = "a",
+  fileStats = createEmptySessionStats(), messages = [], persisted = messages.length } = {}) {
   const context = createContext({
     sessionStatsOverride: null,
     contextUsage: null,
-    messages: [],
+    messages, entryIds: Array(persisted), fileStats, computeMessageStats,
     session: { id: sessionId, name: "s" },
     sessionIdRef: { current: sessionId },
     liveTotalActiveMs: liveActiveMs === undefined ? null : { sessionId: liveSessionId, value: liveActiveMs },
-    data: { sessionId, filePath: "", totalActiveMs: snapshotActiveMs, stats: { tokens: { total: 1 } }, context: { messages: [] } },
-    mergeSessionStats: (fileStats) => ({ ...fileStats, tokens: { total: 1 } }),
+    sessionTotalActiveMs: snapshotActiveMs, sessionThroughput: undefined, details: null,
   });
   return callback("sessionStats").runInContext(context)();
 }
 
+test("压缩和前插历史保留全量费用，实时消息只算一次", () => {
+  const fileStats = { ...createEmptySessionStats(), cost: 10 };
+  const reply = (total) => ({ role: "assistant", content: [], usage: { output: 2, cost: { total } } });
+  assert.equal(setup({ fileStats, messages: [reply(1)] }).cost, 10);
+  assert.equal(setup({ fileStats, messages: [reply(9), reply(1)] }).cost, 10);
+  const messages = [reply(9), reply(1), reply(2)];
+  const live = setup({ fileStats, messages, persisted: 2 });
+  assert.equal(live.cost, 12);
+  assert.equal(live.tokens.output, 2);
+  assert.equal(fileStats.tokens.output, 0);
+  assert.equal(setup({ fileStats: live, messages }).cost, 12);
+  assert.equal(setup({ fileStats: null, messages }).cost, 12);
+});
 test("a live reading ahead of the snapshot is shown while a run appends entries", () => {
   const stats = setup({ snapshotActiveMs: 383_100_000, liveActiveMs: 406_500_000 });
   assert.equal(stats.totalActiveMs, 406_500_000);

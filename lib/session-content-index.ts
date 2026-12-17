@@ -546,6 +546,7 @@ export interface IndexedContextPage {
   settings: Pick<SessionContext, "thinkingLevel" | "model">;
   shadowMindEnabled: boolean;
   totalActiveMs: number;
+  stats: SessionFileStats;
   /** 活动分支上最近一次压缩之后的生成量；与展示分页无关。 */
   throughput?: SessionThroughput;
   version: string;
@@ -620,6 +621,7 @@ export async function readIndexedContextPage(
     // 与 wrapper 的 getEntries() 一致：开关属于整个会话，不随分支或分页回退。
     shadowMindEnabled: index.records.findLast((record) => typeof record.shadowMindEnabled === "boolean")?.shadowMindEnabled ?? false,
     totalActiveMs: index.totalActiveMs,
+    stats: { ...index.ownStats, tokens: { ...index.ownStats.tokens } },
     version: index.version,
   };
 }

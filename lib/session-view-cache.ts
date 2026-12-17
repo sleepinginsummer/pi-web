@@ -29,7 +29,7 @@ export interface SessionViewSnapshot {
 	summaryTree?: unknown;
 	thinkingLevel: string;
 	model: { provider: string; modelId: string } | null;
-	stats?: unknown;
+	stats?: import("./session-stats").SessionFileStats;
 	totalActiveMs?: number;
 	/** Ids of history pages the user already paged in beyond the first window. */
 	loadedEntryIds: string[];

@@ -15,6 +15,7 @@ export interface SessionContextSnapshot {
   thinkingLevel: string;
   model: { provider: string; modelId: string } | null;
   totalActiveMs?: number;
+  stats?: import("./session-stats").SessionFileStats;
   /** 活动分支最近一次压缩之后的生成量；服务端按完整分支算，与本页条数无关。 */
   throughput?: SessionThroughput;
   shadowMindEnabled?: boolean;
@@ -271,7 +272,7 @@ export async function fetchSessionContext(
       const failure = await response.json().catch(() => null) as { error?: unknown } | null;
       throw new Error(typeof failure?.error === "string" ? failure.error : `HTTP ${response.status}`);
     }
-    const payload = await response.json() as { context: Omit<SessionContextSnapshot, "version">; leafId: string | null; totalActiveMs?: number; shadowMindEnabled?: boolean; throughput?: SessionThroughput; version?: string };
+    const payload = await response.json() as { context: Omit<SessionContextSnapshot, "version">; leafId: string | null; totalActiveMs?: number; stats?: SessionContextSnapshot["stats"]; shadowMindEnabled?: boolean; throughput?: SessionThroughput; version?: string };
     const version = payload.version ?? response.headers.get("X-Session-Version");
     if (!version) throw new Error("服务端会话上下文缺少版本");
     const entryIds = payload.context.entryIds ?? [];
@@ -287,6 +288,7 @@ export async function fetchSessionContext(
         entryIds,
         turnsBefore: typeof payload.context.turnsBefore === "number" ? payload.context.turnsBefore : 0,
         totalActiveMs: payload.totalActiveMs,
+        stats: payload.stats,
         throughput: payload.throughput,
         shadowMindEnabled: payload.shadowMindEnabled,
         version,
