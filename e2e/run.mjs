@@ -313,6 +313,9 @@ try {
         olderResponses.set(before, response);
       }
     });
+    // 桌面端先验证冷打开和大纲跳转。手机端直接翻页，先让会话就绪，避免建连时
+    // 从磁盘切到运行态的首屏补读覆盖刚翻出的历史，导致分页断言取到另一版窗口。
+    if (viewport.width <= 600) await post(`/api/agent/${LONG}`, { type: "get_state" });
     // Next dev cold-compiles the page and state route independently; allow both before judging hydration.
     const stateReady = page.waitForResponse(
       (response) => new URL(response.url()).pathname === `/api/sessions/${LONG}/state`,
