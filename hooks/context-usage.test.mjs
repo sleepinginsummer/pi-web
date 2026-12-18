@@ -42,6 +42,7 @@ function setup() {
     extensionStatusesRevisionRef: { current: 0 }, extensionWidgetsRevisionRef: { current: 0 },
     extensionStatusKeyRevisionsRef: { current: new Map() }, extensionWidgetKeyRevisionsRef: { current: new Map() },
     compactionEpochRef: { current: 0 }, lastAppliedRuntimeSeqRef: { current: 0 },
+    modelConfirmedThroughRef: { current: 0 }, modelSwitchPendingRef: { current: false }, setRuntimeModel() {},
     lastAppliedQueueSeqRef: { current: 0 }, lastAppliedThinkingSeqRef: { current: 0 },
     runtimeThinkingLevelSessionRef: { current: null }, thinkingChoiceRevisionRef: { current: 0 },
     runtimeBusySnapshotRef: { current: null },
@@ -58,6 +59,21 @@ function setup() {
   return { context, writes, requests, reply };
 }
 const usage = (tokens) => ({ percent: tokens / 100, contextWindow: 10_000, tokens });
+
+test("切模确认前的旧快照不能覆盖新模型，后续读取仍能跟随其他设备切模", () => {
+  const { context } = setup();
+  const models = [];
+  context.setRuntimeModel = value => models.push(value?.model.modelId ?? null);
+  const snapshot = id => ({ sessionId: "a", model: { provider: "synthetic", id } });
+  const delayed = context.beginRuntimeRead();
+  context.modelConfirmedThroughRef.current = context.runtimeReadSeqRef.current;
+  context.applyRuntimeSnapshot(delayed, snapshot("old"));
+  assert.deepEqual(models, []);
+  context.applyRuntimeSnapshot(context.beginRuntimeRead(), snapshot("deepseek"));
+  context.applyRuntimeSnapshot(context.beginRuntimeRead(), snapshot("other"));
+  context.applyRuntimeSnapshot(context.beginRuntimeRead(), undefined);
+  assert.deepEqual(models, ["deepseek", "other", null]);
+});
 
 test("a busy reconciliation refreshes context usage without settling the run", async () => {
   const state = setup();

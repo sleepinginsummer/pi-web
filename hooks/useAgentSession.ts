@@ -855,6 +855,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [systemPrompt, setSystemPrompt] = useState<string | null>(null);
   const [forkingEntryId, setForkingEntryId] = useState<string | null>(null);
   const [currentModelOverride, setCurrentModelOverride] = useState<{ provider: string; modelId: string } | null>(null);
+  // 历史模型可能已下架。运行时的实际选择单独保存，不让迟到的上下文覆盖它。
+  const [runtimeModel, setRuntimeModel] = useState<{ sessionId: string; model: SelectedModel } | null>(null);
+  const modelConfirmedThroughRef = useRef(0);
   const [modelSwitching, setModelSwitching] = useState(false);
   const [pendingModel, setPendingModel] = useState<{ provider: string; modelId: string } | null>(null);
   const [isCompacting, setIsCompacting] = useState(false);
@@ -1242,7 +1245,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setCustomToolNames(draftTools.custom);
   }, [customToolNames, initialPendingSettings?.tools, isNew, setToolPresetState, toolPreset]);
 
-  const currentModel = currentModelOverride ?? contextModel ?? pendingModel ?? null;
+  const liveModel = runtimeModel && runtimeModel.sessionId === session?.id ? runtimeModel.model : null;
+  const currentModel = currentModelOverride ?? liveModel ?? contextModel ?? pendingModel ?? null;
   const displayModel = isNew ? (newSessionModel ?? newSessionDefaultModel) : currentModel;
   const displayModelFastAvailable = displayModel
     ? modelList.find((model) => model.provider === displayModel.provider && model.id === displayModel.modelId)?.fastAvailable ?? false
@@ -1424,6 +1428,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       runtimeBusySnapshotRef.current = state !== undefined
         && (state.isStreaming === true || state.isPromptRunning === true || (state.runningCommands?.length ?? 0) > 0);
       lastAppliedRuntimeSeqRef.current = read.seq;
+      // 成功切模之前发出的读取仍可更新其他字段，但模型已经过期。
+      if (read.seq > modelConfirmedThroughRef.current && !modelSwitchPendingRef.current) {
+        const model = state?.model;
+        setRuntimeModel(model && state.sessionId === sessionIdRef.current && !state.extensionsInitializing
+          ? { sessionId: state.sessionId, model: { provider: model.provider, modelId: model.id } }
+          : null);
+      }
     }
     // 调用方需要知道档位这份快照到底算不算数：被跳过的旧档位不能再写回草稿或选择器。
     return { thinking: thinkingAdopted };
@@ -4672,6 +4683,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     };
     try {
       await sendAgentCommand(sid, { type: "set_model", provider, modelId });
+      modelConfirmedThroughRef.current = runtimeReadSeqRef.current;
+      setRuntimeModel({ sessionId: sid, model: target });
       // 档位由服务端在 set_model 里按「settings.json 的按模型档位 → enabledModels pin →
       // 最近用过的众数 → 切换前的档位」定下来（rpc-manager 的 applyModelDefaultThinking），
       // 这里之后的 reload / syncLiveState 读回来的就是它的结果。

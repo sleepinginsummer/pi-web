@@ -41,6 +41,7 @@ function setup({ deferUiUpdates = false } = {}) {
     setExtensionWidgets: value => update("widget", value),
     filterVisibleExtensionWidgets: value => value ?? [],
     runtimeReadSeqRef: { current: 0 }, lastAppliedRuntimeSeqRef: { current: 0 },
+    modelConfirmedThroughRef: { current: 0 }, modelSwitchPendingRef: { current: false }, setRuntimeModel() {},
     lastAppliedQueueSeqRef: { current: 0 }, lastAppliedThinkingSeqRef: { current: 0 },
     extensionStatusesRevisionRef: { current: 0 }, extensionWidgetsRevisionRef: { current: 0 },
     extensionStatusKeyRevisionsRef: { current: new Map() }, extensionWidgetKeyRevisionsRef: { current: new Map() },

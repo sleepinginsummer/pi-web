@@ -2178,7 +2178,7 @@ export class AgentSessionWrapper {
     }
     this.assertModelPreferenceWritable();
     const previous = this.inner.model;
-    // Reselecting an unchanged model writes nothing.
+    // 相同配置无需重设 SDK，手动选择仍由 set_model 核对分支记录。
     if (isDeepStrictEqual(previous, model)) return { id: model.id, provider: model.provider };
     const sameId = previous?.provider === model.provider && previous.id === model.id;
     const thinkingLevel = this.inner.agent.state?.thinkingLevel;
@@ -3329,7 +3329,14 @@ export class AgentSessionWrapper {
       case "set_model": {
         const { provider, modelId } = command as { provider: string; modelId: string };
         return this.enqueueModelPreference(async () => {
+          const previous = this.inner.model;
           const selected = await this.selectRuntimeModel(provider, modelId);
+          // 旧模型下架时 SDK 可能已回退到用户所选的模型。同身份重选不会走 SDK
+          // setModel，必须把用户确认的选择补到当前分支，否则重新打开仍会恢复旧模型。
+          if (previous?.provider === selected.provider && previous.id === selected.id) {
+            this.assertModelPreferenceWritable();
+            this.recordModelOnBranch();
+          }
           // 只有成功的手动选择才废弃启动目标；失败不能取消原本仍可完成的初始化。
           this.modelChoiceRevision += 1;
           this.startupModelPreferences = null;
