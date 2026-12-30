@@ -337,7 +337,7 @@ try {
   const showSidebar = page.getByRole("button", { name: "显示侧边栏", exact: true });
   if (await showSidebar.isVisible()) await showSidebar.click();
   // 在中文生产包上检查多选入口、二次确认及取消，保留会话供后续切换验证。
-  const select = page.locator('.sidebar-panel-head > button:first-child[aria-label="多选"]');
+  const select = page.locator('.sidebar-panel-actions > button:first-child[aria-label="多选"]');
   const beforeSelection = page.url();
   await select.click();
   const checkbox = page.locator(`[data-session-row][data-session-id="${ids[1]}"] input[type="checkbox"]`);

@@ -65,12 +65,13 @@ test("侧栏接管服务端首屏后恢复置顶，不用默认项目视图覆�
   assert.equal(title().textContent, "置顶");
   assert.equal(container.querySelector('[role="tab"][aria-selected="true"]').title, "置顶");
   assert.ok(!writes.includes("projects"));
-  const select = () => container.querySelector('.sidebar-panel-head > button:first-child[aria-label="多选"]');
+  const select = () => container.querySelector('.sidebar-panel-actions > button:first-child[aria-label="多选"]');
   assert.ok(select());
   await React.act(() => select().click());
   assert.equal(select().getAttribute("aria-pressed"), "true");
   assert.equal(container.querySelector(".sidebar-batch-actions button").disabled, true);
-  assert.equal(container.querySelectorAll(".sidebar-panel-actions button").length, 3);
+  assert.equal(container.querySelectorAll(".sidebar-panel-actions button").length, 4);
+  assert.equal(select().nextElementSibling.getAttribute("aria-label"), "定位到当前会话");
   await React.act(() => container.querySelector('[role="tab"][title="项目"]').click());
   assert.equal(window.localStorage.getItem(key), "projects");
   assert.equal(container.querySelector(".sidebar-batch"), null);

@@ -1110,6 +1110,14 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
         />
       )}
       <div className="sidebar-panel-head">
+        <div className="sidebar-panel-title">
+          <h2>{railTitle}</h2>
+          <span className="sidebar-panel-count">{railCount}</span>
+          {hasOtherWorkspaceActivity && (
+            <span className="sidebar-panel-activity" title={t("sidebar.newActivity")} aria-label={t("sidebar.newActivity")} />
+          )}
+        </div>
+        <div className="sidebar-panel-actions">
           {railView !== "messages" && (
             <button type="button" className={`sidebar-header-icon-btn${batch.selection ? " is-active" : ""}`}
               disabled={batch.busy} aria-pressed={!!batch.selection}
@@ -1125,14 +1133,6 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
               </svg>
             </button>
           )}
-        <div className="sidebar-panel-title">
-          <h2>{railTitle}</h2>
-          <span className="sidebar-panel-count">{railCount}</span>
-          {hasOtherWorkspaceActivity && (
-            <span className="sidebar-panel-activity" title={t("sidebar.newActivity")} aria-label={t("sidebar.newActivity")} />
-          )}
-        </div>
-        <div className="sidebar-panel-actions">
           <button
             type="button"
             onClick={handleLocateCurrentSession}
