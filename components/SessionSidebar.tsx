@@ -9,7 +9,10 @@ import { countFaviconUnread, syncFaviconBadge } from "@/lib/favicon-badge";
 import { useI18n } from "@/hooks/useI18n";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useSessionList } from "@/hooks/useSessionList";
+import { prefetchSessionView } from "@/lib/session-view-prefetch";
+import { isValidSessionId } from "@/lib/session-file-references-core";
 import { requestSessionDelete } from "@/lib/session-delete-client";
+import { SidebarSelection, useSidebarBatch } from "./SidebarSelection";
 import { useSidebarNavigation } from "@/hooks/useSidebarNavigation";
 import { reconcileSessionPreferenceOrder } from "@/lib/sidebar-preference-state";
 import type { RunningSessionTransitionEvent } from "@/hooks/useRunningSessionTransitions";
@@ -20,7 +23,7 @@ import { commitCustomProjectSelection } from "@/lib/custom-project-selection";
 import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
 import { DismissButton } from "./DismissButton";
 import type { FileExplorerHandle } from "./FileExplorer";
-import { LazyDirectoryPicker, LazyFileExplorer, LazyTeamSidebarSection, LazyTrashPanel } from "./lazy";
+import { LazyDirectoryPicker, LazyFileExplorer, LazyTeamSidebarSection, LazyTrashPanel, preloadDirectoryPicker } from "./lazy";
 import { PinnedSessionsSection, PROJECT_DRAG_TYPE, ProjectSection, type SessionTreeSharedProps } from "./ProjectSection";
 import { useReorderDrag } from "@/hooks/useReorderDrag";
 import { collectTopPinnedSessionIds } from "@/lib/session-tree";
@@ -398,6 +401,9 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     [...unreadMarks.keys()].filter((id) => !subagentSessionIds.has(id)),
   ), [unreadMarks, subagentSessionIds]);
   const unreadRevisionRef = useRef(0);
+  // 轮询只保留一拍的完成时间。消息可能要等团队名单，和未读标记共用本次快照。
+  const completionTimesRef = useRef(new Map<string, number>());
+  const getCompletionTime = useCallback((id: string) => completionTimesRef.current.get(id) ?? 0, []);
   const explorerRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileExplorerRef = useRef<FileExplorerHandle>(null);
 
@@ -557,17 +563,19 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     unreadRevisionRef.current = runningSessionTransitions.revision;
     const { completedInBackground, started } = runningSessionTransitions;
     if (completedInBackground.length > 0) {
+      const times = new Map(completedInBackground.map((id) => [id, getUnreadMarkTime(id) || getServerNow()]));
+      completionTimesRef.current = times;
       setUnreadMarks((previous) => {
         const next = new Map(previous);
-        for (const sessionId of completedInBackground) {
-          if (!subagentSessionIds.has(sessionId)) next.set(sessionId, getUnreadMarkTime(sessionId));
+        for (const [sessionId, time] of times) {
+          if (!subagentSessionIds.has(sessionId)) next.set(sessionId, time);
         }
         return withoutReadMarks(next, readAt);
       });
     }
     // 新会话开始运行或后台会话完成时刷新列表；当前会话完成由 ChatWindow 刷新。
     if (completedInBackground.length > 0 || started.length > 0) void loadSessions(false);
-  }, [getUnreadMarkTime, loadSessions, readAt, runningSessionTransitions, subagentSessionIds]);
+  }, [getServerNow, getUnreadMarkTime, loadSessions, readAt, runningSessionTransitions, subagentSessionIds]);
 
   useEffect(() => {
     setUnreadMarks((previous) => withoutReadMarks(previous, readAt));
@@ -591,6 +599,13 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
 
 
   const restoredRef = useRef(false);
+  // 直达链接已给出目标。正文和列表摘要并行，只有列表确认会话存在才选中。
+  // 复用悬停预取的去重与失效机制，手动切换和非标准旧 ID 仍走原入口。
+  useEffect(() => {
+    if (initialSessionId && !restoredRef.current && !skipInitialProjectSelection && isValidSessionId(initialSessionId)) {
+      prefetchSessionView(initialSessionId);
+    }
+  }, [initialSessionId, skipInitialProjectSelection]);
 
   /** Resolve the project root for a cwd from the freshest data available */
   const projectRootFor = useCallback((cwd: string | null): string | null => {
@@ -701,6 +716,24 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
       setCustomPathValidating(false);
     }
   }, [addProject, allSessions, customPathValue, customPathValidating, knownProjects]);
+
+  useEffect(() => {
+    if (loading) return;
+    let idle: number | undefined;
+    let timer: number | undefined;
+    const frame = window.requestAnimationFrame(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        idle = window.requestIdleCallback(preloadDirectoryPicker);
+      } else {
+        timer = window.setTimeout(preloadDirectoryPicker, 200);
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (idle !== undefined) window.cancelIdleCallback(idle);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [loading]);
 
   const handleCustomPathClick = useCallback(() => {
     setCustomPathValue(loadLastCustomCwd());
@@ -822,7 +855,8 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
   const sidebarMessages = useSidebarMessages({
     sessions: visibleSessions,
     unreadSessionIds,
-    getUnreadMarkTime,
+    unreadMarks,
+    getUnreadMarkTime: getCompletionTime,
     awaitingInputSessionIds: allAwaitingInputSessionIds,
     subagentSessionIds,
     completedTransitions: runningSessionTransitions,
@@ -847,6 +881,15 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     runningSessionIds,
   }), [sidebarMessages.messages, pinnedIds, topPinnedIds, teamMemberSessionIds, awaitingInputSessionIds, runningSessionIds]);
 
+  const batch = useSidebarBatch(railView, visibleSessions, teams, (removed, message) => {
+    setSessionDeleteError(message);
+    if (removed.length) {
+      removeSessions(removed);
+      for (const id of removed) onSessionDeleted?.(id);
+    }
+    void loadTeams();
+    void loadSessions(false);
+  });
   const railTitle = railView === "messages"
     ? t("sidebar.messages")
     : railView === "pinned"
@@ -1067,6 +1110,21 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
         />
       )}
       <div className="sidebar-panel-head">
+          {railView !== "messages" && (
+            <button type="button" className={`sidebar-header-icon-btn${batch.selection ? " is-active" : ""}`}
+              disabled={batch.busy} aria-pressed={!!batch.selection}
+              title={t("sidebar.batchSelect")} aria-label={t("sidebar.batchSelect")}
+              onClick={() => {
+                setSessionSearchOpen(false);
+                setSessionSearchQuery("");
+                setSessionDeleteError(null);
+                batch.toggleMode();
+              }}>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m2 6 2 2 4-5M11 6h11M2 16l2 2 4-5M11 16h11" />
+              </svg>
+            </button>
+          )}
         <div className="sidebar-panel-title">
           <h2>{railTitle}</h2>
           <span className="sidebar-panel-count">{railCount}</span>
@@ -1095,7 +1153,11 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           </button>
           <button
             type="button"
-            onClick={() => setSessionSearchOpen((open) => !open)}
+            disabled={batch.busy}
+            onClick={() => {
+              if (batch.selection) batch.toggleMode();
+              setSessionSearchOpen((open) => !open);
+            }}
             className={`sidebar-header-icon-btn${sessionSearchOpen ? " is-active" : ""}`}
             title={t("sidebar.toggleSessionSearch")}
             aria-label={t("sidebar.toggleSessionSearch")}
@@ -1126,6 +1188,8 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           {railView === "projects" && (
             <button
               type="button"
+              onMouseEnter={preloadDirectoryPicker}
+              onFocus={preloadDirectoryPicker}
               onClick={handleCustomPathClick}
               className="sidebar-header-icon-btn"
               title={t("sidebar.customPath")}
@@ -1139,6 +1203,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           )}
         </div>
       </div>
+      {batch.controls}
 
       {sessionSearchOpen && (
         <div className="sidebar-search-bar">
@@ -1167,6 +1232,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           <DismissButton onClick={() => setSessionDeleteError(null)} title={t("sidebar.dismiss")} />
         </div>
       )}
+      <SidebarSelection.Provider value={batch.selection}>
       <SessionSearch
         open={sessionSearchOpen}
         query={sessionSearchQuery}
@@ -1404,6 +1470,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
       </div>
       </div>
       </SessionSearch>
+      </SidebarSelection.Provider>
 
       {/* File Explorer section：消息视图是全局通知，不显示文件 dock */}
       {railView !== "messages" && (selectedCwdProp || selectedCwd) && (

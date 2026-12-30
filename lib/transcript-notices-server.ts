@@ -66,11 +66,58 @@ function isUsage(value: unknown): value is AgentUsage {
     && isRecord(value.cost);
 }
 
-function assistantMessageOf(entry: SessionEntry): UsageMessage | undefined {
+// 索引和存活会话共用同一套扫描规则。仅持久化提醒依据，不复制正文、工具结果或整段诊断。
+export interface NoticeFields {
+  message?: { role: string } | UsageMessage;
+  dropped?: DroppedReasoning;
+  summary?: boolean | string;
+  display?: boolean;
+  kind?: string;
+  provider?: string;
+  model?: string;
+  timestamp?: string;
+  note?: string;
+  usage?: AgentUsage;
+}
+
+type NoticeEntry = NoticeFields & { id: string; parentId: string | null; type: string };
+
+function noticeUsage(value: unknown): AgentUsage | undefined {
+  if (!isUsage(value)) return undefined;
+  const { input, output, cacheRead, cacheWrite, cost } = value;
+  return { input, output, cacheRead, cacheWrite, cost: {
+    input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total,
+  } };
+}
+
+export function projectNoticeFields(entry: SessionEntry): NoticeFields | undefined {
+  switch (entry.type) {
+    case "message": {
+      const message = assistantMessageOf(entry);
+      if (!message) return entry.message?.role ? { message: { role: entry.message.role } } : undefined;
+      const { provider, model, timestamp, stopReason } = message;
+      return {
+        message: { role: "assistant", provider, model, timestamp, stopReason, usage: noticeUsage(message.usage)! },
+        dropped: getDroppedReasoning(message),
+      };
+    }
+    case "usage": {
+      if (entry.kind !== "cache_warm") return undefined;
+      const { kind, provider, model, timestamp, note } = entry;
+      return { kind, provider, model, timestamp, note, usage: noticeUsage(entry.usage) };
+    }
+    case "compaction": return { usage: noticeUsage(entry.usage) };
+    case "branch_summary": return { summary: Boolean(entry.summary), usage: noticeUsage(entry.usage) };
+    case "custom_message": return { display: entry.display };
+  }
+}
+
+function assistantMessageOf(entry: NoticeEntry): UsageMessage | undefined {
   if (entry.type !== "message") return undefined;
-  const message = entry.message as unknown as Record<string, unknown>;
+  const message = entry.message;
+  if (!message || typeof message !== "object" || !("usage" in message)) return undefined;
   if (message.role !== "assistant" || !isUsage(message.usage)) return undefined;
-  return message as unknown as UsageMessage;
+  return message;
 }
 
 function detectMiss(prev: PreviousRequest | undefined, message: UsageMessage, models: NoticeModelLookup): CacheMiss | undefined {
@@ -116,7 +163,7 @@ function asPreviousRequest(message: UsageMessage, reportedCache: boolean): Previ
  * other branches included, as the TUI reads it). `misses` is keyed by entry id.
  */
 export function scanCacheMisses(
-  entries: readonly SessionEntry[],
+  entries: readonly NoticeEntry[],
   models: NoticeModelLookup,
 ): { prev: PreviousRequest | undefined; misses: Map<string, CacheMiss> } {
   let prev: PreviousRequest | undefined;
@@ -135,7 +182,7 @@ export function scanCacheMisses(
         prev = {
           promptTokens,
           modelKey: `${entry.provider}/${entry.model}`,
-          timestamp: Date.parse(entry.timestamp),
+          timestamp: Date.parse(entry.timestamp ?? ""),
           reportedCache: true,
         };
       }
@@ -222,10 +269,10 @@ function summaryCostNotice(source: "compaction" | "branch_summary", usage: unkno
 }
 
 /** An entry the chat shows as a message of its own, which notices can follow. */
-function rendersStandalone(entry: SessionEntry): boolean {
+function rendersStandalone(entry: NoticeEntry): boolean {
   switch (entry.type) {
     case "message": {
-      const role = (entry.message as { role?: string }).role;
+      const role = entry.message?.role;
       return role !== "toolResult" && role !== "system";
     }
     case "compaction":
@@ -233,7 +280,7 @@ function rendersStandalone(entry: SessionEntry): boolean {
     case "branch_summary":
       return Boolean(entry.summary);
     case "custom_message":
-      return entry.display;
+      return Boolean(entry.display);
     default:
       return false;
   }
@@ -252,14 +299,14 @@ function pushNotice(map: Map<string, TranscriptNotice[]>, entryId: string, notic
  * result is drawn inside its call), so it lands on the same message on any page.
  */
 export function collectTranscriptNotices(
-  entries: readonly SessionEntry[],
+  entries: readonly NoticeEntry[],
   models: NoticeModelLookup,
   options: { leafId?: string | null } = {},
 ): Map<string, TranscriptNotice[]> {
   const notices = new Map<string, TranscriptNotice[]>();
-  const byId = new Map<string, SessionEntry>();
+  const byId = new Map<string, NoticeEntry>();
   for (const entry of entries) byId.set(entry.id, entry);
-  const ancestor = (entry: SessionEntry, match: (candidate: SessionEntry) => boolean): SessionEntry | undefined => {
+  const ancestor = (entry: NoticeEntry, match: (candidate: NoticeEntry) => boolean): NoticeEntry | undefined => {
     let current = entry.parentId ? byId.get(entry.parentId) : undefined;
     // 环检测：父链成环时停在原处，别把渲染卡死。
     const visited = new Set<string>();
@@ -290,10 +337,10 @@ export function collectTranscriptNotices(
         if (!message || message.stopReason === "aborted" || message.stopReason === "error") break;
         const miss = misses.get(entry.id);
         if (miss) pushNotice(notices, entry.id, cacheMissNotice(miss));
-        const dropped = getDroppedReasoning(message);
+        const dropped = entry.dropped ?? getDroppedReasoning(message);
         if (dropped) {
           const previous = ancestor(entry, (candidate) => Boolean(assistantMessageOf(candidate)));
-          const previousDropped = previous?.type === "message" ? getDroppedReasoning(previous.message) : undefined;
+          const previousDropped = previous?.dropped ?? getDroppedReasoning(previous?.message);
           pushNotice(notices, entry.id, reasoningDroppedNotice(dropped, previousDropped));
         }
         break;
@@ -460,7 +507,7 @@ export function shownNotices(list: readonly TranscriptNotice[], settings: Notice
  * catalog price, and taken from the file alone, so every read of the session
  * prices it the same.
  */
-function sessionCacheReadPrices(entries: readonly SessionEntry[]): NoticeModelLookup {
+function sessionCacheReadPrices(entries: readonly NoticeEntry[]): NoticeModelLookup {
   const perMillion = new Map<string, number>();
   for (const entry of entries) {
     const message = assistantMessageOf(entry);
@@ -479,7 +526,7 @@ function sessionCacheReadPrices(entries: readonly SessionEntry[]): NoticeModelLo
  * What the session itself paid for a cache read, then `models`: the live reply
  * and every later read of the file price a miss alike.
  */
-export function withSessionPrices(entries: readonly SessionEntry[], models?: NoticeModelLookup): NoticeModelLookup {
+export function withSessionPrices(entries: readonly NoticeEntry[], models?: NoticeModelLookup): NoticeModelLookup {
   const fromSession = sessionCacheReadPrices(entries);
   return {
     getModel: (provider, modelId) => fromSession.getModel(provider, modelId) ?? models?.getModel(provider, modelId),
@@ -502,6 +549,10 @@ export function readSessionTranscriptNotices(options: {
   const settings = readNoticeSettings(options.cwd);
   if (!NOTICE_SETTING_KEYS.some((key) => settings[key])) return undefined;
   const all = collectTranscriptNotices(options.entries, withSessionPrices(options.entries, options.models), { leafId: options.leafId });
+  return filterTranscriptNotices(all, settings);
+}
+
+export function filterTranscriptNotices(all: Map<string, TranscriptNotice[]>, settings: NoticeSettings) {
   const notices = new Map<string, TranscriptNotice[]>();
   for (const [entryId, list] of all) {
     const shown = shownNotices(list, settings);

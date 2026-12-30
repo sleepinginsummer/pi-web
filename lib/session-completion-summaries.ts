@@ -2,6 +2,7 @@ export interface SessionCompletionSummary {
   sessionId: string;
   title: string;
   preview: string;
+  failed?: boolean;
 }
 
 /** 轮询每 2.5 秒带上全部条目，上限同时约束响应体积和内存。 */

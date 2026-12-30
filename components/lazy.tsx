@@ -15,6 +15,7 @@
 // - options 必须是字面量：抽成共享常量会被编译期检查拒绝（invalid-dynamic-options-type）。
 
 import dynamic from "next/dynamic";
+import { useState, type ComponentProps } from "react";
 
 const NoPlaceholder = () => null;
 
@@ -36,11 +37,35 @@ export const LazyTrashPanel = dynamic(
   { ssr: false, loading: NoPlaceholder },
 );
 
+let pickerModule: Promise<typeof import("./DirectoryPicker")> | undefined;
+let readyPicker: typeof import("./DirectoryPicker").DirectoryPicker | undefined;
+
+function loadDirectoryPicker() {
+  return pickerModule ??= import("./DirectoryPicker").then(module => {
+    readyPicker = module.DirectoryPicker;
+    return module;
+  }).catch((error) => {
+    pickerModule = undefined;
+    throw error;
+  });
+}
+
+export function preloadDirectoryPicker() {
+  // 预加载失败不打断侧栏，真正打开时重新尝试。
+  void loadDirectoryPicker().catch(error => console.debug("目录选择器预加载失败", error));
+}
+
 /** 目录选择器（components/DirectoryPicker.tsx）。 */
-export const LazyDirectoryPicker = dynamic(
-  () => import("./DirectoryPicker").then((module) => ({ default: module.DirectoryPicker })),
+const DeferredDirectoryPicker = dynamic(
+  () => loadDirectoryPicker().then((module) => ({ default: module.DirectoryPicker })),
   { ssr: false, loading: NoPlaceholder },
 );
+
+export function LazyDirectoryPicker(props: ComponentProps<typeof DeferredDirectoryPicker>) {
+  // 已加载的模块直接挂载，避免首次点击仍等待 Suspense。一次打开只选一次组件，防止重挂载丢失输入。
+  const [Picker] = useState(() => readyPicker ?? DeferredDirectoryPicker);
+  return <Picker {...props} />;
+}
 
 /** 顶栏的分支导航（components/BranchNavigator.tsx）。 */
 export const LazyBranchNavigator = dynamic(

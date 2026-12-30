@@ -1739,6 +1739,10 @@ pre, code {
 .markdown-code-line-text {
   flex: 1 1 0;
   min-width: 0;
+}
+/* Streaming, lazy loading and unsupported languages share the plain fence. */
+.markdown-code-plain,
+.markdown-code-line-text {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -6752,6 +6756,35 @@ html.dark .workspace-hud-diff-del, [data-theme="dark"] .workspace-hud-diff-del {
   padding-bottom: var(--explorer-bar-height);
 }
 
+.sidebar-batch {
+  flex: none;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.sidebar-batch-actions {
+  display: flex;
+  align-items: center;
+  min-height: var(--top-bar-height);
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.sidebar-batch-actions span { margin-right: auto; font-weight: 600; }
+.sidebar-batch-actions button {
+  min-height: 32px;
+  padding: 0 6px;
+  color: var(--accent);
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+}
+.sidebar-batch-actions button[data-danger="true"] { color: var(--ansi-red); }
+.sidebar-batch-actions button:disabled { opacity: .45; cursor: default; }
+.sidebar-batch-actions button:hover:not(:disabled) { background: var(--bg-hover); }
+.sidebar-batch [role="alert"] { padding-bottom: 8px; line-height: 1.5; }
+@media (pointer: coarse) {
+  .sidebar-batch-actions button { min-height: 44px; }
+}
 .sidebar-panel-head {
   flex: none;
   display: flex;

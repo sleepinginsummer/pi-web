@@ -68,12 +68,13 @@ test("renders structured model-data diagnostics at the presentation layer", () =
   assert.match(html, /future/);
 });
 
+function findInitializer(node, name) {
+  if (ts.isVariableDeclaration(node) && node.name.getText() === name) return node.initializer;
+  return ts.forEachChild(node, child => findInitializer(child, name));
+}
+
 test("follow-up shortcuts preserve newline, IME, mobile and completion behavior", () => {
   const source = ts.createSourceFile("ChatInput.tsx", readFileSync(new URL("./ChatInput.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  function findInitializer(node, name) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(source) === name) return node.initializer;
-    return ts.forEachChild(node, child => findInitializer(child, name));
-  }
   // 同时执行实际菜单优先级表达式和键盘回调，避免测试另造一份判定逻辑。
   const palette = findInitializer(source, "activeInputPalette").getText(source);
   const callback = findInitializer(source, "handleKeyDown").arguments[0].getText(source);
@@ -81,6 +82,11 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
     compilerOptions: { target: ts.ScriptTarget.ES2020 },
   }).outputText);
   const cases = [
+    ["PageUp pages the transcript", { key: "PageUp" }, {}, "up"],
+    ["PageDown pages the transcript", { key: "PageDown" }, {}, "down"],
+    ["a scrolling draft keeps PageUp", { key: "PageUp", currentTarget: { value: "long", scrollHeight: 100, clientHeight: 40 } }, {}, "native"],
+    ["a menu keeps PageUp", { key: "PageUp" }, { historyMenuOpen: true }, "native"],
+    ["an unmatched slash query keeps arrow keys", { key: "ArrowRight" }, { slashMenuOpen: true, slashQuery: "missing", displayedSlashCommands: [] }, "native"],
     ["Enter steers", {}, {}, "steer"],
     ["Alt+Enter follows up", { altKey: true }, {}, "followup"],
     ["idle Alt+Enter sends", { altKey: true }, { isStreaming: false }, "send"],
@@ -139,7 +145,9 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
       isComposingRef: { current: false }, lastCompositionEndAtRef: { current: 0 },
       textareaRef: { current: null },
       extensionUiOpen: false,
-      activeInputPalette: null,
+      activeInputPalette: null, slashCommandsLoading: false,
+      isInterruptKey: () => false, onAbort() { action = "abort"; },
+      onScrollTranscript(direction) { action = direction; },
       argumentCompletions: [], argumentCompletionIndex: 0, applyArgumentCompletion() {},
       argumentCompletionOwnsEscape: () => false,
       argumentCompletionSuppressedRef: { current: null },
@@ -160,12 +168,33 @@ test("follow-up shortcuts preserve newline, IME, mobile and completion behavior"
     });
     handler({
       key: "Enter", shiftKey: false, altKey: false, ctrlKey: false, metaKey: false,
+      currentTarget: { value: "" },
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() { action = "prevented"; },
       ...keys,
     });
     assert.equal(action, expected, name);
   }
+});
+
+test("pasting files keeps image fallback and sends only documents through the attachment path", async () => {
+  const source = ts.createSourceFile("ChatInput.tsx", await readFile(new URL("./ChatInput.tsx", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const callback = findInitializer(source, "handlePaste").arguments[0].getText(source);
+  const script = new Script(ts.transpileModule(`(${callback})`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText);
+  const calls = [];
+  const target = {
+    compact: false,
+    processImageFiles(files, options) { calls.push([files[0].name, options.clipboardFallback]); },
+    onAttachFiles(files) { calls.push(files.map(f => f.name).join(",")); },
+  };
+  const event = { preventDefault() { calls.push("handled"); }, clipboardData: { items: [
+    { kind: "string", type: "text/plain" },
+    ...[new File([], "photo", { type: "image/png" }), new File([], "notes.pdf"), null]
+      .map((file) => ({ kind: "file", getAsFile: () => file })),
+  ] } };
+  script.runInNewContext(target)(event);
+  script.runInNewContext({ ...target, compact: true })(event);
+  assert.deepEqual(calls, ["handled", ["photo", true], "notes.pdf"]);
 });
 
 test("file mention insertion uses one native undoable edit", () => {

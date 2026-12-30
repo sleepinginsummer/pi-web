@@ -2,9 +2,12 @@
 // ?tail bounds the returned chain, ?before rewinds the walk and excludes its own
 // boundary so prepending the page never duplicates it. Data behavior is covered
 // end-to-end in lib/session-reader.pagination.test.mjs; here we assert the route wires
-// the params through to buildSessionContext (excludeLeaf on ?before).
+// the params through to the shared history page reader.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { createJiti } from "jiti";
 
@@ -19,14 +22,119 @@ const { buildSessionContext } = await jiti.import("@/lib/session-reader");
 test("context route parses ?tail and ?before, excluding the boundary on paging", () => {
   assert.match(routeSrc, /const tail = Number\.isFinite\(rawTail\) && rawTail > 0 \? Math\.min\(rawTail, 1000\) : 50/);
   assert.match(routeSrc, /const before = url\.searchParams\.get\("before"\)/);
-  assert.match(routeSrc, /readIndexedContextPage\(filePath, \{ leafId, before, tail \}, indexedFile \?\? undefined\)/);
+  assert.match(routeSrc, /readIndexedContextPage\(filePath, \{ leafId, before, tail, through \}, indexedFile \?\? undefined\)/);
   assert.doesNotMatch(routeSrc, /readIndexedSessionDetails\(/);
-  assert.match(routeSrc, /const activeLeafId = leafId \?\? live\?\.leafId \?\? indexed!\.leafId/);
+  assert.match(routeSrc, /const activeLeafId = leafId \?\? \(live \? live\.leafId : indexed!\.leafId\)/);
   assert.match(routeSrc, /buildSessionContext\(entries, contextLeafId, \{/);
-  assert.match(routeSrc, /excludeLeaf: Boolean\(before && live\)/);
+  assert.match(routeSrc, /historyPageStart\(liveById, activeLeafId, before\)/);
   assert.match(routeSrc, /leafId: activeLeafId/);
   assert.match(routeSrc, /"Server-Timing"/);
   assert.match(routeSrc, /"X-Session-Version": version/);
+});
+
+test("through returns the same bounded target window from disk and a live session, respecting branches and freshness", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-web-target-context-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const registry = globalThis.__piSessions;
+  process.env.PI_CODING_AGENT_DIR = root;
+  const id = "history-target-test";
+  const { cacheSessionPath, invalidateSessionPathCache } = await jiti.import("@/lib/session-reader");
+  t.after(async () => {
+    invalidateSessionPathCache(id);
+    globalThis.__piSessions = registry;
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  });
+  const { GET } = await jiti.import("./[id]/context/route.ts");
+  const timestamp = "2026-01-01T00:00:00Z";
+  const entries = Array.from({ length: 3000 }, (_, i) => ({ type: "message", id: `e${i}`, parentId: i ? `e${i - 1}` : null,
+    timestamp, message: { role: "user", timestamp: i, content: `message ${i}` } }));
+  entries.splice(30, 0, { ...entries[29], id: "sibling" });
+  const file = join(root, "session.jsonl");
+  await writeFile(file, [{ type: "session", version: 3, id, cwd: root, timestamp }, ...entries].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  cacheSessionPath(id, file);
+  const read = (through, etag = "") => GET(new Request(`http://localhost/api/sessions/${id}/context?through=${through}&tail=5`, { headers: { "if-none-match": etag } }), { params: Promise.resolve({ id }) });
+  const wrapper = { isAlive: () => true, diskFreshness: () => "current", cwd: root,
+    inner: { sessionManager: { getEntries: () => entries, getLeafId: () => "e2999", getTree: () => assert.fail("jump built a tree") } } };
+  for (const live of [false, true]) {
+    globalThis.__piSessions = new Map(live ? [[id, wrapper]] : []);
+    const response = await read("e12");
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body.error));
+    assert.deepEqual(body.context.entryIds, ["e10", "e11", "e12", "e13", "e14"]);
+    assert.equal(body.context.turnsBefore, 10);
+    assert.equal(body.newerEntryId, "e15");
+    assert.equal(body.leafId, "e2999");
+    assert.equal((await (await read("sibling", response.headers.get("etag"))).json()).context, null);
+    for (const through of ["e29", "e1"]) {
+      const foreign = await (await read(`${through}&leafId=sibling&before=e31`)).json();
+      assert.equal(foreign.leafId, "sibling");
+      assert.equal(foreign.context, null);
+    }
+    const ordinary = async (before) => (await GET(new Request(`http://localhost/api/sessions/${id}/context?leafId=sibling&before=${before}&tail=2`), { params: Promise.resolve({ id }) })).json();
+    assert.deepEqual((await ordinary("e31")).context.entryIds, []);
+    assert.deepEqual((await ordinary("sibling")).context.entryIds, ["e27", "e28"]);
+    const older = await (await read("e27&leafId=sibling&before=e28")).json();
+    assert.deepEqual(older.context.entryIds, ["e23", "e24", "e25", "e26", "e27"]);
+    assert.equal((await (await read("e28&leafId=sibling&before=e28")).json()).context, null);
+  }
+  wrapper.diskFreshness = () => "changed";
+  wrapper.isRunning = () => true;
+  assert.equal((await read("e12")).status, 409);
+});
+
+test("context pages stop at the same cycle edge on disk and live, including target windows", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-web-cycle-context-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const registry = globalThis.__piSessions;
+  process.env.PI_CODING_AGENT_DIR = root;
+  const id = "history-cycle-test";
+  const { cacheSessionPath, invalidateSessionPathCache } = await jiti.import("@/lib/session-reader");
+  t.after(async () => {
+    invalidateSessionPathCache(id);
+    globalThis.__piSessions = registry;
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  });
+  const { GET } = await jiti.import("./[id]/context/route.ts");
+  const timestamp = new Date(0).toISOString();
+  const entries = ["a", "b", "c", "d"].map((id, i) => ({ id, parentId: "cabc"[i], type: "message",
+    timestamp, message: { role: "user", content: id, timestamp: i } }));
+  const file = join(root, "session.jsonl");
+  await writeFile(file, [{ type: "session", version: 3, id, cwd: root, timestamp }, ...entries].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  cacheSessionPath(id, file);
+  const wrapper = { isAlive: () => true, diskFreshness: () => "current", cwd: root, sessionFile: file,
+    inner: { sessionManager: { getEntries: () => entries, getLeafId: () => "d", getTree: () => [] } } };
+  const read = async (query) => {
+    const response = await GET(new Request(`http://localhost/api/sessions/${id}/context?${query}`), { params: Promise.resolve({ id }) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  for (const live of [false, true]) {
+    globalThis.__piSessions = new Map(live ? [[id, wrapper]] : []);
+    for (const [leafId, path] of [["d", "abcd"], ["b", "cab"]]) {
+      for (const tail of [1, 2, 4]) {
+        let before = "";
+        for (let end = path.length; end > 0; end -= tail) {
+          const { context } = await read(`leafId=${leafId}&tail=${tail}${before}`);
+          const start = Math.max(0, end - tail);
+          assert.deepEqual(context.entryIds, [...path.slice(start, end)]);
+          assert.equal(context.hasMore, start > 0);
+          assert.equal(context.turnsBefore, start);
+          before = `&before=${context.oldestEntryId}`;
+        }
+        assert.deepEqual((await read(`leafId=${leafId}&tail=${tail}${before}`)).context.entryIds, []);
+      }
+    }
+    assert.equal((await read("before=b&through=c")).context, null);
+    const hit = await read("through=a&tail=2");
+    assert.deepEqual(hit.context.entryIds, ["a", "b"]);
+    assert.equal(hit.context.hasMore, false);
+    assert.equal(hit.newerEntryId, "c");
+    assert.equal(entries[0].parentId, "c");
+  }
 });
 
 test("存活会话的 304 判断发生在建树之前", () => {
@@ -37,7 +145,7 @@ test("存活会话的 304 判断发生在建树之前", () => {
   assert.ok(snapshotIndex > probeIndex, "304 之后才建快照");
   assert.match(routeSrc, /if \(ifNoneMatch === etag\) \{/);
   // 带 before 的分页请求不参与 304（要拿到下一页，不是复用上一页）。
-  assert.match(routeSrc, /const ifNoneMatch = before \? null : req\.headers\.get\("if-none-match"\);/);
+  assert.match(routeSrc, /const ifNoneMatch = before \|\| through \? null : req\.headers\.get\("if-none-match"\);/);
 });
 
 test("context route: ?before pages upward without duplicating the boundary", () => {

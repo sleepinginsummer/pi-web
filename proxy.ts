@@ -5,7 +5,7 @@ import {
 } from "@/lib/request-security";
 import { isPreviewAssetAuthenticated } from "@/lib/html-preview-auth";
 import { pageFramingHeaders } from "@/lib/frame-ancestors";
-import { getSafeInternalPath } from "@/lib/web-auth-redirect";
+import { getSafeInternalPath, loginUrlFor, SIGNED_OUT_CODE } from "@/lib/web-auth-redirect";
 import { isWebPasswordEnabled } from "@/lib/web-auth";
 import {
   verifyPersistedWebSessionToken,
@@ -34,7 +34,7 @@ function isPublicPath(pathname: string): boolean {
 
 function unauthorizedApiResponse(): NextResponse {
   return NextResponse.json(
-    { error: "Unauthorized" },
+    { error: "Unauthorized", code: SIGNED_OUT_CODE },
     { status: 401, headers: { "Cache-Control": "no-store" } },
   );
 }
@@ -85,9 +85,7 @@ function routeRequest(request: NextRequest): NextResponse {
   if (authenticated || isPreviewAssetAuthenticated(request, password)) return NextResponse.next();
   if (apiRequest) return unauthorizedApiResponse();
 
-  const loginUrl = new URL("/login", request.url);
-  if (pathname !== "/") loginUrl.searchParams.set("next", `${pathname}${search}`);
-  return NextResponse.redirect(loginUrl);
+  return NextResponse.redirect(new URL(loginUrlFor({ pathname, search }), request.url));
 }
 
 export const config = {

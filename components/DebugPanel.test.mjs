@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import "./__fixtures__/css-modules.mjs";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createJiti } from "jiti";
@@ -380,6 +381,14 @@ test("one boxed word per stream and provider: this page's first and filled, othe
   assert.match(strip, /aria-label="File watches: 1"><span class="debug-badge is-muted" title="File watches: 1">File<\/span><\/span>/);
   assert.match(strip, /aria-label="Terminals: 1 [^"]*"><span class="debug-badge is-muted" title="Terminals: 1 [^"]*">Term<\/span><\/span>/);
   assert.ok(titles(strip).some((title) => title.startsWith("Timers: idle 10m 00s · heartbeat 15s\n3 alive · 1 closing · 0 starting")));
+});
+
+test("the terminal tooltip counts shared streams while keeping one badge per shell", () => {
+  const answer = reply();
+  answer.server.terminals = { ...answer.server.terminals, count: 2, listeners: 2 };
+  const strip = serverHead(render({ server: server({ reply: answer }) }));
+  assert.equal(strip.match(/>Term<\/span>/g)?.length, 2);
+  assert.ok(ariaLabels(strip).includes("Terminals: 2 · 1 streams · 0 detached · 0 exited"), ariaLabels(strip).join("\n"));
 });
 
 test("a starting stream is dashed amber, one dropping events amber; past the cap the rest is a count", () => {

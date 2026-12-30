@@ -9,6 +9,7 @@ import type { WorktreeInfo } from "@/lib/types";
 export interface ComposerContextPillProps {
   cwd?: string | null;
   isNewSession: boolean;
+  onWorkspaceIntent?: () => void;
   git?: WorkspaceGitState | null;
   worktrees?: WorktreeInfo[];
   onSwitchBranch?: (branch: string) => Promise<{ ok: boolean; error?: string }>;
@@ -33,6 +34,7 @@ function worktreeBranchDisplay(worktree: WorktreeInfo): string {
 export const ComposerContextPill = memo(function ComposerContextPill({
   cwd,
   isNewSession,
+  onWorkspaceIntent,
   git,
   worktrees = [],
   onSwitchBranch,
@@ -125,7 +127,7 @@ export const ComposerContextPill = memo(function ComposerContextPill({
   };
 
   return (
-    <div ref={rootRef} className="composer-context-pill" role="group" aria-label={t("workspaceHud.composerBarLabel")}>
+    <div ref={rootRef} onPointerDownCapture={onWorkspaceIntent} onFocusCapture={onWorkspaceIntent} onClickCapture={onWorkspaceIntent} className="composer-context-pill" role="group" aria-label={t("workspaceHud.composerBarLabel")}>
       {/* 文件夹 */}
       <button
         type="button"

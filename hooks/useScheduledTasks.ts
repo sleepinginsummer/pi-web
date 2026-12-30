@@ -11,7 +11,7 @@ const POLL_MS = 5000;
  * created by the agent's tools and fired by the server, so there is no event
  * to wait for.
  */
-export function useScheduledTasks(cwd: string | null | undefined) {
+export function useScheduledTasks(cwd: string | null | undefined, autoPoll = true) {
   // 操作失败单独记：轮询刷新只清读取错误，不该把「删除失败」这类提示一并抹掉。
   const [actionError, setActionError] = useState<string | null>(null);
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
@@ -21,6 +21,7 @@ export function useScheduledTasks(cwd: string | null | undefined) {
   const { data, error, refresh } = usePolledJson<ScheduledTaskListResponse>(
     cwd ? `/api/scheduled-tasks?cwd=${encodeURIComponent(cwd)}` : null,
     (snapshot) => snapshot && !snapshot.tasks.some(isScheduledTaskPending) ? 30_000 : POLL_MS,
+    autoPoll,
   );
 
   useEffect(() => {

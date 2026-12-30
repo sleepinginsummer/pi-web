@@ -2,15 +2,13 @@ import { isAbsolute } from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import { getAllowedFileRoots, isExistingFilePathAllowed, isFilePathAllowed, isWindowsAbsolutePath } from "@/lib/file-access";
 import {
-  authorizeGitBranchMutation,
   extractGitErrorMessage,
   listLocalBranchesInDir,
-  resolveGitWorktreeTopLevel,
+  readBranchContext,
   switchGitBranchSafely,
 } from "@/lib/git-branches";
 import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
 import { updateCachedSessionProject } from "@/lib/session-reader";
-import { invalidateProjectCache, resolveProject } from "@/lib/worktree";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -27,9 +25,7 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    invalidateProjectCache(cwd);
-    const project = await resolveProject(cwd);
-    const worktreeTopLevel = await resolveGitWorktreeTopLevel(cwd);
+    const { project, worktreeTopLevel, canSwitch } = await readBranchContext(cwd);
     const isGit = Boolean(worktreeTopLevel || project.branch || project.headCommit || project.isWorktree || project.isTopLevel);
     if (!isGit) {
       return NextResponse.json({
@@ -41,9 +37,6 @@ export async function GET(request: NextRequest) {
         canSwitch: false,
       });
     }
-    // canSwitch 与 POST 共用同一套 Git 写操作授权核验，不受浏览白名单扩张影响
-    const mutationAuth = await authorizeGitBranchMutation(cwd);
-    const canSwitch = mutationAuth.ok;
     const currentBranch = project.branch ?? (project.headCommit ? `detached@${project.headCommit}` : null);
     const branches = canSwitch && worktreeTopLevel ? await listLocalBranchesInDir(worktreeTopLevel) : (currentBranch ? [currentBranch] : []);
     if (project.branch && !branches.includes(project.branch)) {

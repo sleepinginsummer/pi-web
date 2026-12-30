@@ -40,7 +40,7 @@ function clamp(modelKey, level) {
     ?? "off";
 }
 
-async function setup() {
+async function setup({ validation, defaultId = "plain" } = {}) {
   mock.timers.reset();
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   resetSessionContextCacheForTests();
@@ -72,6 +72,7 @@ async function setup() {
   globalThis.fetch = async (requestUrl, init = {}) => {
     const url = new URL(requestUrl, "http://pi.test");
     if (url.pathname === "/api/models") {
+      if (validation) await validation.promise;
       return json({
         models: { "local/plain": "Plain", "local/qwen": "Qwen", "local/other": "Other" },
         modelList: [
@@ -79,7 +80,7 @@ async function setup() {
           { id: "qwen", name: "Qwen", provider: "local", providerName: "Local", fastAvailable: false },
           { id: "other", name: "Other", provider: "local", providerName: "Local", fastAvailable: false },
         ],
-        defaultModel: { provider: "local", modelId: "plain" },
+        defaultModel: { provider: "local", modelId: defaultId },
         defaultThinkingLevel: "medium",
         thinkingLevels: LEVELS,
         thinkingLevelMaps: {},
@@ -92,7 +93,10 @@ async function setup() {
     }
     if (url.pathname === "/api/agent/new") {
       const body = JSON.parse(init.body);
-      if (body.operation === "create") return json({ kind: "runtime-created", success: true, sessionId: "s1" });
+      if (body.operation === "create") {
+        server.creation = body;
+        return json({ kind: "runtime-created", success: true, sessionId: "s1" });
+      }
       return json({
         kind: "ready",
         success: true,
@@ -162,6 +166,7 @@ async function setup() {
   // 在全新输入框里先完成模型目录加载（默认模型/默认档位都来自这里）。
   assert.ok(hook.result.modelState.model, "模型目录已加载");
   // 打开系统面板一类的入口：在输入框背后初始化 runtime（isNew 仍为 true，但已有会话身份）。
+  server.beforeCreation = hook.result.modelState;
   const loading = systemPromptLoader?.();
   assert.ok(loading, "拿到了系统提示词加载入口");
   await flush();
@@ -193,6 +198,29 @@ async function setup() {
   };
   return { hook, server, commands, pendingEvents, flush, changeModel, changeThinkingLevel, teardown };
 }
+
+test("后台校验期间可见上次默认模型，创建请求不带缓存模型、pin 或 Fast", async () => {
+  const seed = await setup({ defaultId: "qwen" });
+  seed.teardown();
+  const validation = Promise.withResolvers();
+  const env = await setup({ validation, defaultId: "other" });
+  try {
+    assert.equal(env.server.beforeCreation.model.modelId, "qwen");
+    assert.equal(env.server.beforeCreation.list.length, 3);
+    assert.equal(env.server.beforeCreation.availableThinkingLevels, null);
+    assert.ok(env.server.creation);
+    for (const key of ["model", "thinkingLevel", "thinkingLevelModel", "fastEnabled"]) {
+      assert.equal(Object.hasOwn(env.server.creation, key), false, key);
+    }
+    validation.resolve();
+    await env.flush();
+    assert.equal(env.hook.result.modelState.model.modelId, "plain");
+    assert.deepEqual(env.hook.result.modelState.availableThinkingLevels, LEVELS["local:plain"]);
+  } finally {
+    validation.resolve();
+    env.teardown();
+  }
+});
 
 test("新会话在输入框背后启动后，切模型保留手选思考强度；切回 Auto 发送自动档位", async () => {
   const env = await setup();

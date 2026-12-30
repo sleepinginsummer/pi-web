@@ -28,7 +28,8 @@ export async function GET(
 ) {
   const { id } = await params;
   if (req.signal.aborted) return new Response(null, { status: 204 });
-  const holderParam = new URL(req.url).searchParams.get("holder");
+  const query = new URL(req.url).searchParams;
+  const holderParam = query.get("holder");
   const holder = isValidLivenessHolder(holderParam) ? holderParam : null;
   const diagnostics = traceRequest("event_stream", { sessionId: id, holder, ...describeStreamClient(req.headers) }, req.signal);
 
@@ -55,6 +56,8 @@ export async function GET(
 
   const stream = createAgentEventStream(req, id, sessionPromise, {
     diagnostics,
+    outputDeltas: query.get("outputDeltas") === "1",
+    deferImages: query.get("deferImages") === "1",
     holder,
     ...describeStreamClient(req.headers),
     onEvent: (event) => {
@@ -66,7 +69,8 @@ export async function GET(
   return new Response(stream, {
     headers: {
       "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
+      "Cache-Control": "no-cache, no-transform",
+      "X-Accel-Buffering": "no",
       Connection: "keep-alive",
     },
   });

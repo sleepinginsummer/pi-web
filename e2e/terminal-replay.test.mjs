@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { newContext } from "./browser-context.mjs";
 import { createJiti } from "jiti";
 
 const { createTerminalReplayGate } = await createJiti(import.meta.url).import("../lib/terminal-client.ts");
 
 test("真实 xterm 在回放完成前禁用输入，就绪后完整接收键入和粘贴", async () => {
-  const browser = await chromium.launch();
+  const channel = process.env.E2E_BROWSER_CHANNEL?.trim();
+  const browser = await chromium.launch(channel ? { channel } : {});
   try {
-    const page = await browser.newPage();
+    const context = await newContext(browser);
+    const page = await context.newPage();
     await page.setContent('<div id="terminal" style="width:600px;height:300px"></div>');
     await page.addStyleTag({ path: fileURLToPath(new URL("../node_modules/@xterm/xterm/css/xterm.css", import.meta.url)) });
     await page.addScriptTag({ path: fileURLToPath(new URL("../node_modules/@xterm/xterm/lib/xterm.js", import.meta.url)) });

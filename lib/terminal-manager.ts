@@ -6,6 +6,7 @@ import type { IPty } from "node-pty";
 import { getPowerShellConfig } from "@earendil-works/pi-coding-agent";
 import { samePath } from "./paths";
 import type { DebugServerGlobal } from "./debug-types";
+import { sanitizeProjectCommandEnvironment } from "./project-command-env";
 import { TerminalBacklog } from "./terminal-backlog";
 
 export type TerminalEvent =
@@ -77,18 +78,19 @@ function registry(): Map<string, TerminalRecord> {
   return globalThis.__piWebTerminals;
 }
 
-function shellEnvironment(): Record<string, string> {
+export function shellEnvironment(
+  processEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    // The browser login password guards this server, not the shells it starts.
-    const comparableKey = process.platform === "win32" ? key.toUpperCase() : key;
-    if (value !== undefined && comparableKey !== "PI_WEB_PASSWORD") env[key] = value;
+  for (const [key, value] of Object.entries(sanitizeProjectCommandEnvironment(processEnv, platform))) {
+    if (value !== undefined) env[key] = value;
   }
   env.TERM = "xterm-256color";
   env.COLORTERM = "truecolor";
   // Windows shells (Git Bash / MSYS2, cmd, PowerShell) otherwise inherit the
   // system ANSI codepage (e.g. GBK on zh-CN) and mangle non-ASCII filenames.
-  if (!process.env.LANG && !process.env.LC_ALL && !process.env.LC_CTYPE) env.LANG = "C.UTF-8";
+  if (!processEnv.LANG && !processEnv.LC_ALL && !processEnv.LC_CTYPE) env.LANG = "C.UTF-8";
   return env;
 }
 
@@ -244,13 +246,13 @@ export function subscribeTerminal(
   if (record.cleanupTimer) clearTimeout(record.cleanupTimer);
   record.cleanupTimer = null;
   record.cleanupAt = null;
-  const backlog = String(record.backlog);
   const start = record.offset - record.backlog.length;
   const reset = after === undefined || after < start || after > record.offset;
   return {
     output: {
       type: "output",
-      data: reset ? backlog : backlog.slice(after - start),
+      // Most terminals are caught up when another tab joins the page stream.
+      data: !reset && after === record.offset ? "" : String(record.backlog).slice(reset ? 0 : after - start),
       offset: record.offset,
       reset,
     },

@@ -133,6 +133,11 @@ test("failed or stopped delivery discards queued input without retrying commands
 
 const panelSource = await readFile(new URL("./TerminalPanel.tsx", import.meta.url), "utf8");
 
+test("中文输入法通过 insertText 提交标点时保持 xterm 读屏模式关闭", () => {
+  assert.match(panelSource, /screenReaderMode: false,/);
+  assert.doesNotMatch(panelSource, /screenReaderMode: true/);
+});
+
 test("终端先取得连接额度再创建 PTY（排队超过无监听回收期限会丢进程）", () => {
   const waitIndex = panelSource.indexOf("const grantedNow = await waitForTerminalSlot();");
   const createIndex = panelSource.indexOf('await terminalRequest("/api/terminal", {');
@@ -146,7 +151,7 @@ test("后台/离线恢复时作废旧许可，许可被收回要断开已有连�
   assert.match(pageHide, /invalidateTerminalSlot\(\)/, "页面离开必须作废本地许可，恢复后等重新授予");
   const applyGrant = panelSource.slice(panelSource.indexOf("const applyGrant ="), panelSource.indexOf("const acquireTerminalSlot ="));
   assert.match(applyGrant, /granted >= 1/, "拿到额度才建连");
-  assert.match(applyGrant, /events\?\.close\(\)/, "许可被收回时必须关闭已有连接");
+  assert.match(applyGrant, /detach\(\);\s*detach = null;\s*disconnect\(\)/, "许可被收回时必须退出共享流并停用输入");
 });
 
 test("等待额度必须可取消，离线恢复后能继续启动", () => {
@@ -179,11 +184,11 @@ test("已连接终端关闭后，迟到的恢复事件与额度回执都不得�
 
 test("关闭时先关闭连接再归还额度（顺序反了会让预算低估真实连接）", () => {
   const cancelBlock = panelSource.slice(panelSource.indexOf("cancelSlotWaitRef.current = () =>"), panelSource.indexOf("let offset: number | undefined;"));
-  const closeIndex = cancelBlock.indexOf("events?.close();");
+  const closeIndex = cancelBlock.indexOf("detach?.();");
   const releaseIndex = cancelBlock.indexOf("releaseTerminalSlot();");
   assert.ok(closeIndex >= 0 && releaseIndex > closeIndex, "必须先关连接，再归还额度");
-  assert.match(cancelBlock, /events = null;/, "本地连接状态要一起清掉");
-  assert.match(cancelBlock, /streaming = false;/, "连接状态标记要复位");
+  assert.match(cancelBlock, /detach = null;/, "本地订阅状态要一起清掉");
+  assert.match(cancelBlock, /connected = false;/, "连接状态标记要复位");
   assert.match(cancelBlock, /terminal\.options\.disableStdin = true;/, "先停输入");
 });
 

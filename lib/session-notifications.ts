@@ -8,6 +8,8 @@ export interface SessionNotificationOptions {
   folderName?: string;
   showWhenActive?: boolean;
   tone?: SessionNotificationTone;
+  /** Leader 主动汇报独立于任务完成和问卷提醒。 */
+  report?: boolean;
 }
 
 export interface SessionNotificationIntent {

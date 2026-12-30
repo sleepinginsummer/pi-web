@@ -26,7 +26,24 @@ jobs:
       - run: npm run lint
       - run: npx tsc --noEmit
       - run: node --test scripts/release-local.test.mjs
+
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.19.0
+          cache: npm
+      - run: npm ci
       - run: npm test
+        env:
+          PI_WEB_TEST_SHARD: "${{ matrix.shard }}/${{ strategy.job-total }}"
 
   e2e:
     runs-on: ubuntu-24.04
@@ -49,11 +66,8 @@ jobs:
         run: node e2e/performance-loading.mjs && node e2e/runtime-entry-storage.mjs && node e2e/launcher-lifetime.mjs
         env:
           E2E_SERVER_MODE: start
-      - name: 构建历史英文 E2E 使用的测试词典
-        run: npm run build
-        env:
-          PI_WEB_E2E_ENGLISH_FIXTURE: "1"
-      - run: npm run test:e2e
+      - name: 验证中文生产包的 11 种响应式布局
+        run: npm run test:e2e:layout
         env:
           E2E_SERVER_MODE: start
           E2E_LAYOUT_CONCURRENCY: "2"

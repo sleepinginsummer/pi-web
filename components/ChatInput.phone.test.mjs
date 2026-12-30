@@ -20,6 +20,7 @@ const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { I18nContext } = await jiti.import("@/hooks/useI18n");
 const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
 const I18nProvider = createEnglishTestProvider(I18nContext);
+const { setDraft } = await jiti.import("@/lib/draft-store");
 const { ChatInput } = await jiti.import("./ChatInput.tsx");
 
 /** The names of the composer row's buttons in order, and the folded controls' markup. */
@@ -40,6 +41,12 @@ test("the fixture stands in for the whole hook module", async () => {
   assert.deepEqual(Object.keys(fixture).sort(), exported.sort());
 });
 
+test("on a phone a run's Stop starts the row under the draft, and the folded controls have none", () => {
+  const { row, controls } = render({ isStreaming: true, mobileCollapsibleControls: true });
+  assert.deepEqual(row, ["Stop agent", "Side chat", "Steer", "Follow-up"]);
+  assert.doesNotMatch(controls, /title="Stop agent"/);
+});
+
 test("手机运行时底栏将完整模型名与思考强度分开，关闭思考时只留模型名", () => {
   const name = "Long-Model-Name-".repeat(6);
   for (const thinkingLevel of ["high", "off"]) {
@@ -56,4 +63,16 @@ test("手机运行时底栏将完整模型名与思考强度分开，关闭思�
     const label = `test/${name}`;
     assert.deepEqual(rows, thinkingLevel === "off" ? [label] : [label, thinkingLevel]);
   }
+});
+
+test("a phone's `!` draft during a run keeps Stop", () => {
+  setDraft("phone-bash", { value: "!ls", images: [] });
+  const { row, controls } = render({ isStreaming: true, draftKey: "phone-bash" });
+  assert.deepEqual(row, ["Stop agent", "Send"]);
+  assert.doesNotMatch(controls, /title="Stop agent"/);
+});
+
+test("an idle phone's row is the draft and Send", () => {
+  const { row } = render({ isStreaming: false });
+  assert.deepEqual(row, ["Send"]);
 });

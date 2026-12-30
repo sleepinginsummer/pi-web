@@ -65,7 +65,7 @@ export function useGlobalAttentionNotifications({
       // 在等用户回答，带黄色色条，和「已经完事」的通知分开。
       const options: SessionNotificationOptions = attentionNeedsReply(event.kind)
         ? { tone: "attention" }
-        : { showWhenActive: true };
+        : { showWhenActive: true, report: true };
       void notifySessionRef.current(title, body, event.sessionId, options);
     };
     eventSource.onerror = (error) => {

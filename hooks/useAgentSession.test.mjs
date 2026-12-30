@@ -114,7 +114,8 @@ test("明确拒绝 prompt 时恢复输入并显示错误", () => {
   );
 
   assert.match(sendSource, /promptRequestStarted && sentSessionId && !isPromptRejectedError\(e\)/);
-  assert.match(sendSource, /setMessages\(\(prev\) => \{/);
+  assert.match(sendSource, /setMessages\(\(prev\) => withoutMessage\(prev, userMsg\)\)/);
+  assert.match(sendSource, /if \(optimisticKey\) dropOptimisticUserMessage\(\)/);
   assert.match(sendSource, /消息发送失败，输入已保留/);
   assert.match(sendSource, /return false;/);
 });
@@ -332,7 +333,7 @@ test("历史分页按游标串行前插并拒绝重复 entryId", () => {
     paginationSource.indexOf('result.kind === "missing"') < paginationSource.indexOf('result.kind !== "loaded"'),
     "missing 要在通用失败分支之前处理",
   );
-  assert.match(paginationSource, /page\.loading/);
+  assert.match(paginationSource, /historyPage\.loading/);
   assert.match(paginationSource, /result\.snapshot\.entryIds\.some\(\(id\) => existingIds\.has\(id\)\)/);
   assert.match(paginationSource, /const nextMessages = \[\.\.\.result\.snapshot\.messages, \.\.\.previousMessages\];/);
   assert.match(paginationSource, /const nextEntryIds = \[\.\.\.result\.snapshot\.entryIds, \.\.\.previousEntryIds\];/);
@@ -648,7 +649,7 @@ test("每一次运行态快照都按读取坐标投影，迟到的快照不覆�
   // 轮询对账（运行中每几秒一次）此前无条件写队列：一次取样于入队之前的 /state 回来就会把
   // 刚显示的队列行清掉，而服务端还留着它——用户看到的就是「消息没了」。
   assert.match(source, /const read = beginRuntimeRead\(\);\s*const snapshot = await readAgentSnapshot\(sid\);/);
-  assert.match(source, /await applyAgentSnapshot\(sid, runId, snapshot, usageRequestId, read\)/);
+  assert.match(source, /await applyAgentSnapshot\(sid, runId, snapshot, read\.usageRead\.requestId, read\)/);
   assert.match(source, /applyRuntimeSnapshot\(read, snapshot\.state, \{ sid, runId, requestId: usageRequestId \}\)/);
   // 其余读取入口同样带坐标。
   for (const pattern of [
@@ -681,6 +682,7 @@ test("迟到的 /state 不覆盖后来入队的队列行", async () => {
   const queueWrites = [];
   const levels = [];
   const sandbox = {
+    promptRunIdRef: { current: 1 }, contextUsageRequestIdRef: { current: 0 },
     sessionIdRef: { current: "s1" },
     setIsCompacting() {},
     setQueuedMessages: (value) => queueWrites.push(value),
@@ -827,6 +829,7 @@ test("最新一次改档失败时，按服务端实际档位回填（并受版�
     setSessionThroughput() {},
     setExtensionStatuses() {}, setExtensionWidgets() {}, filterVisibleExtensionWidgets: (value) => value ?? [],
     projectExtensionBinding: () => "bound",
+    promptRunIdRef: { current: 1 }, contextUsageRequestIdRef: { current: 0 },
     runtimeThinkingLevelSessionRef: { current: null },
     runtimeBusySnapshotRef: { current: null },
     runtimeReadSeqRef: { current: 0 },
@@ -999,6 +1002,7 @@ test("用户改档之后，切换之前取的那份快照不再写回旧档位",
   }).outputText);
   const levels = [];
   const sandbox = {
+    promptRunIdRef: { current: 1 }, contextUsageRequestIdRef: { current: 0 },
     sessionIdRef: { current: "s1" },
     setIsCompacting() {}, setQueuedMessages() {}, updateQueuedMessages() {},
     normalizeQueuedMessages: (value) => value ?? { steering: [], followUp: [] },
@@ -1085,6 +1089,7 @@ test("建连补读说空闲后，加载完成时不会按旧预读恢复已结�
     modelConfirmedThroughRef: { current: 0 }, modelSwitchPendingRef: { current: false }, setRuntimeModel() {},
     lastAppliedQueueSeqRef: { current: 0 },
     lastAppliedThinkingSeqRef: { current: 0 },
+    promptRunIdRef: { current: 1 }, contextUsageRequestIdRef: { current: 0 },
     runtimeReadSeqRef: { current: 0 },
     extensionStatusesRevisionRef: { current: 0 }, extensionWidgetsRevisionRef: { current: 0 },
     extensionStatusKeyRevisionsRef: { current: new Map() }, extensionWidgetKeyRevisionsRef: { current: new Map() },
@@ -1346,21 +1351,21 @@ test("new session keeps configured default and known tool selection across mount
   assert.match(sessionBranch, /setToolSelectionKnown\(false\)/);
 });
 
-test("大纲跳转逐页请求同样带期限，失败走同一套清理", () => {
+test("搜索和大纲一次请求独立定位页，带期限并保护实时尾页", () => {
   const jumpSource = source.slice(
     source.indexOf("const loadUntilEntryId = useCallback"),
     source.indexOf("const loadSessionDetails = useCallback"),
   );
 
-  assert.match(jumpSource, /const fetchJumpPage = async \(cursor: string, isFirstPage: boolean\) => \{/);
+  assert.match(jumpSource, /through: targetEntryId/);
+  assert.match(jumpSource, /setJumpWindow\(\{ sid, leafId, snapshot: result.snapshot \}\)/);
+  assert.doesNotMatch(jumpSource, /setMessages\(|setEntryIds\(|MAX_JUMP_PAGES/);
   assert.match(jumpSource, /withPageDeadline\(controller\.signal, EARLIER_PAGE_TIMEOUT_MS/);
   assert.doesNotMatch(jumpSource, /AbortSignal\.(any|timeout)/);
   // 一页不返回时，顶部和跳转按钮都要能退出加载状态。
-  assert.match(jumpSource, /loading: false, failed: firstPageFailed/);
-  // 只有顶部游标那一页失败才给顶部挂重试：后续页失败时顶部游标没变，重试那页回不到这次跳转。
-  assert.match(jumpSource, /const markJumpFailure = \(isFirstPage: boolean\) => \{/);
-  assert.match(jumpSource, /if \(isFirstPage\) firstPageFailed = true;/);
-  assert.match(jumpSource, /fetchJumpPage\(before, step === 0\)/);
+  assert.match(jumpSource, /loading: false/);
+  assert.match(jumpSource, /deadline.release\(\)/);
+  assert.match(jumpSource, /SessionTargetOffBranchError/);
   // 404：先校验归属，再与普通翻页共用 terminatePagination（关掉分页 + 提示文件已不存在）。
   assert.match(source, /function terminatePagination\(current: HistoryPageState, sid: string\): HistoryPageState/);
   assert.match(jumpSource, /if \(result\.kind === "missing"\) \{/);
@@ -1388,18 +1393,18 @@ test("a tool preset change is shown only after the server applies it", () => {
   // 运行、手动压缩和 `!` 命令期间服务端会拒绝 set_tools，这时同样不能写偏好。
   const guardIndex = body.indexOf("if (toolSelectionPendingRef.current || agentRunningRef.current || bashRunningRef.current || isCompacting) return;");
   assert.ok(guardIndex > 0, "the re-entry and busy guard is there");
-  assert.ok(guardIndex < body.indexOf("setPreferredToolPreset(preset)"), "it runs before the preference is written");
+  assert.ok(guardIndex < body.indexOf("setPreferredToolPreset(toolProjectKey, preset)"), "it runs before the preference is written");
   assert.match(body, /finally \{\s*toolSelectionPendingRef\.current = false;\s*setToolSelectionPending\(false\);/);
 
   // 偏好要等服务端接受之后再写：被拒绝的切换不能变成之后新会话的默认工具。
   const accepted = body.slice(sendIndex);
-  assert.match(accepted, /setPreferredToolPreset\(preset\);\s*\n\s*setPreferredCustomTools\(customNames\);/, "the preference follows the accepted request");
+  assert.match(accepted, /setPreferredToolPreset\(toolProjectKey, preset\);\s*\n\s*setPreferredCustomTools\(toolProjectKey, customNames\);/, "the preference follows the accepted request");
 
   // 派发之前只有一条提前设置：还没有会话时，这一档就是待创建会话要用的选择。
   const beforeSend = body.slice(0, sendIndex);
   assert.equal((beforeSend.match(/setToolPresetState\(preset\)/g) ?? []).length, 1);
   // 还没有会话时这一档直接生效，同时记进草稿状态（创建入口按草稿取名单，偏好只做新草稿的默认值）。
-  assert.match(beforeSend, /if \(!sid\) \{[\s\S]*?setPreferredToolPreset\(preset\);[\s\S]*?setToolPresetState\(preset\);\s*if \(newSessionCwd\) onPendingNewSessionEvent\(newSessionCwd, \{ type: "SET_TOOLS", tools: \{ preset, custom: customNames \} \}\);\s*return;/);
+  assert.match(beforeSend, /if \(!sid\) \{[\s\S]*?setPreferredToolPreset\(toolProjectKey, preset\);[\s\S]*?setToolPresetState\(preset\);\s*if \(newSessionCwd\) onPendingNewSessionEvent\(newSessionCwd, \{ type: "SET_TOOLS", tools: \{ preset, custom: customNames \} \}\);\s*return;/);
 });
 
 test("the read-only tool list keeps the server's tool names", () => {
@@ -1567,8 +1572,8 @@ test("等待切模期间收紧的工具名单也要带进创建请求", () => {
   // 挂载时把这一刻真正显示的名单也记进草稿：不记的话，创建请求会重新读偏好，别的标签页
   // 改偏好后界面显示一档、请求用另一档。
   assert.match(source, /if \(!draftTools && newSessionCwd\) \{\s*onPendingNewSessionEvent\(newSessionCwd, \{ type: "SET_TOOLS", tools: \{ preset, custom \} \}\);/);
-  assert.match(source, /const preset = draftTools\?\.preset \?\? getPreferredToolPreset\(\);/);
-  assert.match(source, /const custom = draftTools \? draftTools\.custom : getPreferredCustomTools\(\);/);
+  assert.match(source, /const preset = draftTools\?\.preset \?\? getPreferredToolPreset\(newSessionCwd \?\? ""\);/);
+  assert.match(source, /const custom = draftTools \? draftTools\.custom : getPreferredCustomTools\(newSessionCwd \?\? ""\);/);
   assert.doesNotMatch(source, /newSessionToolsRef/);
   // 选择时同时写进草稿状态：跨标签页改偏好也改不到已选好的一档。
   assert.match(source, /onPendingNewSessionEvent\(newSessionCwd, \{ type: "SET_TOOLS", tools: \{ preset, custom: customNames \} \}\);/);

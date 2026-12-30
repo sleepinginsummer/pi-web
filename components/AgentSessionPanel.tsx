@@ -7,7 +7,9 @@ import { canDeleteFamilyMember, countRunningSubagents, sideChatTitle } from "@/l
 import { MAX_SESSION_STATS_IDS, type SessionUsageSummary } from "@/lib/session-stats";
 import { formatActiveDuration, formatCompactCount, formatCostShort } from "@/lib/session-stats-format";
 import type { SessionInfo, SubagentSessionStatus } from "@/lib/types";
-import { Trash2 } from "lucide-react";
+import type { SubagentPreview } from "@/lib/subagent-progress-preview";
+import styles from "./AgentMiniStrip.module.css";
+import { Trash2, Wrench } from "lucide-react";
 import { errorMessage } from "@/lib/errors";
 
 interface Props {
@@ -56,42 +58,77 @@ export async function fetchAgentUsage(
   return stats;
 }
 
-/**
- * Usage of every agent in the family, as the toolbar's stats popover counts
- * it. Read on open and whenever a run starts or ends; polled while one runs,
- * on a visible page, one request at a time.
- */
-function useAgentUsage(ids: readonly string[], runningKey: string): Record<string, SessionUsageSummary> {
+export function runningAgentPairs(members: readonly SessionInfo[], running: ReadonlySet<string>) {
+  return members.flatMap(({ id, relation }) => relation?.kind === "subagent" && running.has(id)
+    ? [[id, relation.parentSessionId] as const] : []);
+}
+
+export async function fetchAgentProgress(pairs: readonly (readonly [string, string])[], signal: AbortSignal) {
+  const progress: Record<string, SubagentPreview> = {};
+  for (let start = 0; start < pairs.length; start += MAX_SESSION_STATS_IDS) {
+    const response = await fetch("/api/subagents/progress", {
+      method: "POST", signal, cache: "no-store", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(pairs.slice(start, start + MAX_SESSION_STATS_IDS)),
+    });
+    if (!response.ok) throw new Error(`Progress HTTP ${response.status}`);
+    Object.assign(progress, (await response.json()).progress);
+  }
+  return progress;
+}
+
+// The switcher and strip are mutually exclusive. Only the switcher requests family usage.
+export function useAgentPoll(members: readonly SessionInfo[], running: ReadonlySet<string>, ids: readonly string[] = []) {
   const [usage, setUsage] = useState<Record<string, SessionUsageSummary>>({});
+  const [preview, setPreview] = useState<{ key: string; data: Record<string, SubagentPreview> }>();
   const idsKey = ids.join(",");
+  const runningKey = ids.filter((id) => running.has(id)).join(",");
+  const pairsKey = JSON.stringify(runningAgentPairs(members, running));
   useEffect(() => {
     const requested = idsKey ? idsKey.split(",") : [];
-    if (requested.length === 0) return;
+    const pairs = JSON.parse(pairsKey) as [string, string][];
+    if (!requested.length && !pairs.length) return;
     const controller = new AbortController();
     let inFlight = false;
     const load = async () => {
-      if (inFlight) return;
+      if (inFlight || document.visibilityState !== "visible") return;
       inFlight = true;
-      try {
-        const stats = await fetchAgentUsage(requested, controller.signal);
-        if (!controller.signal.aborted && stats) setUsage(stats);
-      } catch {
-        /* best-effort: rows keep their last numbers */
-      } finally {
-        inFlight = false;
-      }
+      // A stats failure must not hide live progress, or vice versa.
+      await Promise.allSettled([
+        requested.length && fetchAgentUsage(requested, controller.signal).then((stats) => {
+          if (!controller.signal.aborted && stats) setUsage(stats);
+        }),
+        pairs.length && fetchAgentProgress(pairs, controller.signal).then((data) => {
+          if (!controller.signal.aborted) setPreview({ key: pairsKey, data });
+        }),
+      ]);
+      inFlight = false;
     };
     void load();
-    if (!runningKey) return () => controller.abort();
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void load();
-    }, STATS_POLL_MS);
+    const timer = runningKey || pairs.length ? setInterval(load, STATS_POLL_MS) : undefined;
+    document.addEventListener("visibilitychange", load);
     return () => {
+      document.removeEventListener("visibilitychange", load);
       clearInterval(timer);
       controller.abort();
     };
-  }, [idsKey, runningKey]);
-  return usage;
+  }, [idsKey, runningKey, pairsKey]);
+  return { usage, progress: preview?.key === pairsKey ? preview.data : {} };
+}
+
+export function progressLabel(progress: SubagentPreview, toolLabel: string) {
+  return [progress.tools.join(", "), `${toolLabel} ${progress.calls}`, progress.text].filter(Boolean).join(" · ");
+}
+
+export function AgentProgress({ progress }: { progress: SubagentPreview }) {
+  const { t } = useI18n();
+  const label = t("session.toolCalls");
+  return (
+    <span className={styles.progress} title={progressLabel(progress, label)}>
+      <span className={styles.count} aria-label={`${label} ${progress.calls}`}><Wrench size={11} aria-hidden="true" />{progress.calls}</span>
+      {progress.tools.length > 0 && <span className={styles.tools}>{progress.tools.join(", ")}</span>}
+      {progress.text && <span className={styles.reply} dir="auto">{progress.text}</span>}
+    </span>
+  );
 }
 
 function usageTooltip(usage: SessionUsageSummary, t: (key: string) => string, locale: string): string {
@@ -248,6 +285,7 @@ function AgentRow({
   selected,
   running,
   usage,
+  progress,
   onSelect,
   tabShown,
   onToggleTab,
@@ -265,6 +303,7 @@ function AgentRow({
   selected: boolean;
   running: boolean;
   usage?: SessionUsageSummary;
+  progress?: SubagentPreview;
   onSelect: () => void;
   tabShown?: boolean;
   onToggleTab?: () => void;
@@ -383,6 +422,7 @@ function AgentRow({
             </>}
             {!main && thinkingLevel && <span style={{ flexShrink: 0 }}>· {thinkingLevel}</span>}
           </span>
+          {running && progress && <AgentProgress progress={progress} />}
           {hasUsage(usage) && <UsageLine usage={usage} style={{ marginTop: 3 }} />}
         </span>
         <span style={{ display: "flex", alignItems: "center", gap: 6, color: (main || side) && !running ? "var(--text-dim)" : statusColor(status), fontSize: 11, whiteSpace: "nowrap" }}>
@@ -525,8 +565,7 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
     : sortedSubagents;
   const runningCount = countRunningSubagents(subagents, runningSessionIds);
   const familyIds = useMemo(() => [rootSession.id, ...subagents.map((session) => session.id)], [rootSession.id, subagents]);
-  const runningKey = familyIds.filter((id) => runningSessionIds.has(id)).join(",");
-  const usage = useAgentUsage(familyIds, runningKey);
+  const { usage, progress } = useAgentPoll(subagents, runningSessionIds, familyIds);
   const familyUsage = useMemo(() => {
     const listed = familyIds.map((id) => usage[id]).filter(hasUsage);
     if (listed.length === 0) return null;
@@ -628,6 +667,7 @@ export function AgentSessionPanel({ rootSession, subagents, selectedSessionId, r
               selected={session.id === selectedSessionId}
               running={runningSessionIds.has(session.id)}
               usage={usage[session.id]}
+              progress={progress[session.id]}
               onSelect={() => onSelectSession(session)}
               tabShown={openSubagentTabIds.has(session.id)}
               onToggleTab={() => {

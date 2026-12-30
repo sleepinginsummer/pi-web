@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useFoldInPlace } from "@/hooks/useFoldInPlace";
 import { useI18n } from "@/hooks/useI18n";
 import { copyText } from "@/lib/clipboard";
 import { collapsesCustomMessageContent } from "@/lib/message-display";
@@ -48,6 +49,12 @@ export function CustomMessageView({ message, cwd, onOpenFile, taskReturn, reveal
   const detailsText = hasDetails ? safeJson(message.details) : "";
   // 任务事件条是唯一的正文折叠开关，避免定位只展开外层却仍被卡片标题挡住。
   const bodyExpanded = taskReturnInfo ? rowOpen : contentExpanded;
+  const { ref: headerRef, holdPlace } = useFoldInPlace<HTMLDivElement>(bodyExpanded);
+  const toggleBody = () => {
+    if (bodyExpanded) holdPlace();
+    if (taskReturnInfo) toggleRow();
+    else setContentExpanded((value) => !value);
+  };
   const contentView: CustomMessageContentView = bodyExpanded
     ? { mode: "expanded", text, images, cwd, onOpenFile }
     : { mode: "collapsed", preview: text ? previewText(text) : null, onExpand: () => setContentExpanded(true) };
@@ -72,18 +79,20 @@ export function CustomMessageView({ message, cwd, onOpenFile, taskReturn, reveal
 
   const card = (
     <div style={{ marginBottom: 16 }}>
-      <div style={{
+      <div data-transcript-card="" className="transcript-custom-card" style={{
         border: "1px solid var(--border)",
         borderRadius: 8,
-        overflow: "hidden",
+        overflow: "clip",
         background: "var(--bg)",
       }}>
-        <CustomMessageHeader
-          title={title}
-          time={formatMessageTime(message.timestamp)}
-          expanded={bodyExpanded}
-          onToggle={taskReturnInfo ? toggleRow : () => setContentExpanded((value) => !value)}
-        />
+        <div ref={headerRef} className={`transcript-card-header${bodyExpanded ? " is-open" : ""}`}>
+          <CustomMessageHeader
+            title={title}
+            time={formatMessageTime(message.timestamp)}
+            expanded={bodyExpanded}
+            onToggle={toggleBody}
+          />
+        </div>
         <CustomMessageContent view={contentView} />
         <CustomMessageActions view={actionsView} />
         <CustomMessageDetails
@@ -95,8 +104,10 @@ export function CustomMessageView({ message, cwd, onOpenFile, taskReturn, reveal
   );
 
   if (!taskReturnInfo) return card;
+  // Folding a task unmounts its card. Restore the surviving row at the
+  // position of the header that was clicked, including controlled tasks.
   return (
-    <div>
+    <div ref={rowOpen ? undefined : headerRef}>
       <TaskReturnRow info={taskReturnInfo} expanded={rowOpen} onToggle={toggleRow} />
       {rowOpen ? card : null}
     </div>
@@ -131,7 +142,7 @@ function CustomMessageHeader({ title, time, expanded, onToggle }: {
         textAlign: "left",
       }}
     >
-      <span style={{ minWidth: 0, overflowWrap: "anywhere", color: "var(--text-muted)", fontFamily: "var(--font-mono)", fontSize: 11, fontWeight: 650 }}>
+      <span title={title} style={{ minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", color: "var(--text-muted)", fontFamily: "var(--font-mono)", fontSize: 11, fontWeight: 650 }}>
         {title}
       </span>
       {time && <span style={{ marginLeft: "auto", flexShrink: 0, color: "var(--text-dim)", fontSize: 10 }}>{time}</span>}

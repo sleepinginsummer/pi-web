@@ -8,7 +8,8 @@ export type OptimisticInputSnapshot<TImage> = {
   draftKey: string | null;
 };
 
-function mergeReferences(
+/** 选择器限制新增数量。恢复时保留已接收的全部不同引用，避免静默丢失。 */
+export function mergeDraftReferences(
   submitted: readonly SessionReferenceTarget[] | undefined,
   current: readonly SessionReferenceTarget[] | undefined,
 ): SessionReferenceTarget[] | undefined {
@@ -18,7 +19,7 @@ function mergeReferences(
   for (const item of [...(submitted ?? []), ...(current ?? [])]) {
     if (seen.has(item.id)) continue;
     seen.add(item.id);
-    merged.push(item);
+    merged.push({ ...item });
   }
   return merged;
 }
@@ -28,7 +29,7 @@ export function prependSubmittedInput<TImage>(
   submitted: OptimisticInputSnapshot<TImage>,
   current: OptimisticInputSnapshot<TImage>,
 ): OptimisticInputSnapshot<TImage> {
-  const references = mergeReferences(submitted.references, current.references);
+  const references = mergeDraftReferences(submitted.references, current.references);
   return {
     draftKey: current.draftKey,
     value: [submitted.value, current.value].filter((text) => text.length > 0).join("\n\n"),

@@ -674,19 +674,27 @@ export interface ArchiveTeamMemberResult {
 }
 
 /**
- * 归档团队成员会话（先 stop/abort 再移入回收站）：
- * - 普通成员：先关闭运行时，再在团队事务中归档文件并移出团队；提交失败时恢复文件与职责快照。
- * - Leader（需 allowLeader: true）：归档当前 Leader 对话并原地开启新的干净 Leader 会话，保留团队与看板。
+ * 归档或永久删除成员会话。先核对请求快照，关闭运行时后在团队写锁内再次核对绑定。
+ * 普通成员移出团队，Leader（需 allowLeader）原地换新会话，保留团队与看板。
  */
 export async function archiveTeamMemberSession(
   teamId: string,
   memberId: string,
-  options?: { allowLeader?: boolean },
+  options?: { allowLeader?: boolean; mode?: SessionDeleteMode; expectedSessionId?: string },
 ): Promise<ArchiveTeamMemberResult> {
+  const mode = options?.mode ?? "archive";
+  const expectedSessionId = options?.expectedSessionId;
+  if ((mode === "permanent" || expectedSessionId !== undefined) && !expectedSessionId?.trim()) {
+    throw new Error("请提供预期的成员会话 sessionId");
+  }
   const team = getTeam(teamId);
   if (!team) throw new Error(`团队 ${teamId} 不存在`);
   const target = team.members.find((member) => member.id === memberId);
   if (!target) throw new Error(`成员 ${memberId} 不存在`);
+
+  if (expectedSessionId !== undefined && target.sessionId !== expectedSessionId) {
+    throw new Error("成员会话已变化，请刷新后重试");
+  }
 
   if (target.role === "leader") {
     if (!options?.allowLeader) {
@@ -706,7 +714,7 @@ export async function archiveTeamMemberSession(
     try {
       initMemberRolePromptAddon(newSessionId, target.prompt);
       let replacement!: { updated: TeamMember; previous: TeamMember };
-      const result = await deleteOrArchiveSession(target.sessionId, "archive", {
+      const result = await deleteOrArchiveSession(target.sessionId, mode, {
         aroundArchive: async (publishArchive) => {
           replacement = await replaceTeamMemberSession(team.id, target.id, newSessionId, undefined, undefined, {
             expectedSessionId: target.sessionId,
@@ -742,7 +750,7 @@ export async function archiveTeamMemberSession(
   }
 
   let removed!: TeamMember;
-  const result = await deleteOrArchiveSession(target.sessionId, "archive", {
+  const result = await deleteOrArchiveSession(target.sessionId, mode, {
     aroundArchive: async (publishArchive) => {
       removed = await removeTeamMemberWithCleanup(team.id, target.id, {
         expectedSessionId: target.sessionId,

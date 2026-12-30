@@ -14,6 +14,9 @@ export function encodeFilePathForApi(filePath: string): string {
   // "//host" encodes as "%2F%2Fhost" and decodes back as a single segment.
   if (normalized.startsWith("//") && segments.length > 0) {
     segments[0] = `//${segments[0]}`;
+  } else if (/^\/[A-Za-z]:(?:[\\/]|$)/.test(normalized)) {
+    // POSIX 的首段可能恰好是盘符名，保留前导斜杠以区别旧版 Windows URL。
+    segments[0] = `/${segments[0]}`;
   }
   return segments.map(encodeURIComponent).join("/");
 }

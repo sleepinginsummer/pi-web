@@ -1,5 +1,6 @@
 "use client";
 
+import "../app/system-panels.css";
 import type { SessionStatsInfo } from "@/lib/pi-types";
 import type { SessionContextUsage, SessionCopyField } from "@/lib/session-info-model";
 import type { TopPanel, TopPanelPosition } from "@/hooks/useTopPanel";
@@ -62,7 +63,7 @@ export function AppTopPanels({
   return (
     <div style={{ position: "fixed", top: position.top, left: position.left, width: position.width, maxHeight: `calc(100dvh - ${position.top}px)`, overflowY: "auto", zIndex: 500 }}>
       {activePanel === "system" && (
-        <SystemPromptPanel loading={systemPromptLoading} prompt={systemPrompt} translate={translate} />
+        <SystemPromptPanel cwd={session.selectedSession?.cwd ?? null} loading={systemPromptLoading} prompt={systemPrompt} translate={translate} />
       )}
       {activePanel === "tools" && (
         <ToolDefinitionsPanel loading={toolsLoading} tools={tools} translate={translate} />

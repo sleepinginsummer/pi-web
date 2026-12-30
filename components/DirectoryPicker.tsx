@@ -2,6 +2,7 @@
 
 import { type CSSProperties, type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useBackToClose } from "@/hooks/useBackToClose";
 import { useI18n } from "@/hooks/useI18n";
 import { readJsonOrThrow } from "@/lib/fetch-json";
 import { errorMessage } from "@/lib/errors";
@@ -132,8 +133,9 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
   const createBackdropPressRef = useRef(false);
   const pathInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(false);
-  // 每次目录列表请求都编号，只有最新一次请求的响应可以生效：
-  // 开发模式 StrictMode 会连续发起两次打开请求，较早的一次迟到时不能覆盖列表或提前结束 loading。
+  // 仅复用本次打开中连续、同路径的在途读取，换路径或读取结束后重新检查目录。
+  const pendingBrowse = useRef<{ directory?: string; result: Promise<BrowseResponse> } | null>(null);
+  // 即使复用了请求，也只允许最新一次导航提交结果。
   const browseRef = useRef(0);
   // 记录路径输入框的编辑次数：请求迟到时仍展示它列出的目录，但保留用户已经输入的文本，交给“选择此文件夹”再浏览。
   const editRef = useRef(0);
@@ -145,7 +147,10 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
     setLoading(true);
     setLoadError(null);
     try {
-      const data = await loadDirectories(directory);
+      if (!pendingBrowse.current || pendingBrowse.current.directory !== directory) {
+        pendingBrowse.current = { directory, result: loadDirectories(directory) };
+      }
+      const data = await pendingBrowse.current.result;
       if (browse !== browseRef.current) return null;
       const nextPath = data.path ?? directory ?? "/";
       setCurrentPath(nextPath);
@@ -158,7 +163,10 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
       if (browse === browseRef.current) setLoadError(errorMessage(cause));
       return null;
     } finally {
-      if (browse === browseRef.current) setLoading(false);
+      if (browse === browseRef.current) {
+        pendingBrowse.current = null;
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -228,6 +236,10 @@ export function DirectoryPicker({ onCancel, onSelect, initialPath, busy = false,
     // Cancelled while it browsed: nothing is selected.
     if (path && mountedRef.current) onSelect(path);
   };
+
+  // Android's Back closes what is on top, before the drawer under it.
+  useBackToClose(!busy, onCancel);
+  useBackToClose(createOpen && !creating, closeCreateDialog);
 
   if (!portalTarget) return null;
 

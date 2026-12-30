@@ -3,7 +3,11 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createJiti } from "jiti";
 
-const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
+const { createElement: h } = await jiti.import("react");
+const { renderToStaticMarkup } = await jiti.import("react-dom/server");
+const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { ModelsConfig } = await jiti.import("./ModelsConfig.tsx");
 const {
   collectModelRenames,
   extendModelSelection,
@@ -37,6 +41,13 @@ test("模型设置把当前草稿和上次成功保存的内容比较，并向�
   assert.match(source, /onDirtyChange\?\.\(dirty\)/);
 });
 
+test("credential changes refresh both the settings switches and the chat picker", () => {
+  assert.match(source, /const refreshAfterAuthChange = useCallback\(\(\) => \{\s*void refreshAuthProviders\(\);\s*refreshEnabledModels\(\);\s*onModelsChanged\?\.\(\);/);
+  for (const panel of ["OAuthDetail", "ApiKeyDetail"]) {
+    assert.match(source, new RegExp(`<${panel} [^>]*onRefresh=\\{refreshAfterAuthChange\\}`));
+  }
+});
+
 test("ignores malformed auth provider responses", () => {
   assert.match(
     source,
@@ -63,6 +74,14 @@ test("设置页响应经统一 JSON 读取，非 JSON 错误显示 HTTP 状态",
   assert.match(source, /const d = await readJsonOrThrow<\{ catalogRefreshed\?: boolean \}>\(res\)/);
   assert.match(source, /await readJsonOrThrow\(res\);\s*onRefresh\(\);/);
   assert.match(source, /setSaveError\(errorMessage\(error\)\)/);
+});
+
+test("Save waits for a draft that differs from models.json", () => {
+  // Before the file is read the draft is empty, and saving it would write a models.json without providers.
+  const html = renderToStaticMarkup(h(I18nProvider, null, h(ModelsConfig, { embedded: true, onClose: () => {} })));
+  const save = html.match(/<button[^>]*config-button-primary[^>]*>/g);
+  assert.equal(save?.length, 1);
+  assert.match(save[0], / disabled=""/);
 });
 
 test("Save refuses sampling params pi would refuse before writing models.json (#2007)", async () => {

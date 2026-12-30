@@ -64,6 +64,7 @@ function getProjectCache(): Map<string, { info: ProjectInfo; expiresAt: number }
 export function invalidateProjectCache(cwd?: string): void {
   if (cwd) {
     globalThis.__piProjectCache?.delete(cwd);
+    globalThis.__piProjectRefresh?.delete(cwd);
     return;
   }
   globalThis.__piProjectCache?.clear();
@@ -240,6 +241,10 @@ export async function resolveProject(cwd: string): Promise<ProjectInfo> {
     return cached.info;
   }
 
+  return projectOrFallback(cwd, task);
+}
+
+async function projectOrFallback(cwd: string, task: Promise<ProjectInfo>): Promise<ProjectInfo> {
   try {
     return await task;
   } catch (error) {
@@ -249,14 +254,22 @@ export async function resolveProject(cwd: string): Promise<ProjectInfo> {
   }
 }
 
-function refreshProject(cwd: string): Promise<ProjectInfo> {
+/** 只用本次 Git 输出认定真实工作树，不能从分组目录或历史缓存推断。 */
+export async function resolveFreshBranchProject(cwd: string): Promise<{ project: ProjectInfo; topLevel: string | null }> {
+  invalidateProjectCache(cwd);
+  let topLevel: string | null = null;
+  const project = await projectOrFallback(cwd, refreshProject(cwd, (path) => { topLevel = path; }));
+  return { project, topLevel };
+}
+
+function refreshProject(cwd: string, onTopLevel?: (path: string) => void): Promise<ProjectInfo> {
   const inflight = (globalThis.__piProjectRefresh ??= new Map<string, Promise<ProjectInfo>>());
   const current = inflight.get(cwd);
   if (current) return current;
   const generation = globalThis.__piProjectCacheGeneration ?? 0;
-  const task = resolveProjectUncached(cwd)
+  const task = resolveProjectUncached(cwd, onTopLevel)
     .then((info) => {
-      if ((globalThis.__piProjectCacheGeneration ?? 0) === generation) {
+      if (inflight.get(cwd) === task && (globalThis.__piProjectCacheGeneration ?? 0) === generation) {
         getProjectCache().set(cwd, { info, expiresAt: Date.now() + PROJECT_CACHE_TTL_MS });
       }
       return info;
@@ -268,21 +281,66 @@ function refreshProject(cwd: string): Promise<ProjectInfo> {
   return task;
 }
 
-async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
+const REPOSITORY_PATH_ARGS = ["rev-parse", "--path-format=absolute", "--git-common-dir", "--git-dir", "--show-toplevel"];
+
+/** git's refusal of `HEAD` as a revision: a branch with no commit yet (a fresh `git init`). */
+function isUnbornHeadError(error: unknown): boolean {
+  const stderr = (error as { stderr?: unknown } | null)?.stderr;
+  return typeof stderr === "string" && stderr.includes("ambiguous argument 'HEAD': unknown revision");
+}
+
+/**
+ * The common git dir, git dir, top level and current branch (`HEAD` when detached),
+ * in one git run. Before the first commit `--abbrev-ref HEAD` has no revision to name
+ * and fails the whole run, so the paths are asked again without it and the branch
+ * is read from where HEAD points.
+ */
+async function readRepositoryAndBranch(cwd: string): Promise<string[]> {
+  try {
+    const out = await git(cwd, [...REPOSITORY_PATH_ARGS, "--abbrev-ref", "HEAD"]);
+    return out.split("\n").map((l) => l.trim());
+  } catch (error) {
+    if (!isUnbornHeadError(error)) throw error;
+    const [out, branch] = await Promise.all([
+      git(cwd, REPOSITORY_PATH_ARGS),
+      git(cwd, ["symbolic-ref", "-q", "--short", "HEAD"]),
+    ]);
+    return [...out.split("\n").map((l) => l.trim()), branch];
+  }
+}
+
+// 仓库内的工作树丢失 .git 指针后，只能通过完整路径的 Git 登记与普通子目录区分。
+async function registeredRemnant(cwd: string, realCwd: string, toplevel: string): Promise<ProjectInfo | null> {
+  const repo = removedWorktreeRepo(cwd);
+  if (!repo || !samePath(await realPathOrSelfAsync(repo), toplevel)) return null;
+  const records = await git(cwd, ["worktree", "list", "--porcelain", "-z"]).catch((error) => {
+    if (isTransientGitError(error)) throw error;
+    // 无法确认登记时沿用普通子目录语义。
+    return "";
+  });
+  for (const record of records.split("\0\0")) {
+    const [path, ...fields] = record.split("\0");
+    if (path.startsWith("worktree ") && samePath(toNativePath(path.slice("worktree ".length)), realCwd)) {
+      // 分支可以含斜杠或与目录名完全不同，不能用目录名覆盖仍在的登记信息。
+      const prefix = "branch refs/heads/";
+      const branch = fields.find((field) => field.startsWith(prefix))?.slice(prefix.length) ?? null;
+      return { projectRoot: toNativePath(toplevel), branch, isWorktree: true, isTopLevel: true };
+    }
+  }
+  return null;
+}
+
+async function resolveProjectUncached(cwd: string, onTopLevel?: (path: string) => void): Promise<ProjectInfo> {
   let info: ProjectInfo;
   try {
     if (!await pathExists(cwd)) {
       return (await inferRemovedWorktreeAsync(cwd)) ?? projectFallback(cwd);
     }
-    const out = await git(cwd, [
-      "rev-parse", "--path-format=absolute",
-      "--git-common-dir", "--git-dir", "--show-toplevel",
-      "--abbrev-ref", "HEAD",
-    ]);
-    const [commonDir, gitDir, toplevel, ref] = out.split("\n").map((l) => l.trim());
+    const [fields, realCwd] = await Promise.all([readRepositoryAndBranch(cwd), realPathOrSelfAsync(cwd)]);
+    const [commonDir, gitDir, toplevel, ref] = fields;
+    // 路径含换行时无法可靠分隔各字段，必须另查顶层，不能用路径片段授权。
+    if (fields.length === 4 && toplevel) onTopLevel?.(toNativePath(toplevel));
     const headCommit = ref === "HEAD" ? await git(cwd, ["rev-parse", "--short", "HEAD"]) : undefined;
-    // git prints resolved (symlink-free) paths; normalize cwd the same way
-    const realCwd = await realPathOrSelfAsync(cwd);
     // For a linked worktree, --git-dir differs from --git-common-dir.
     // Only collapse *worktree toplevels* into the main repo. A session whose
     // cwd is a subdirectory of a repo keeps its own project identity —
@@ -291,6 +349,10 @@ async function resolveProjectUncached(cwd: string): Promise<ProjectInfo> {
     // paths on Windows, where raw equality is always false and hides the
     // worktree switcher.
     const isTopLevel = samePath(toplevel, realCwd);
+    if (!isTopLevel) {
+      const remnant = await registeredRemnant(cwd, realCwd, toplevel);
+      if (remnant) return remnant;
+    }
     const isWorktreeTopLevel = !samePath(gitDir, commonDir) && isTopLevel;
     const topLevelProjectRoot = isWorktreeTopLevel ? await repoRootFromCommonDir(commonDir) : toplevel;
     info = {
@@ -332,7 +394,11 @@ async function getRepoRoot(cwd: string): Promise<string> {
 
 /** Every worktree git has registered, `missing` when it is prunable or its folder is gone. */
 async function listRegisteredWorktrees(cwd: string): Promise<{ path: string; branch: string | null; missing: boolean }[]> {
-  const out = await git(cwd, ["worktree", "list", "--porcelain"]);
+  const [out, refs, remoteConfig] = await Promise.all([
+    git(cwd, ["worktree", "list", "--porcelain"]),
+    git(cwd, ["for-each-ref", "--format=%(refname:short)\t%(upstream:short)", "refs/heads"]),
+    git(cwd, ["config", "--get-regexp", "^remote\\..*\\.url$"]).catch(() => ""),
+  ]);
   const worktrees: { path: string; branch: string | null; missing: boolean }[] = [];
   let current: { path: string; branch?: string; prunable?: boolean } | null = null;
   let mainIsBare = false;
@@ -342,7 +408,7 @@ async function listRegisteredWorktrees(cwd: string): Promise<{ path: string; bra
       worktrees.push({
         path: current.path,
         branch: current.branch ?? null,
-        missing: current.prunable === true || !existsSync(current.path),
+        missing: current.prunable === true,
       });
     }
     current = null;
@@ -366,20 +432,22 @@ async function listRegisteredWorktrees(cwd: string): Promise<{ path: string; bra
   // For a submodule, git names its git dir in .git/modules as the main worktree,
   // not the checkout that holds the files. A checkout holds a `.git`: no git run.
   const [main] = worktrees;
-  if (main && !mainIsBare && !existsSync(join(main.path, ".git"))) {
+  const [checkMain] = await Promise.all([
+    main && !mainIsBare ? pathExists(join(main.path, ".git")).then((exists) => !exists) : false,
+    ...worktrees.map(async (entry) => {
+      if (!entry.missing) entry.missing = !await pathExists(entry.path);
+    }),
+  ]);
+  if (main && checkMain) {
     const commonDir = toNativePath(await git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
     if (samePath(main.path, commonDir)) {
       const checkout = await repoRootFromCommonDir(commonDir);
-      if (!samePath(checkout, commonDir)) Object.assign(main, { path: checkout, missing: !existsSync(checkout) });
+      if (!samePath(checkout, commonDir)) Object.assign(main, { path: checkout, missing: !await pathExists(checkout) });
     }
   }
 
   // 一次性读取本地分支的 upstream，避免为每个 worktree 单独启动 Git 进程。
   const upstreamByBranch = new Map<string, string>();
-  const [refs, remoteConfig] = await Promise.all([
-    git(cwd, ["for-each-ref", "--format=%(refname:short)\t%(upstream:short)", "refs/heads"]),
-    git(cwd, ["config", "--get-regexp", "^remote\\..*\\.url$"]).catch(() => ""),
-  ]);
   const remoteUrlByName = new Map<string, string>();
   for (const line of remoteConfig.split("\n")) {
     const match = line.match(/^remote\.([^\s.]+)\.url\s+(.+)$/);
@@ -444,7 +512,7 @@ export async function isWorktreeRoot(cwd: string): Promise<boolean | null> {
 
 /** 仓库链接工作树的父目录。 */
 export function resolveWorktreeBaseDir(repoRoot: string): string {
-  return resolve(`${resolve(repoRoot)}${worktreeBaseSuffix()}`);
+  return resolve(resolve(repoRoot).concat(worktreeBaseSuffix()));
 }
 
 export function listWorktrees(cwd: string): Promise<WorktreeInfo[]> {

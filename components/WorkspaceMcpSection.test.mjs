@@ -35,8 +35,8 @@ async function setup(t) {
       else delete globalThis[name];
     }
   });
-  const render = async (sessionId) => React.act(() => root.render(
-    React.createElement(I18nProvider, null, React.createElement(WorkspaceMcpSection, { key: sessionId ?? "new", sessionId })),
+  const render = async (sessionId, autoPoll = true) => React.act(() => root.render(
+    React.createElement(I18nProvider, null, React.createElement(WorkspaceMcpSection, { key: sessionId ?? "new", sessionId, autoPoll })),
   ));
   const respond = async (request, body, ok = true) => React.act(async () => {
     request.resolve({ ok, status: ok ? 200 : 500, json: async () => body });
@@ -44,6 +44,15 @@ async function setup(t) {
   const expand = async () => React.act(() => container.querySelector(".workspace-hud-sec-header").click());
   return { container, requests, render, respond, expand };
 }
+
+test("工作区启动前不查 MCP，切换后只读当前会话", async (t) => {
+  const { requests, render } = await setup(t);
+  await render("first", false);
+  await render("second", false);
+  assert.equal(requests.length, 0);
+  await render("second", true);
+  assert.deepEqual(requests.map(({ url }) => url), ["/api/agent/second?view=mcp"]);
+});
 
 test("已启用但未连接时显示数量与未连接状态", async (t) => {
   const { container, requests, render, respond, expand } = await setup(t);

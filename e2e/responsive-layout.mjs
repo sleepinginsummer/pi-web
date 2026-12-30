@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { openSidebarSettings } from "./sidebar-actions.mjs";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import "../public/sse-broker-core.js";
@@ -54,7 +54,9 @@ export async function startLayoutModel(agentDir, { onRequest } = {}) {
         append: content => chunk({ content }),
         finish: () => { chunk({}, "stop"); res.end("data: [DONE]\n\n"); },
       };
-      chunk({ role: "assistant", content: "Layout response ready.\n\n" });
+      // 性能采样必须匹配本次请求，防止把上个会话的残留正文计作当前回复。
+      const token = text?.match(/^warm interaction (\d+)$/)?.[1];
+      chunk({ role: "assistant", content: token ? `Warm reply ${token}.\n\n` : "Layout response ready.\n\n" });
       if (text?.startsWith("layout stream ")) {
         pending.set(text, stream);
         arrivals.get(text)?.resolve(stream);
@@ -218,8 +220,14 @@ async function checkTypingAndSlash(page, tag) {
     await files.getByRole("button").filter({ hasText: "layout-example.ts" }).waitFor();
     await checkPopup(page, files, `${tag} 路径 token 不加载斜杠资源`);
     assert.deepEqual(loads, [], "有效 @ token 不应加载命令或技能");
+    // 技能状态在命令出现且菜单保持打开后才读取，不能用菜单首帧代替请求完成。
+    const skills = page.waitForRequest(request => new URL(request.url()).pathname === "/api/skills");
     await page.keyboard.type(" /");
     await page.locator(".slash-palette").waitFor();
+    await Promise.all([
+      page.locator(".slash-palette").getByRole("button").filter({ hasText: "skill:layout-probe" }).waitFor(),
+      skills,
+    ]);
     await geometry(page);
     assert.equal(await files.count(), 0, "光标离开 @ token 后关闭文件菜单");
     assert.ok(loads.includes("commands") && loads.includes("skills"), "离开 @ token 后恢复正常斜杠加载");
@@ -244,7 +252,10 @@ async function checkTypingAndSlash(page, tag) {
   await palette.waitFor({ state: "hidden" });
   await geometry(page); // 等候补全回调的光标恢复，避免与下一次原生 fill 的选区操作交错。
   await input.fill("/zzzz-no-match");
-  await palette.getByText("No extension, prompt, or skill commands found", { exact: true }).waitFor();
+  // 无匹配时收起候选，方向键应交还输入框。
+  await palette.waitFor({ state: "hidden" });
+  await input.press("ArrowLeft");
+  assert.equal(await input.evaluate(el => el.selectionStart), "/zzzz-no-match".length - 1);
   await input.press("Escape");
   assert.equal(await input.inputValue(), "/zzzz-no-match");
   await input.fill("");
@@ -378,9 +389,9 @@ async function checkResizeAndKeyboard(page, tag) {
     await input.fill("");
   }
   await openComposerControls(page);
-  await page.locator('.chat-input-shell button[title="Change model"]').click();
+  await page.locator('.chat-input-shell .model-selector > button[aria-haspopup="listbox"]').click();
   const models = page.getByRole("listbox");
-  const filter = models.getByRole("textbox", { name: "Filter models…", exact: true });
+  const filter = models.getByRole("textbox", { name: "筛选模型…", exact: true });
   await filter.fill("Layout model");
   await setKeyboard(page, true);
   try {
@@ -399,9 +410,15 @@ async function openComposerControls(page) {
 }
 
 async function stopAgent(page) {
+  // 手机运行行已有停止按钮，打开更多菜单会同时出现第二个同名按钮。
+  const row = page.locator(".chat-mobile-run-row");
+  if (await row.isVisible()) {
+    await row.getByRole("button", { name: "停止 Agent", exact: true }).click();
+    return;
+  }
   const more = page.locator(".mobile-composer-more");
   if (await more.isVisible()) await more.click();
-  await page.getByRole("button", { name: "Stop agent", exact: true }).click();
+  await page.getByRole("button", { name: "停止 Agent", exact: true }).click();
   if (await page.locator(".mobile-composer-menu").isVisible()) await page.keyboard.press("Escape");
 }
 
@@ -412,7 +429,7 @@ async function checkStream(page, model, tag) {
   await input.fill(prompt);
   await input.press("Control+Enter");
   await page.getByText("Layout response ready.", { exact: false }).last().waitFor();
-  await page.waitForFunction(() => document.querySelector(".chat-input-textarea")?.placeholder.includes("Steer"));
+  await page.waitForFunction(() => document.querySelector(".chat-input-textarea")?.placeholder.includes("立即引导"));
   const stream = await model.waitFor(prompt);
   await input.focus();
   const keyboard = page.viewportSize().width <= 640 || page.viewportSize().height <= 500;
@@ -450,24 +467,26 @@ async function checkStream(page, model, tag) {
   assert.equal(await original.evaluate(el => el.isConnected), true, "流式与 Stop 不得重挂输入框");
   await input.fill("");
   // 正常结束也测一遍，保留用户正在编辑的草稿和选区。
+  // 用同一份草稿、同一键盘状态下的空闲布局作基准。
+  await input.fill("draft survives completion");
+  if (keyboard) await setKeyboard(page, true);
+  const idle = await checkComposer(page, `${tag} 空闲草稿`);
+  if (keyboard) await setKeyboard(page, false);
   const second = `${prompt} finish`;
   await input.fill(second);
   await input.press("Control+Enter");
-  await page.waitForFunction(() => document.querySelector(".chat-input-textarea")?.placeholder.includes("Steer"));
+  await page.waitForFunction(() => document.querySelector(".chat-input-textarea")?.placeholder.includes("立即引导"));
   await input.fill("draft survives completion");
   await input.evaluate(el => el.setSelectionRange(5, 5));
   if (keyboard) await setKeyboard(page, true);
   const before = await checkComposer(page, `${tag} 等待正常结束`);
   (await model.waitFor(second)).finish();
-  await page.waitForFunction(() => !document.querySelector(".chat-input-textarea")?.placeholder.includes("Steer"));
-  // 结束时多枚运行按钮换回发送按钮，草稿变宽后允许少换一行；底边、草稿和焦点仍须稳定。
+  await page.waitForFunction(() => !document.querySelector(".chat-input-textarea")?.placeholder.includes("立即引导"));
+  // 手机上运行按钮另占一行，结束后发送按钮回到草稿右侧。桌面则保持同一行。
   const completed = await checkComposer(page, `${tag} 正常结束`);
   assert.ok(Math.abs(completed.card.bottom - before.card.bottom) <= 1, `${tag} 正常结束不得移动卡片底边`);
-  assert.ok(completed.input.width >= before.input.width - 1, `${tag} 收起运行按钮不得缩窄草稿`);
-  assert.ok(completed.card.height <= before.card.height + 1, `${tag} 草稿变宽不得反而增高卡片`);
-  if (Math.abs(completed.input.width - before.input.width) <= 1) {
-    assert.ok(Math.abs(completed.card.height - before.card.height) <= 1, `${tag} 草稿宽度未变时卡片高度应保持不变`);
-  }
+  assert.ok(Math.abs(completed.input.width - idle.input.width) <= 1, `${tag} 结束后草稿宽度应恢复到空闲值 ${idle.input.width}，实际 ${completed.input.width}`);
+  assert.ok(Math.abs(completed.card.height - idle.card.height) <= 1, `${tag} 结束后卡片高度应恢复到空闲值 ${idle.card.height}，实际 ${completed.card.height}`);
   assert.equal(await input.inputValue(), "draft survives completion");
   assert.equal(await input.evaluate(el => el.selectionStart), 5);
   assert.equal(await input.evaluate(el => document.activeElement === el), true);
@@ -476,7 +495,7 @@ async function checkStream(page, model, tag) {
 }
 
 async function dismissCompletion(page) {
-  const close = page.getByRole("region", { name: "Session notifications", exact: true }).getByRole("button", { name: /^Close:/ });
+  const close = page.getByRole("region", { name: "会话通知", exact: true }).getByRole("button", { name: /^关闭[:：]/ });
   // 其他并发视口也会发来完成通知；关闭一条会让 nth 序号变化，每次都重新取首条。
   while (await close.count() > 0) await close.first().click();
 }
@@ -499,10 +518,10 @@ async function checkDialogs(page, tag, artifacts) {
   await history.waitFor({ state: "hidden" });
   await openComposerControls(page);
   const beforePicker = await checkComposer(page, `${tag} 模型菜单前`);
-  await page.locator('.chat-input-shell button[title="Change model"]').click();
+  await page.locator('.chat-input-shell .model-selector > button[aria-haspopup="listbox"]').click();
   const models = page.getByRole("listbox");
   await checkPopup(page, models, `${tag} 模型菜单`, true);
-  const filter = models.getByRole("textbox", { name: "Filter models…", exact: true });
+  const filter = models.getByRole("textbox", { name: "筛选模型…", exact: true });
   await filter.fill("no-such-layout-model");
   assert.equal(await models.getByRole("option").count(), 0);
   await checkPopup(page, models, `${tag} 模型无结果`, true);
@@ -525,19 +544,19 @@ async function checkDialogs(page, tag, artifacts) {
       await checkPopup(page, dialog, `${tag} select 滚到底部`);
       await page.keyboard.press("Escape");
     } else {
-      await dialog.getByRole("button", { name: mode === "panel" ? "Close" : "Cancel", exact: true }).click();
+      await dialog.getByRole("button", { name: mode === "panel" ? "关闭" : "取消", exact: true }).click();
     }
     await dialog.waitFor({ state: "hidden" });
     await page.getByText(`E2E ${mode} result:`, { exact: false }).last().waitFor();
     await checkComposer(page, `${tag} ${mode} 关闭后`);
   }
   await dismissCompletion(page);
-  const sidebar = page.getByRole("button", { name: "Show sidebar", exact: true });
+  const sidebar = page.getByRole("button", { name: "显示侧边栏", exact: true });
   if (await sidebar.isVisible()) await sidebar.click();
-  await openSidebarSettings(page);
-  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await openSidebarSettings(page, "设置");
+  const settings = page.getByRole("dialog", { name: "设置", exact: true });
   await checkPopup(page, settings, `${tag} 设置`, true);
-  await settings.getByRole("button", { name: "Close", exact: true }).click();
+  await settings.getByRole("button", { name: "关闭", exact: true }).click();
   if (page.viewportSize().width <= 640) {
     // 在移动端打开 Settings 会收起侧栏，遮罩的 pointer-events 变成 none，点击会穿透到聊天区。
     // 只在遮罩真的可点时点它（= 侧栏还开着），否则这一步已经无事可做。
@@ -609,6 +628,10 @@ export async function prewarmLayoutEventStream(base, sessionId) {
 
 export async function checkResponsiveLayout(browser, { base, agentDir, project, artifacts }) {
   const viewports = shardCases(layoutViewports, process.env.E2E_LAYOUT_SHARD);
+  // 固定一个可见技能，不依赖测试机个人目录是否装过技能。
+  const skill = join(agentDir, "skills", "layout-probe");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), "---\nname: layout-probe\ndescription: Layout test skill\n---\nLayout test.\n");
   const model = await startLayoutModel(agentDir);
   const post = async (path, body) => {
     const response = await fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
@@ -624,7 +647,7 @@ export async function checkResponsiveLayout(browser, { base, agentDir, project, 
       if (viewport === viewports[0] && (process.env.E2E_SERVER_MODE || "dev") === "dev") {
         await prewarmLayoutEventStream(base, sessionId);
       }
-      const context = await newContext(browser, { viewport, locale: "en-US", isMobile: viewport.width <= 640, hasTouch: viewport.width <= 844 });
+      const context = await newContext(browser, { viewport, locale: "zh-CN", isMobile: viewport.width <= 640, hasTouch: viewport.width <= 844 });
       await context.tracing.start({ screenshots: true, snapshots: true });
       const page = await context.newPage();
       page.setDefaultTimeout(30_000);
@@ -643,7 +666,7 @@ export async function checkResponsiveLayout(browser, { base, agentDir, project, 
           const snapshot = await response.json();
           return snapshot.alive && !snapshot.busy;
         }, sessionId, { polling: 100 });
-        await page.waitForFunction(() => !document.querySelector(".chat-input-textarea")?.placeholder.includes("Steer"));
+        await page.waitForFunction(() => !document.querySelector(".chat-input-textarea")?.placeholder.includes("立即引导"));
         // 页脚在 320px 最窄：时间不能被聊天区的 overflow-x: hidden 裁掉。
         if (viewport.width === 320) await checkFooterLayout(page);
         await checkViewportFallback(page, tag);

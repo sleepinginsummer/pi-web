@@ -31,16 +31,19 @@ function getModelsCacheState(): ModelsCacheState {
   return globalThis.__piModelsCacheState;
 }
 
+// NUL 不能出现在文件路径中。默认范围仍用原目录键，兼容现有调用方。
+export function modelsCacheKey(cwd: string, scopeAll: boolean): string {
+  return scopeAll ? `\0all:${cwd}` : cwd;
+}
+
 export function invalidateModelsCache(cwd?: string): void {
   const state = getModelsCacheState();
   if (cwd) {
-    state.cwdGenerations.set(cwd, (state.cwdGenerations.get(cwd) ?? 0) + 1);
-    state.entries.delete(cwd);
-    state.inFlight.delete(cwd);
-    // The selector's "all" scope is cached beside it (/api/models?scope=all).
-    state.cwdGenerations.set(`${cwd}#all`, (state.cwdGenerations.get(`${cwd}#all`) ?? 0) + 1);
-    state.entries.delete(`${cwd}#all`);
-    state.inFlight.delete(`${cwd}#all`);
+    for (const key of [cwd, modelsCacheKey(cwd, true)]) {
+      state.cwdGenerations.set(key, (state.cwdGenerations.get(key) ?? 0) + 1);
+      state.entries.delete(key);
+      state.inFlight.delete(key);
+    }
     return;
   }
   state.generation += 1;

@@ -1,4 +1,5 @@
 import { getTurnAnchors, splitFinalAssistantBlocks } from "./message-display";
+import { sliceText } from "./text-cut";
 import { normalizeAssistantMessage } from "./normalize";
 import { hasOutlineFinalAnswer, pickOutlineFinalAssistant } from "./outline-final-answer";
 import { extractOutlineHeadings, joinAnswerBlocks, outlineHeadingsFromBlocks, scanOutlineLines, stripInlineMarkdown } from "./outline-headings";
@@ -33,7 +34,7 @@ function outlineCache(): Map<string, SessionOutlineResult> {
 function truncateText(text: string, maxChars: number): string {
   const normalized = text.replace(/\r\n/g, "\n").trim();
   if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, maxChars - 1).trimEnd()}…`;
+  return `${sliceText(normalized, 0, maxChars - 1).trimEnd()}…`;
 }
 
 /** 提取最终回答的纯文本摘要，用于 2-B 未加载旧轮次在大纲内的轻量预览。 */

@@ -1,6 +1,8 @@
 "use client";
 
-import { useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useState, type ReactNode } from "react";
+import { useFoldInPlace } from "@/hooks/useFoldInPlace";
+import { scrollParent } from "@/lib/scroll-parent";
 import { formatTurnDuration } from "@/lib/turn-duration";
 import { formatToolDuration } from "@/lib/tool-timing";
 import { buildProcessTimeline, countProcessTools, processToolColor, type ProcessToolStep } from "@/lib/process-tool-summary";
@@ -20,15 +22,24 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
     setExpanded(true);
     setStepRequest((previous) => ({ id, revision: (previous?.revision ?? 0) + 1 }));
   };
-  const containerRef = useRef<HTMLDivElement>(null);
+  // Keep the search target mounted after ChatWindow clears its one-shot reveal.
+  useLayoutEffect(() => {
+    if (reveal) setExpanded(true);
+  }, [reveal]);
   const contentVisible = expanded || reveal;
-  const collapseFromRail = () => {
-    const top = containerRef.current?.getBoundingClientRect().top;
+  const { ref: headerRef, holdPlace } = useFoldInPlace<HTMLButtonElement>(contentVisible);
+  const collapse = (fromRail: boolean) => {
+    const header = headerRef.current;
+    // ChatWindow captures summary clicks and compensates its own scroller.
+    // A rail click bypasses that selector, and standalone groups have no capture.
+    if (header && (fromRail || !header.closest("[data-process-details]"))) {
+      if (scrollParent(header)) holdPlace();
+      else if (typeof header.scrollIntoView === "function") {
+        requestAnimationFrame(() => headerRef.current?.scrollIntoView({ block: "nearest" }));
+      }
+    }
     setExpanded(false);
     setStepRequest(null);
-    if (top !== undefined && top < 64) {
-      requestAnimationFrame(() => containerRef.current?.scrollIntoView({ block: "nearest" }));
-    }
   };
   // 折叠箭头已表达可展开，「过程详情」文字只保留在无障碍名称中。
   const parts = [`${messageCount} ${t(messageCount === 1 ? "chat.message" : "chat.messages")}`];
@@ -54,31 +65,32 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
 
   return (
     <ProcessStepNavigation.Provider value={stepRequest}>
-    <div ref={containerRef} style={{ marginBottom: 14 }}>
+    <div style={{ marginBottom: 14 }}>
       <button
+        ref={headerRef}
         type="button"
         aria-expanded={contentVisible}
         className="process-details-summary"
         aria-label={[t("chat.processDetails"), ...parts, ...toolCountText, ...(cacheMissText ? [cacheMissText] : [])].join(" · ")}
-        onClick={() => { setExpanded((v) => !v); setStepRequest(null); }}
+        onClick={() => contentVisible ? collapse(false) : setExpanded(true)}
         style={{
           display: "flex",
           alignItems: "center",
           gap: 8,
-          width: "auto",
+          width: contentVisible ? "100%" : "auto",
           maxWidth: "100%",
           minHeight: 24,
           padding: "2px 0",
           border: "none",
-          background: "transparent",
+          background: contentVisible ? "var(--bg)" : "transparent",
           color: "var(--text-muted)",
           cursor: "pointer",
           fontSize: 12,
           textAlign: "left",
         }}
-        title={expanded ? t("chat.collapseProcess") : t("chat.expandProcess")}
+        title={contentVisible ? t("chat.collapseProcess") : t("chat.expandProcess")}
       >
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, transform: expanded ? "rotate(90deg)" : "none", transition: "transform 0.15s" }}>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, transform: contentVisible ? "rotate(90deg)" : "none", transition: "transform 0.15s" }}>
           <polyline points="4 2.5 7.5 6 4 9.5" />
         </svg>
         <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -106,7 +118,7 @@ export function ProcessDetailsGroup({ messageCount, toolCallCount, durationMs, c
             <button
               type="button"
               className="collapse-rail-btn"
-              onClick={collapseFromRail}
+              onClick={() => collapse(true)}
               title={t("chat.collapseProcess")}
               aria-label={t("chat.collapseProcess")}
             />

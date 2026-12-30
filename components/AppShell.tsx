@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from "react";
+import { flushSync } from "react-dom";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useGlobalKeyboardShortcuts } from "@/hooks/useKeyboardShortcuts";
 import { OpenSessionContext } from "./open-session-context";
@@ -35,6 +36,7 @@ import { useSessionAutoName } from "@/hooks/useSessionAutoName";
 import { useWorktreeState } from "@/hooks/useWorktreeState";
 import { planNewSessionDirectory } from "@/lib/worktree-client";
 import { useSessionNotifications } from "@/hooks/useSessionNotifications";
+import { useBackToClose } from "@/hooks/useBackToClose";
 import { useRunningSessions } from "@/hooks/useRunningSessions";
 import { useRunningSessionTransitions } from "@/hooks/useRunningSessionTransitions";
 import { useBackgroundCompletionNotifications } from "@/hooks/useBackgroundCompletionNotifications";
@@ -62,7 +64,6 @@ import {
 } from "@/lib/panel-layout";
 import { DEFAULT_PENDING_NEW_SESSION_CONTROL, type PendingNewSessionControl } from "@/lib/pending-new-session";
 import type { ChatInputHandle } from "./ChatInput";
-import { AppTopPanels } from "./AppTopPanels";
 import { AgentMiniStrip } from "./AgentMiniStrip";
 import { getLastSettingsSection, type SettingsSection } from "@/lib/settings-navigation";
 import { getAgentStripMembers, getAgentsBadge, getForkOrigin, getSessionFamily, isHiddenRelation } from "@/lib/session-family";
@@ -86,10 +87,13 @@ async function validateSessionDirectory(cwd: string, signal?: AbortSignal) {
   return data.cwd;
 }
 // 这些面板只有打开后才挂载，避免把终端和设置表单放进首屏依赖。
+// 为弹层和文件预览各自建立 Suspense 边界。首次加载不能隐藏整个工作区，
+// 否则 React 恢复时会重复执行侧栏行高测量和终端恢复。
+const AppTopPanels = dynamic(() => import("./AppTopPanels").then((module) => module.AppTopPanels), { loading: () => null });
 const TerminalPanel = dynamic(() => import("./TerminalPanel").then((module) => module.TerminalPanel), { ssr: false });
 const SettingsPanel = dynamic(() => import("./SettingsPanel").then((module) => module.SettingsPanel));
 const DebugPanel = dynamic(() => import("./DebugPanel").then((module) => module.DebugPanelWithBoundary));
-const FileViewer = dynamic(() => import("./FileViewer").then((module) => module.FileViewer));
+const FileViewer = dynamic(() => import("./FileViewer").then((module) => module.FileViewer), { loading: () => null });
 const SubagentViewer = dynamic(() => import("./SubagentViewer").then((module) => module.SubagentViewer));
 const DevServerViewer = dynamic(() => import("./DevServerViewer").then((module) => module.DevServerViewer));
 const TeamBoardViewer = dynamic(() => import("./TeamBoardViewer").then((module) => module.TeamBoardViewer));
@@ -194,6 +198,8 @@ export function AppShell() {
     tabs: fileTabs,
     workspaceGeneration: fileWorkspaceGeneration,
   } = useFilePanel({ isMobile, onMobileOpen: closeMobileSidebar });
+  useBackToClose(isMobile && sidebarOpen && !settingsSection, closeMobileSidebar);
+  useBackToClose(isMobile && rightPanelOpen && !settingsSection, closeFilePanel);
   const handleOpenFile = useCallback((
     filePath: string,
     fileName: string,
@@ -256,7 +262,10 @@ export function AppShell() {
     saveFileViewerStateForTab(generation, tabId, viewerRevision, viewerState);
   }, [saveFileViewerStateForTab]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    // 懒加载面板完成后，Suspense 会重新执行布局副作用。只在首次挂载时
+    // 恢复终端，否则存储里尚未更新的 activeId 会盖掉刚选中的文件。
+    if (terminalsRestored) return;
     try {
       const saved = restoreTerminalTabs(window.sessionStorage.getItem(TERMINAL_TABS_KEY));
       setTerminalTabs(saved.tabs);
@@ -267,7 +276,7 @@ export function AppShell() {
       }
     } catch { /* sessionStorage 不可用时跳过恢复。 */ }
     setTerminalsRestored(true);
-  }, [activatePanelTab, closeFilePanel]);
+  }, [activatePanelTab, closeFilePanel, terminalsRestored]);
 
   useEffect(() => {
     if (!terminalsRestored) return;
@@ -595,6 +604,7 @@ export function AppShell() {
     translate("chat.notificationDoneBody"),
     getNotificationFolderName,
     getCompletionSummary,
+    translate("i18n.taskFailed"),
     suppressedCompletionSessionIds,
     subagentSessionIds,
   );
@@ -959,13 +969,32 @@ export function AppShell() {
   }, [openSideChatTab, translate]);
 
   // The switcher's New side chat, on the main agent's row, whichever family member the main chat shows.
-  const handleNewSideChat = useCallback(async (rootSessionId: string) => {
-    const result = await createSideChat(rootSessionId, translate);
+  const handleNewSideChat = useCallback(async (rootSessionId: string, prompt: string | null = null, name?: string) => {
+    const result = await createSideChat(rootSessionId, translate, name);
     if ("error" in result) return result.error;
     if (isMobile) closeTopPanel();
-    handleSideSession(result.session, null);
+    handleSideSession(result.session, prompt);
     return null;
   }, [closeTopPanel, handleSideSession, isMobile, translate]);
+
+  // 文件可能来自其他会话。引用和侧聊始终发往当前聊天。
+  const quoteSourceSessionId = isHiddenRelation(selectedSession?.relation) ? undefined : selectedSession?.id;
+  const fileQuoteActions = useMemo(() => quoteSelectionEnabled ? {
+    chatInputRef,
+    revealComposer: () => {
+      // 插入会聚焦输入框，先收起覆盖它的面板。
+      flushSync(() => {
+        setRightPanelExpanded(false);
+        if (isMobile) {
+          closeFilePanel();
+          closeMobileSidebar();
+        }
+      });
+    },
+    startSideChat: quoteSourceSessionId
+      ? (prompt: string, quote: string) => handleNewSideChat(quoteSourceSessionId, prompt, quote)
+      : undefined,
+  } : undefined, [closeFilePanel, closeMobileSidebar, handleNewSideChat, isMobile, quoteSelectionEnabled, quoteSourceSessionId]);
 
   // A side chat's first prompt names it: read the name when a run in an open tab starts or ends.
   const runningSideTabs = overlayTabs.flatMap((tab) => tab.kind === "agent" && tab.side && runningSessionIds.has(tab.sessionId) ? [tab.sessionId] : []).join();
@@ -1455,7 +1484,7 @@ export function AppShell() {
             onToggleLock={toggleAgentStripLock}
           />
         )}
-          <AppTopPanels
+          {activeTopPanel && activeTopPanel !== "debug" && topPanelPos && <AppTopPanels
             activePanel={activeTopPanel}
             agentFamily={activeSessionFamily}
             locale={locale}
@@ -1481,7 +1510,7 @@ export function AppShell() {
             tools={systemTools}
             toolsLoading={systemToolsLoading}
             translate={translate}
-          />
+          />}
 
           {activeTopPanel === "debug" && showChat && (
               <DebugPanel
@@ -1689,6 +1718,7 @@ export function AppShell() {
                 viewerState,
               )}
               watchEnabled={rightPanelOpen}
+              quoteActions={rightPanelOpen ? fileQuoteActions : undefined}
               onMentionLines={rightPanelOpen ? handleFileLineMention : undefined}
               onAtMention={handleAtMention}
               onOpenFile={(filePath, target) => handleOpenFile(
@@ -1807,6 +1837,7 @@ export function AppShell() {
     {settingsSection && (
       <SettingsPanel
         cwd={projectTrustCwd}
+        notificationController={notificationController}
         sessionId={selectedSession?.id ?? null}
         initialSection={settingsSection}
         openAtHome={settingsOpenAtHome}

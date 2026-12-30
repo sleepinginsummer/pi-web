@@ -104,6 +104,7 @@
 ## 响应式 e2e 并发
 
 - `npm run test:e2e` / `test:e2e:layout` 通过 `e2e/run-parallel.mjs` 调度。生产模式默认 `E2E_LAYOUT_CONCURRENCY=2`，主功能流程与布局分片在独立子进程中执行：每个进程都有独立临时 agentDir、后端端口、浏览器、模型服务和产物子目录，只共享只读 `.next`。同一后端的完成/等待输入通知会跨会话广播，不能只隔离浏览器上下文就并发。每个进程完成后输出耗时。
+- GitHub CI 的静态检查、三组单测和中文 E2E 分开执行。`PI_WEB_TEST_SHARD=1/3` 表示取排序后第 1、4、7 … 个测试文件。三个分片共同覆盖全量，各自沿用原单文件超时和并发限制。未设置时 `npm test` 仍执行全部文件。中文构建只做一次，布局用 `E2E_SERVER_MODE=start npm run test:e2e:layout` 复用它。
 - `E2E_LAYOUT_SHARD=1/2` 由 `e2e/concurrent-cases.mjs` 按视口序号划分，确保完整覆盖且不重复。每个分片内部仍串行，避免通知互相遮挡；开发模式因共享 `.next/dev/lock` 保持单进程，`E2E_LAYOUT_CONCURRENCY=1` 可在生产模式串行复现。并发数限制为 1–4，非法值直接报错。
 - 首个子进程失败后不再派发新分片，并等待在途进程完成后再退出。产物存放在 `test-results/e2e/core`、`layout-1-of-2` 等目录，避免日志和 trace 互相覆盖；CI 继续上传整个 `test-results/e2e/`。
 - syynas（i3-12100、8 线程）的单次实测：既有构建上的完整主 e2e 设置 `E2E_LAYOUT_CONCURRENCY=4`，由并发 2 的 141.2s 降至 90.7s；`npm run lint -- --cache` 首次建立缓存 43.5s，再次运行 1.08s。桌面/手机主流程再拆进程仅测到 87.6s，收益不足以证明稳定，未保留这次拆分。产品源码改变后须重新构建，已有构建上的测试耗时不包含构建。

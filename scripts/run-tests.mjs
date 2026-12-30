@@ -21,9 +21,13 @@ const args = process.argv.slice(2);
 function globLiteral(file) {
   return file.replace(/[[\]*?{}]/g, (char) => `[${char}]`);
 }
-const files = args.length > 0
+const allFiles = args.length > 0
   ? args
   : ["app", "components", "hooks", "lib", "public"].flatMap((dir) => globSync(`${dir}/**/*.test.mjs`)).sort();
+// 仅 CI 指定分片时拆分排序后的文件列表，本地和发布流程仍默认跑全量。
+const files = process.env.PI_WEB_TEST_SHARD === undefined
+  ? allFiles
+  : (await import("../e2e/concurrent-cases.mjs")).shardCases(allFiles, process.env.PI_WEB_TEST_SHARD);
 
 const startedAt = Date.now();
 const results = [];

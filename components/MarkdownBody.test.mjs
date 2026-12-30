@@ -310,8 +310,14 @@ test("previews completed Mermaid diagrams by default", () => {
   assert.doesNotMatch(html, /A --&gt; B/);
 });
 
-test("keeps Mermaid source visible while the response is streaming", () => {
+test("previews a standalone closed Mermaid fence while streaming", () => {
   const html = renderMarkdown("```mermaid\ngraph TD\n  A --> B\n```", { isStreaming: true });
+  assert.match(html, /mermaid-block-loading/);
+  assert.match(html, />Source</);
+});
+
+test("keeps Mermaid source visible while its fence is open", () => {
+  const html = renderMarkdown("```mermaid\ngraph TD\n  A --> B", { isStreaming: true });
 
   assert.doesNotMatch(html, /mermaid-block-loading/);
   assert.match(html, />Preview</);

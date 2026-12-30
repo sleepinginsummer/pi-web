@@ -1,6 +1,7 @@
 "use client";
 
 import "@xterm/xterm/css/xterm.css";
+import "./TerminalPanel.css";
 import { useEffect, useRef, useState } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
@@ -10,10 +11,8 @@ import { setTerminalTheme, useTerminalTheme } from "@/hooks/useTerminalTheme";
 import { subscribeFontPreferences } from "@/hooks/useFontPreferences";
 import { readFontWeight } from "@/lib/font-preferences";
 import { createTerminalRefit, createTerminalReplayGate, createTerminalWriter, terminalRequest } from "@/lib/terminal-client";
-import { requestDirectStreamSlots } from "@/lib/sse-broker-client";
-import { pageId, trackEventSource } from "@/lib/page-debug";
+import { requestTerminalSlot, terminalStream, type TerminalStreamListener } from "@/lib/terminal-stream";
 import { applyTerminalModifiers, terminalExtraKeySequence, type TerminalExtraKey } from "@/lib/terminal-extra-keys";
-import type { TerminalEvent } from "@/lib/terminal-manager";
 import { TERMINAL_XTERM_THEMES } from "@/lib/terminal-theme";
 import { attachTouchPaste, canReadClipboard, keepPasteOutOfTextarea } from "@/lib/terminal-touch-paste";
 import { TerminalExtraKeys, useTerminalExtraKeysVisible, useTerminalModifiers } from "./TerminalExtraKeys";
@@ -51,7 +50,7 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
   const [reconnectKey, setReconnectKey] = useState(0);
   const { modifiers, consumeModifiers, toggleModifier } = useTerminalModifiers();
   const showExtraKeys = useTerminalExtraKeysVisible();
-  const theme = useTerminalTheme();
+  const { preference, theme, nextPreference } = useTerminalTheme();
   const themeRef = useRef(theme);
   themeRef.current = theme;
   const fontSize = terminalFontSize(useChatAppearance().fontSize);
@@ -77,24 +76,14 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     const container = containerRef.current;
     if (!container) return;
     let disposed = false;
-    let events: EventSource | null = null;
+    let detach: (() => void) | null = null;
     // 真正建立连接的动作；只有拿到额度后才执行。
     const openStream = () => {
       // ptyStarted 未真时不能建 SSE：服务端还没有进程，连接只会 404。
       // startupAborted：面板已关闭（可能还没卸载），迟到的恢复事件不得再建连。
-      if (disposed || exited || startupAborted || !navigator.onLine || streaming || !ptyStarted) return;
-      streaming = true;
-      events?.close();
-      // 终端刻意不接入共享上游：服务端的历史重放是按连接做的，而共享连接只对第一个
-      // 订阅者重放；同时"暂停"会断开监听，PTY 会被回收。因此终端保持自己的一条连接，
-      // 但这条连接同样吃同源额度，必须先通过 requestDirectStreamSlots 拿到许可。
-      // `holder`: the page, for the Debug panel's connected pages.
-      const query = new URLSearchParams({ holder: pageId() });
+      if (disposed || exited || startupAborted || !navigator.onLine || detach || !ptyStarted) return;
       let firstOutput = true;
-      if (offset !== undefined) query.set("after", String(offset));
-      events = trackEventSource("terminal", new EventSource(`/api/terminal/${encodeURIComponent(id)}/events?${query}`), cwd);
-      events.onmessage = (message: MessageEvent) => {
-        const event = JSON.parse(message.data) as TerminalEvent;
+      const onEvent: TerminalStreamListener["event"] = (event) => {
         if (event.type === "output") {
           const isFirstOutput = firstOutput;
           const replayingHistory = firstOutput && !allowStartupHistory;
@@ -115,16 +104,19 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
         } else {
           exited = true;
           connected = false;
-          streaming = false;
+          detach?.();
+          detach = null;
           terminal.options.disableStdin = true;
-          events?.close();
-          // 进程已退出：立刻归还额度，保留着的标签页不该继续压低 broker 上限。
           releaseTerminalSlot();
+          if (event.type === "missing") {
+            setStatus("error");
+            return;
+          }
           setExitCode(event.type === "exit" ? event.exitCode : null);
           setStatus("exited");
         }
       };
-      events.onopen = () => {
+      const onOpen = () => {
         firstOutput = true;
         connected = true;
         if (inputFailed) return;
@@ -135,25 +127,22 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
         fitAndResize();
         writer.resize(terminal.cols, terminal.rows);
       };
-      events.onerror = () => {
-        if (disposed || exited) return;
-        connected = false;
-        replayGate.disconnect();
-        streaming = false;
-        terminal.options.disableStdin = true;
-        setStatus(events?.readyState === EventSource.CLOSED ? "error" : "connecting");
-      };
+      detach = terminalStream.subscribe(id, { offset: () => offset, event: onEvent, open: onOpen, down: disconnect });
+    };
+    const disconnect = () => {
+      connected = false;
+      replayGate.disconnect();
+      terminal.options.disableStdin = true;
+      if (!disposed && !exited && !inputFailed) setStatus("connecting");
     };
 
     /**
-     * 终端占一条同源长连接额度：必须先拿到许可才建连（额度不足时等补授），
-     * 连接结束或面板卸载时立刻归还，保留的标签页不会继续压低 broker 上限。
+     * 本页所有终端共用一条同源长连接额度，最后一个面板退出时归还。
      */
     // 关闭终止标志：必须早于任何回调声明，授予回调可能在同步路径里就读到它。
     let startupAborted = false;
     let lease: { release: () => void } | null = null;
     let granted = 0;
-    let streaming = false;
     let ptyStarted = false;
     // 单个等待者 + 明确取消：丢弃 promise 回调会让启动流程永远卡住。
     let slotWaiter: { settle: (grantedNow: boolean) => void } | null = null;
@@ -167,22 +156,19 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       granted = slots;
       if (granted >= 1) {
         settleSlotWait(true);
-        if (ptyStarted && !streaming) openStream();
+        if (ptyStarted) openStream();
         return;
       }
       // 许可被收回（例如后台恢复后重授为 0）：必须关掉已有连接，不能绕过预算继续收。
-      if (streaming) {
-        streaming = false;
-        events?.close();
-        events = null;
-        connected = false;
-        terminal.options.disableStdin = true;
-        if (!exited && !inputFailed) setStatus("connecting");
+      if (detach) {
+        detach();
+        detach = null;
+        disconnect();
       }
     };
     const acquireTerminalSlot = () => {
       if (lease) return;
-      lease = { release: requestDirectStreamSlots(1, applyGrant) };
+      lease = { release: requestTerminalSlot(applyGrant) };
     };
     /**
      * 等到真正拿到额度（创建 PTY 之前必须先满足它）。
@@ -227,10 +213,9 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       // 关闭顺序不能反：先断开实际连接、清理本地状态，再归还额度。
       // 反过来会让 broker 提前把额度给别人，而这条 SSE 还开着——连接数被低估。
       startupAborted = true;
-      streaming = false;
       connected = false;
-      events?.close();
-      events = null;
+      detach?.();
+      detach = null;
       terminal.options.disableStdin = true;
       settleSlotWait(false);
       cancelResumeWait?.();
@@ -265,7 +250,11 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       fontSize: fontSizeRef.current,
       lineHeight: 1.25,
       scrollback: 8000,
-      screenReaderMode: true,
+      // Off on purpose: xterm's screen-reader mode drops text an IME commits as
+      // `insertText` (xtermjs/xterm.js#3679), and that is how a Chinese IME types its
+      // punctuation; characters that go through a composition arrive either way.
+      // Revisit when xterm fixes it (#5835, #6354).
+      screenReaderMode: false,
       disableStdin: true,
       theme: TERMINAL_XTERM_THEMES[themeRef.current],
     });
@@ -334,10 +323,8 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
 
     const connect = () => {
       if (disposed || exited || startupAborted || !navigator.onLine) return;
-      streaming = false;
-      // 先取额度：拿不到就保持等待（授予回调里再建连），不能先连上再补账。
       if (granted >= 1) openStream();
-      else void waitForTerminalSlot();
+      else acquireTerminalSlot();
     };
 
     startRef.current = (async () => {
@@ -348,7 +335,8 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
         if (granted >= 1) break;
         const grantedNow = await waitForTerminalSlot();
         if (disposed || exited || startupAborted) return;
-        if (grantedNow) break;
+        if (grantedNow && granted >= 1) break;
+        if (grantedNow) continue;
         // 等待被取消（离线/后台）：等下一次恢复事件再继续；关闭已由 startupAborted 排除。
         await waitForResume();
       }
@@ -368,7 +356,8 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
       ptyStarted = true;
       connect();
     })().catch((reason: Error) => {
-      if (disposed) return;
+      if (disposed || startupAborted) return;
+      exited = true;
       // 创建失败/已取消：立刻归还额度，别让它占着 broker 上限。
       releaseTerminalSlot();
       setError(reason.message);
@@ -376,16 +365,12 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     });
 
     const pageHide = () => {
-      connected = false;
-      replayGate.disconnect();
-      streaming = false;
-      terminal.options.disableStdin = true;
-      events?.close();
-      events = null;
+      disconnect();
+      detach?.();
+      detach = null;
       // worker 已回收本窗口租约：本地许可一并作废，恢复后必须等重新授予，
       // 否则会先建连再等许可，期间可能已经超过同源连接预算。
       invalidateTerminalSlot();
-      if (!exited && !inputFailed) setStatus("connecting");
     };
     const pageShow = (event: PageTransitionEvent) => { if (event.persisted) connect(); };
     window.addEventListener("pagehide", pageHide);
@@ -394,8 +379,7 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     window.addEventListener("online", connect);
     return () => {
       disposed = true;
-      releaseTerminalSlot();
-      events?.close();
+      cancelSlotWaitRef.current();
       void writer.stop();
       resizeObserver.disconnect();
       refit.dispose();
@@ -453,8 +437,7 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
     return () => { cancelled = true; };
   }, [id, tab.closing]);
 
-  const nextTheme = theme === "dark" ? "light" : "dark";
-  const themeLabel = nextTheme === "light" ? "terminal.lightTheme" : "terminal.darkTheme";
+  const themeLabel = nextPreference === "light" ? "terminal.lightTheme" : nextPreference === "dark" ? "terminal.darkTheme" : "terminal.autoTheme";
 
   return (
     <section className="terminal-panel" data-terminal-theme={theme} aria-label={t("terminal.title")}>
@@ -471,14 +454,18 @@ export function TerminalPanel({ tab, active, onNew, onRestart, onClosed, onClose
               </svg>
             </button>
           )}
-          <button type="button" onClick={() => setTerminalTheme(nextTheme)} title={t(themeLabel)} aria-label={t(themeLabel)}>
-            {nextTheme === "light" ? (
+          <button type="button" onClick={() => setTerminalTheme(nextPreference)} title={t(themeLabel)} aria-label={t(themeLabel)}>
+            {preference === "light" ? (
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
               </svg>
-            ) : (
+            ) : preference === "dark" ? (
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" />
               </svg>
             )}
           </button>

@@ -4,7 +4,7 @@ import { createContext, forwardRef, useContext, useState, useCallback, useEffect
 import { getFileIcon, FolderIcon } from "./FileIcons";
 import { FileTreeNodeActions } from "./FileTreeNodeActions";
 import { CheckIcon, CopyPathIcon, DownloadIcon, FolderOpenIcon, FolderPlusIcon, MentionIcon, MoreIcon, PencilIcon, TrashIcon } from "./SidebarIcons";
-import { SidebarMenu, SidebarMenuQuestion, type SidebarMenuAnchor, type SidebarMenuItem } from "./SidebarMenu";
+import { SidebarMenu, SidebarMenuQuestion, type SidebarMenuAnchor, type SidebarMenuItem, type SidebarMenuSelectEvent } from "./SidebarMenu";
 import {
   encodeFilePathForApi,
   getFileDirectory,
@@ -14,7 +14,8 @@ import {
   normalizeFilePathSlashes,
 } from "@/lib/file-paths";
 import { copyText } from "@/lib/clipboard";
-import type { GitFileStatus, GitFileStatusKind, GitStatusResponse } from "@/lib/git-types";
+import type { GitFileStatus, GitFileStatusKind } from "@/lib/git-types";
+import { fetchGitStatus } from "@/lib/git-status-client";
 import type { FileIndexEntry } from "@/lib/file-fuzzy";
 import {
   collectDroppedItems,
@@ -32,7 +33,7 @@ import {
   type UploadResponse,
 } from "@/lib/file-upload-client";
 import { formatImageBytes } from "@/lib/model-image-limits";
-import { buildSearchTree, type SearchTreeNode } from "@/lib/search-tree";
+import { buildSearchTree, firstShownFile, type SearchTreeNode } from "@/lib/search-tree";
 import type { FileTreeHiddenReason } from "@/lib/file-tree-visibility";
 import { createExpandedPathsMemory } from "@/lib/file-tree-expansion";
 import { loadChangesViewMode, saveChangesViewMode, type ChangesViewMode } from "@/lib/changes-view-preference";
@@ -132,7 +133,7 @@ interface FileManageApi {
   /** The row whose full path was just copied (a check mark replaces its meta for a moment). */
   copiedPath: string | null;
   /** A row's ⋯ (beside the button) or right-click (at the pointer); the shared sidebar menu. */
-  openMenu: (node: FileNode, anchor: SidebarMenuAnchor, opener: HTMLElement | null) => void;
+  openMenu: (node: FileNode, anchor: SidebarMenuAnchor, opener: HTMLElement | null, change?: GitFileStatus) => void;
   /** Phone layout: ⋯ always shown and bigger, the menu a bottom sheet, no quick Mention. */
   mobile: boolean;
   renamingPath: string | null;
@@ -152,12 +153,127 @@ interface FileManageApi {
 
 const FileManageContext = createContext<FileManageApi | null>(null);
 
+export interface BuildFileMenuItemsOptions {
+  node: Pick<FileNode, "name" | "fullPath" | "isDir">;
+  cwd: string;
+  t: Translate;
+  onAtMention?: (relativePath: string, isDir: boolean) => void;
+  onCopyPath: (fullPath: string) => void;
+  /** This and the ones below: left out, the item is too. */
+  onDownload?: (node: Pick<FileNode, "name" | "fullPath">) => void;
+  fileManager?: { label: string; reveal: (path: string) => Promise<string | null> } | null;
+  onRevealFailure: (failure: string) => void;
+  onRename?: (fullPath: string) => void;
+  onNewFolder?: (fullPath: string) => void;
+  onDelete?: (event: SidebarMenuSelectEvent) => void;
+}
+
+// The session rows' menu, with a file's actions: what is done to the entry
+// first, then where it is and what it is called, Delete last in red.
+export function buildFileMenuItems({
+  node,
+  cwd,
+  t,
+  onAtMention,
+  onCopyPath,
+  onDownload,
+  fileManager,
+  onRevealFailure,
+  onRename,
+  onNewFolder,
+  onDelete,
+}: BuildFileMenuItemsOptions): SidebarMenuItem[] {
+  const items: SidebarMenuItem[] = [];
+  if (onAtMention) {
+    items.push({
+      type: "item",
+      id: "mention",
+      label: t("files.insertPath"),
+      icon: <MentionIcon size={14} />,
+      onSelect: () => onAtMention(getRelativeFilePath(node.fullPath, cwd), node.isDir),
+    });
+  }
+  items.push({
+    type: "item",
+    id: "copy-path",
+    label: t("files.copyPath"),
+    icon: <CopyPathIcon />,
+    shortcut: "C",
+    onSelect: () => onCopyPath(node.fullPath),
+  });
+  if (!node.isDir && onDownload) {
+    items.push({
+      type: "item",
+      id: "download",
+      label: t("files.downloadItem"),
+      icon: <DownloadIcon />,
+      onSelect: () => onDownload(node),
+    });
+  }
+  if (fileManager) {
+    items.push({
+      type: "item",
+      id: "reveal",
+      label: fileManager.label,
+      icon: <FolderOpenIcon />,
+      onSelect: () => {
+        void fileManager.reveal(node.fullPath).then((failure) => {
+          if (failure) onRevealFailure(failure);
+        });
+      },
+    });
+  }
+  const onNewFolderHere = node.isDir ? onNewFolder : undefined;
+  if (onRename || onNewFolderHere) items.push({ type: "separator", id: "separator-edit" });
+  if (onRename) {
+    items.push({
+      type: "item",
+      id: "rename",
+      label: t("files.rename"),
+      icon: <PencilIcon />,
+      shortcut: "R",
+      onSelect: () => onRename(node.fullPath),
+    });
+  }
+  if (onNewFolderHere) {
+    items.push({
+      type: "item",
+      id: "new-folder",
+      label: t("files.newFolder"),
+      icon: <FolderPlusIcon />,
+      shortcut: "N",
+      onSelect: () => onNewFolderHere(node.fullPath),
+    });
+  }
+  if (onDelete) {
+    items.push({ type: "separator", id: "separator-delete" });
+    items.push({
+      type: "item",
+      id: "delete",
+      label: `${t("files.delete")}…`,
+      icon: <TrashIcon />,
+      shortcut: "D",
+      danger: true,
+      onSelect: onDelete,
+    });
+  }
+  return items;
+}
+
 // A folder hovered this long during a drag opens, so a deep target is reachable.
 const DRAG_EXPAND_DELAY_MS = 600;
 
 function elementAnchor(element: HTMLElement): SidebarMenuAnchor {
   const rect = element.getBoundingClientRect();
   return { kind: "rect", rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }, align: "end" };
+}
+
+/** Where a right-click on a row opens its menu. */
+function contextMenuAnchor(event: React.MouseEvent<HTMLElement>): SidebarMenuAnchor {
+  // The keyboard's context-menu key reports no pointer position.
+  return event.clientX === 0 && event.clientY === 0
+    ? elementAnchor(event.currentTarget)
+    : { kind: "point", x: event.clientX, y: event.clientY };
 }
 
 function isSameOrInside(target: string, ancestor: string): boolean {
@@ -201,6 +317,7 @@ function InlineNameInput({
       onClick={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
         event.stopPropagation();
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === "Enter") { event.preventDefault(); finish(true); }
         if (event.key === "Escape") { event.preventDefault(); finish(false); }
       }}
@@ -265,6 +382,17 @@ async function fetchEntries(dirPath: string, showHidden = false): Promise<FileNo
   }));
 }
 
+/**
+ * What a tree refresh does to a folder's listing: an open folder lists again,
+ * a collapsed one forgets it and lists when next opened (a file dropped onto
+ * its row). An open folder whose listing failed asks again too, as the network
+ * may be back; one never listed has nothing to refresh.
+ */
+export function listingOnRefresh(folder: { open: boolean; loaded: boolean; loading: boolean; failed: boolean }): "list" | "forget" | null {
+  if (folder.loaded) return folder.open ? "list" : "forget";
+  return folder.open && folder.failed && !folder.loading ? "list" : null;
+}
+
 // Sends the target the operator was shown, so a link pointed elsewhere since
 // the listing is refused instead of granting a directory nobody looked at.
 async function allowOutsideLink(linkPath: string, target: string): Promise<void> {
@@ -276,12 +404,6 @@ async function allowOutsideLink(linkPath: string, target: string): Promise<void>
   if (!res.ok) throw await responseError(res, "Failed to allow the linked folder");
 }
 
-async function fetchGitStatus(cwd: string, signal: AbortSignal): Promise<GitStatusResponse> {
-  const params = new URLSearchParams({ cwd });
-  const res = await fetch(`/api/git/status?${params.toString()}`, { signal });
-  if (!res.ok) throw new Error(`Failed to load Git status (HTTP ${res.status})`);
-  return res.json() as Promise<GitStatusResponse>;
-}
 
 const GIT_STATUS_KEYS: Record<GitFileStatusKind, string> = {
   modified: "files.modified",
@@ -437,11 +559,12 @@ export function TreeNode({
   const loadChildren = useCallback(async (force = false) => {
     if (loaded && !force) return;
     setLoading(true);
-    setLoadError(null);
     try {
       const entries = await fetchEntries(node.fullPath, showHidden);
       setChildren(entries);
       setLoaded(true);
+      // Cleared only now, so a retry that fails again keeps its line in place.
+      setLoadError(null);
     } catch (error) {
       setLoadError(errorMessage(error));
     } finally {
@@ -469,12 +592,12 @@ export function TreeNode({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  // Re-fetch children when the tree refreshes: an open directory now, a
-  // collapsed one when it next opens (a file dropped onto its row).
+  // Re-fetch children when the tree refreshes (see listingOnRefresh).
   useEffect(() => {
-    if (refreshToken === undefined || !loaded || pendingLinkTarget) return;
-    if (open) loadChildren(true);
-    else setLoaded(false);
+    if (refreshToken === undefined || pendingLinkTarget) return;
+    const action = listingOnRefresh({ open, loaded, loading, failed: loadError !== null });
+    if (action === "list") loadChildren(true);
+    else if (action === "forget") setLoaded(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshToken]);
 
@@ -557,16 +680,11 @@ export function TreeNode({
         onContextMenu={manage && !renaming ? (event) => {
           event.preventDefault();
           event.stopPropagation();
-          const row = event.currentTarget;
-          // The keyboard's context-menu key reports no pointer position.
-          const anchor: SidebarMenuAnchor = event.clientX === 0 && event.clientY === 0
-            ? elementAnchor(row)
-            : { kind: "point", x: event.clientX, y: event.clientY };
-          manage.openMenu(node, anchor, null);
+          manage.openMenu(node, contextMenuAnchor(event), null);
         } : undefined}
         draggable={Boolean(manage) && !renaming}
         onDragStart={manage ? (event) => {
-          // Dropped onto the composer, it becomes an @ mention (useDragDrop).
+          // Dropped onto the composer, it becomes a mention (useDragDrop).
           const mention = buildAtMentionText(getRelativeFilePath(node.fullPath, cwd), node.isDir);
           event.dataTransfer.setData(FILE_ENTRY_DRAG_MIME, fileEntryDragData(node.fullPath, mention));
           event.dataTransfer.setData("text/plain", mention);
@@ -873,6 +991,15 @@ type OpenFileOptions = { sourceSessionId?: string | null; modeHint?: "diff" };
 
 type OpenFileHandler = (filePath: string, fileName: string, options?: OpenFileOptions) => void;
 
+/**
+ * A changed file as its row's menu acts on it, named as the tree names it: Git's
+ * answer has a Windows path's backslashes, and a delete finds the file's open
+ * tab and draft by this path.
+ */
+export function changedFileNode(status: Pick<GitFileStatus, "filePath">): FileNode {
+  return { name: getFileName(status.filePath), fullPath: normalizeFilePathSlashes(status.filePath), isDir: false, size: 0 };
+}
+
 function ChangeRow({
   status,
   cwd,
@@ -890,7 +1017,9 @@ function ChangeRow({
   depth?: number;
   treeMode?: boolean;
 }) {
-  const name = getFileName(status.filePath);
+  const manage = useContext(FileManageContext);
+  const node = changedFileNode(status);
+  const name = node.name;
   const rel = getRelativeFilePath(status.filePath, cwd);
   // Split the path so the directory part ellipsizes while the file name stays fully visible
   const lastSlash = rel.lastIndexOf("/");
@@ -898,8 +1027,13 @@ function ChangeRow({
   const baseName = treeMode ? name : (lastSlash >= 0 ? rel.slice(lastSlash + 1) : rel);
   return (
     <div
-      className="file-tree-row"
+      className={`file-tree-row${manage?.menuPath === node.fullPath ? " is-menu-open" : ""}`}
       onClick={() => onOpenFile(status.filePath, name, { modeHint: "diff" })}
+      onContextMenu={manage ? (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        manage.openMenu(node, contextMenuAnchor(event), null, status);
+      } : undefined}
       title={status.filePath}
       style={{
         display: "flex",
@@ -956,10 +1090,25 @@ function ChangeRow({
           {baseName}
         </span>
       </span>
+      {manage && (
+        <button
+          type="button"
+          className="file-tree-action file-tree-more-action"
+          aria-haspopup="menu"
+          aria-expanded={manage.menuPath === node.fullPath}
+          onClick={(event) => {
+            event.stopPropagation();
+            manage.openMenu(node, elementAnchor(event.currentTarget), event.currentTarget, status);
+          }}
+          title={t("files.more")}
+          aria-label={t("files.more")}
+        >
+          <MoreIcon />
+        </button>
+      )}
       {onAtMention && (
         <button
           type="button"
-          // Its only action: shown without hover too, where there is none.
           className="file-tree-action file-tree-change-mention"
           onClick={(e) => {
             e.stopPropagation();
@@ -1160,12 +1309,14 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState(false);
   const [searchExpanded, setSearchExpanded] = useState<Set<string>>(new Set());
+  const searchPathsQueryRef = useRef<string | null>(null);
+  const [searchEnterQuery, setSearchEnterQuery] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [fileDragActive, setFileDragActive] = useState(false);
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const fileDragDepthRef = useRef(0);
   // The row whose menu is open; `askDelete` swaps its items for the question.
-  const [menu, setMenu] = useState<{ node: FileNode; anchor: SidebarMenuAnchor; opener: HTMLElement | null; askDelete?: boolean } | null>(null);
+  const [menu, setMenu] = useState<{ node: FileNode; anchor: SidebarMenuAnchor; opener: HTMLElement | null; change?: GitFileStatus; askDelete?: boolean } | null>(null);
   const menuPath = menu?.node.fullPath ?? null;
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [creatingIn, setCreatingIn] = useState<string | null>(null);
@@ -1185,6 +1336,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const uploadFolderInputRef = useRef<HTMLInputElement>(null);
   const refreshToken = `${refreshKey ?? 0}:${treeRefreshKey}`;
+  const lastScan = useRef<{ cwd: string; token: string } | null>(null);
   const uploadBusy = uploadPhase !== "idle";
   const hasSearchQuery = searchQuery.trim().length > 0;
 
@@ -1204,9 +1356,14 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     const timer = setTimeout(() => {
       fetch(`/api/file-index?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(query)}`, { signal: controller.signal })
         .then((response) => response.ok ? response.json() as Promise<{ matches?: FileIndexEntry[] }> : Promise.reject(new Error("Search failed")))
-        .then((data) => setSearchPaths((data.matches ?? []).filter((entry) => !entry.isDir).map((entry) => entry.path)))
+        .then((data) => {
+          if (controller.signal.aborted) return;
+          searchPathsQueryRef.current = query;
+          setSearchPaths((data.matches ?? []).filter((entry) => !entry.isDir).map((entry) => entry.path));
+        })
         .catch(() => {
           if (!controller.signal.aborted) {
+            searchPathsQueryRef.current = query;
             setSearchPaths([]);
             setSearchError(true);
           }
@@ -1214,7 +1371,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
         .finally(() => { if (!controller.signal.aborted) setSearchLoading(false); });
     }, 150);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [cwd, fileSearchOpen, searchQuery]);
+  }, [cwd, fileSearchOpen, searchQuery, treeRefreshKey]);
 
   // Focus the search input whenever the search panel opens.
   useEffect(() => {
@@ -1255,6 +1412,21 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
     });
     return buildSearchTree(searchPaths).map(toFileNode);
   }, [cwd, searchPaths]);
+
+  // An Enter typed before its results landed opens the first one now, unless
+  // the text changed or the search closed meanwhile. Landing results open
+  // every folder holding a match, so the tree's first file is the one on top.
+  useEffect(() => {
+    if (searchEnterQuery === null) return;
+    if (!fileSearchOpen || searchEnterQuery !== searchQuery.trim()) {
+      setSearchEnterQuery(null);
+      return;
+    }
+    if (searchLoading || searchPathsQueryRef.current !== searchEnterQuery) return;
+    setSearchEnterQuery(null);
+    const file = firstShownFile(searchRoots, () => true);
+    if (file) onOpenFile(file.fullPath, file.name);
+  }, [fileSearchOpen, onOpenFile, searchEnterQuery, searchLoading, searchQuery, searchRoots]);
 
   const gitStatusByPath = useMemo(() => new Map(
     gitFiles.map((status) => [normalizeFilePathSlashes(status.filePath), status]),
@@ -1490,7 +1662,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   const manageApi = useMemo<FileManageApi>(() => ({
     menuPath,
     copiedPath,
-    openMenu: (node, anchor, opener) => setMenu({ node, anchor, opener }),
+    openMenu: (node, anchor, opener, change) => setMenu({ node, anchor, opener, change }),
     mobile,
     renamingPath,
     creatingIn,
@@ -1532,7 +1704,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   }), [copiedPath, creatingIn, cwd, draggingPath, handleToggleExpanded, menuPath, mobile, notify, performMove, renamingPath]);
 
   const deleteNode = useCallback((node: FileNode) => {
-    deleteFileEntry(node.fullPath)
+    deleteFileEntry(node.fullPath, node.isDir)
       .then(() => {
         onEntryDeleted?.(node.fullPath);
         setTreeRefreshKey((key) => key + 1);
@@ -1541,99 +1713,47 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       .catch((failure) => notify({ message: errorMessage(failure) }));
   }, [notify, onEntryDeleted, t]);
 
-  // The session rows' menu, with a file's actions: what is done to the entry
-  // first, then where it is and what it is called, Delete last in red.
   const menuItems = useMemo<SidebarMenuItem[] | undefined>(() => {
     if (!menu) return undefined;
-    const { node } = menu;
-    const items: SidebarMenuItem[] = [];
-    if (onAtMention) {
-      items.push({
-        type: "item",
-        id: "mention",
-        label: t("files.insertPath"),
-        icon: <MentionIcon size={14} />,
-        onSelect: () => onAtMention(getRelativeFilePath(node.fullPath, cwd), node.isDir),
-      });
-    }
-    if (!node.isDir) {
-      items.push({
-        type: "item",
-        id: "download",
-        label: t("files.downloadItem"),
-        icon: <DownloadIcon />,
-        onSelect: () => {
-          const link = document.createElement("a");
-          link.href = `/api/files/${encodeFilePathForApi(node.fullPath)}?type=download`;
-          link.download = node.name;
-          link.click();
-        },
-      });
-    }
-    if (fileManager) {
-      items.push({
-        type: "item",
-        id: "reveal",
-        label: fileManager.label,
-        icon: <FolderOpenIcon />,
-        onSelect: () => {
-          void fileManager.reveal(node.fullPath).then((failure) => {
-            if (failure) notify({ message: failure });
-          });
-        },
-      });
-    }
-    // 完整路径（绝对路径）复制：桌面和手机的同一个 ⋯ 菜单都从这里拿到这一项。
-    items.push({
-      type: "item",
-      id: "copy-path",
-      label: t("files.copyPath"),
-      icon: <CopyPathIcon />,
-      onSelect: () => {
-        void copyText(node.fullPath).then(() => {
-          // 菜单一选就关，行里留个对勾，1.5 秒后自然消失。
-          setCopiedPath(node.fullPath);
-          if (copyPathTimerRef.current !== null) window.clearTimeout(copyPathTimerRef.current);
-          copyPathTimerRef.current = window.setTimeout(() => setCopiedPath(null), 1500);
-        }).catch((error) => {
-          // 剪贴板被拒绝（非 HTTPS 且兼容路径也失败）时只能记日志，不打断用户。
-          console.error("复制完整路径失败", { path: node.fullPath, error });
-        });
+    const { node, change } = menu;
+    // A changed file's row has no name field to rename in, and once deleted
+    // there is only its path to give.
+    const gone = change?.status === "deleted";
+    return buildFileMenuItems({
+      node,
+      cwd,
+      t,
+      onAtMention,
+      onCopyPath: (fullPath) => {
+        void copyText(fullPath).then(
+          () => {
+            if (change) return notify({ message: t("files.copiedPath") });
+            setCopiedPath(fullPath);
+            if (copyPathTimerRef.current !== null) window.clearTimeout(copyPathTimerRef.current);
+            copyPathTimerRef.current = window.setTimeout(() => setCopiedPath(null), 1500);
+          },
+          (failure) => notify({ message: errorMessage(failure) }),
+        );
       },
-    });
-    if (items.length > 0) items.push({ type: "separator", id: "separator-edit" });
-    items.push({
-      type: "item",
-      id: "rename",
-      label: t("files.rename"),
-      icon: <PencilIcon />,
-      shortcut: "R",
-      onSelect: () => { setCreatingIn(null); setRenamingPath(node.fullPath); },
-    });
-    if (node.isDir) {
-      items.push({
-        type: "item",
-        id: "new-folder",
-        label: t("files.newFolder"),
-        icon: <FolderPlusIcon />,
-        shortcut: "N",
-        onSelect: () => {
-          handleToggleExpanded(node.fullPath, true);
-          setRenamingPath(null);
-          setCreatingIn(node.fullPath);
-        },
-      });
-    }
-    items.push({ type: "separator", id: "separator-delete" });
-    items.push({
-      type: "item",
-      id: "delete",
-      label: `${t("files.delete")}…`,
-      icon: <TrashIcon />,
-      shortcut: "D",
-      danger: true,
+      onDownload: change ? undefined : (target) => {
+        const link = document.createElement("a");
+        link.href = `/api/files/${encodeFilePathForApi(target.fullPath)}?type=download`;
+        link.download = target.name;
+        link.click();
+      },
+      fileManager: gone ? null : fileManager,
+      onRevealFailure: (failure) => notify({ message: failure }),
+      onRename: change ? undefined : (fullPath) => {
+        setCreatingIn(null);
+        setRenamingPath(fullPath);
+      },
+      onNewFolder: (fullPath) => {
+        handleToggleExpanded(fullPath, true);
+        setRenamingPath(null);
+        setCreatingIn(fullPath);
+      },
       // As a session's Delete: Shift skips the question.
-      onSelect: ({ shiftKey, keepOpen }) => {
+      onDelete: gone ? undefined : ({ shiftKey, keepOpen }) => {
         if (shiftKey) {
           deleteNode(node);
           return;
@@ -1642,7 +1762,6 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
         setMenu((current) => (current ? { ...current, askDelete: true } : current));
       },
     });
-    return items;
   }, [cwd, deleteNode, fileManager, handleToggleExpanded, menu, notify, onAtMention, t]);
 
 
@@ -1767,18 +1886,25 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
   }, [cwd, refreshKey, treeRefreshKey, showHidden]);
 
   // Files changed outside pi-web (an editor, a terminal) show up once the
-  // window is back in front (#1144).
+  // window is back in front (#1144), and a listing that failed offline once
+  // the network is back.
   useEffect(() => {
     const refresh = () => setTreeRefreshKey((key) => key + 1);
     window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
+    window.addEventListener("online", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("online", refresh);
+    };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
     // Aborting a replaced request also stops its scan on the server (#1584).
     const controller = new AbortController();
-    fetchGitStatus(cwd, controller.signal)
+    const refresh = lastScan.current?.cwd === cwd && lastScan.current.token !== refreshToken;
+    lastScan.current = { cwd, token: refreshToken };
+    fetchGitStatus(cwd, controller.signal, refresh)
       .then((status) => {
         if (!cancelled) {
           setGitFiles(status.isGitRepository ? status.files : []);
@@ -1797,7 +1923,7 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
       cancelled = true;
       controller.abort();
     };
-  }, [cwd, refreshKey, treeRefreshKey]);
+  }, [cwd, refreshToken]);
 
   useEffect(() => {
     onChangesCountChange?.(gitFiles.length);
@@ -1880,6 +2006,20 @@ export const FileExplorer = forwardRef<FileExplorerHandle, Props>(function FileE
             value={searchQuery}
             onChange={(event) => setSearchQuery(event.target.value)}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === "Enter") {
+                // Opens the first visible match after any pending search settles.
+                event.preventDefault();
+                const query = searchQuery.trim();
+                if (!query) return;
+                if (searchLoading || searchPathsQueryRef.current !== query) {
+                  setSearchEnterQuery(query);
+                  return;
+                }
+                const file = firstShownFile(searchRoots, (folder) => searchExpanded.has(folder.fullPath));
+                if (file) onOpenFile(file.fullPath, file.name);
+                return;
+              }
               if (event.key !== "Escape") return;
               // Handled here: the debug panel and other document listeners leave this Escape alone.
               event.preventDefault();

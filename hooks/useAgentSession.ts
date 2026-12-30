@@ -47,6 +47,7 @@ import { AgentCommandError, EXTENSION_REPORTED_CODE, agentStatusUrl, isPromptRej
 import { peekPageId } from "@/lib/page-debug";
 import { reportConnectionOutcome } from "@/lib/connection-diagnostics-client";
 import { commandNameOf } from "@/lib/chat-phase-label";
+import { ToolOutputDecoder } from "@/lib/tool-output-delta";
 import { SESSION_LEASE_TIMEOUT_MS, type SessionLeaseReply } from "@/lib/agent-event-connection";
 import type { DebugClientLease, DebugClientSession } from "@/lib/debug-types";
 import type { TranslationParams } from "@/lib/i18n/types";
@@ -90,6 +91,7 @@ import {
   fetchRuntimeState,
   fetchSessionContext,
   fetchSessionDetails,
+  SessionTargetOffBranchError,
   type SessionContextSnapshot,
   type SessionDetails,
   invalidateSessionContext,
@@ -146,9 +148,11 @@ function terminatePagination(current: HistoryPageState, sid: string): HistoryPag
   return current.sid === sid ? { ...current, loading: false, failed: false, hasMore: false } : current;
 }
 
-/** 大纲跳转的按需翻页：页更大、页数更宽，才能从当前页一路走到会话第一轮。 */
-const JUMP_PAGE_SIZE = 200;
-const MAX_JUMP_PAGES = 200;
+interface HistoryWindow {
+  sid: string;
+  leafId: string | null;
+  snapshot: SessionContextSnapshot;
+}
 
 interface PendingBash {
   command: string;
@@ -161,6 +165,7 @@ type DetachedSubagentMode = "auto-resume" | "next-turn";
 /** 一次运行态读取的坐标：读取序号与队列、压缩、思考强度和扩展 UI 的事件版本。 */
 interface RuntimeRead {
   seq: number;
+  usageRead: { sid: string | null; runId: number; requestId: number };
   queueGeneration: number;
   compactionEpoch: number;
   /** 取这份快照时用户档位选择的版本：之后用户改过档，这份快照的档位就是旧的。 */
@@ -783,7 +788,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!agentRunning) setToolClocks((clocks) => settleToolClocks(clocks, performance.now()));
   }, [agentRunning]);
   const endedSessionRef = useRef<string | null>(null);
-  const { modelState: modelSelectionState, modelActions: modelSelectionActions } = useModelSelection();
+  const { modelState: modelSelectionState, modelPreview, modelActions: modelSelectionActions } = useModelSelection();
   const missingCwd = promptMissingCwd ?? modelSelectionState.missingCwd;
   const {
     names: modelNames,
@@ -820,15 +825,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   ), [newSessionCwd]);
   // 等待切模/初始化期间工具档位仍可修改：创建请求要在等完之后按最新选择取工具名单。
   // 读草稿自己记下的那一份（挂载时把当时显示的档位也记进去），浏览器偏好只用来初始化——
-  // 偏好是整台浏览器共用的一份，别的标签页改它、或者写入被拒（隐私模式、配额）时，
+  // 同一项目目录的偏好在浏览器内共享，别的标签页改它、或者写入被拒（隐私模式、配额）时，
   // 输入框显示的档位和创建请求用的名单就会分叉。
   const currentNewSessionToolNames = useCallback(() => {
     const control = currentDraftControl();
     const draftTools = "tools" in control ? control.tools : null;
-    const preset = draftTools?.preset ?? getPreferredToolPreset();
-    const custom = draftTools ? draftTools.custom : getPreferredCustomTools();
+    const preset = draftTools?.preset ?? getPreferredToolPreset(newSessionCwd ?? "");
+    const custom = draftTools ? draftTools.custom : getPreferredCustomTools(newSessionCwd ?? "");
     return custom ?? getToolNamesForPreset(preset);
-  }, [currentDraftControl]);
+  }, [currentDraftControl, newSessionCwd]);
   // 工具切换还没有落地：这段时间里候选名单还是旧的，再点一次会用它算出「只取消了一个工具」的请求。
   const [toolSelectionPending, setToolSelectionPending] = useState(false);
   const [activeToolNames, setActiveToolNames] = useState<string[] | undefined>();
@@ -919,7 +924,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     sessionId: string; source: StreamEventSource;
     promise: Promise<EventStreamConnectionResult>; settled: boolean; recovering: boolean; cancel?: () => void;
     // 曾经就绪过的流断开后要补读漏掉的事件；主动关闭会清掉，不触发补读（#2070）。
-    ready?: boolean; lost?: boolean; resumed?: boolean;
+    ready?: boolean; lost?: boolean; resumed?: boolean; readRetry?: { seq: number; tried: boolean };
   } | null>(null);
   // 断开前就绪过的会话：来源被重建（直连回退/看门狗重建）时也要把恢复标记带过去。
   const lostEventStreamSessionRef = useRef<string | null>(null);
@@ -1158,7 +1163,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     generation: 0,
     controller: null,
   });
-  const backfillRequestRef = useRef<{ sid: string; generation: number; controller: AbortController | null }>({
+  const backfillRequestRef = useRef<{ sid: string; generation: number; controller: AbortController | null; targeted?: boolean }>({
     sid: "",
     generation: 0,
     controller: null,
@@ -1216,8 +1221,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // 别的标签页随时可能改它。
     const control = currentDraftControl();
     const draftTools = "tools" in control ? control.tools ?? null : null;
-    const preset = draftTools?.preset ?? getPreferredToolPreset();
-    const custom = draftTools ? draftTools.custom : getPreferredCustomTools();
+    const preset = draftTools?.preset ?? getPreferredToolPreset(newSessionCwd ?? "");
+    const custom = draftTools ? draftTools.custom : getPreferredCustomTools(newSessionCwd ?? "");
     setToolPresetState(preset);
     setCustomToolNames(custom);
     // 记下这一刻真正显示的名单：创建请求之后按它发。只读当前偏好会让别的标签页改偏好后
@@ -1308,11 +1313,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const refreshContextUsage = useCallback(async (sid: string) => {
     const runId = promptRunIdRef.current;
     const requestId = ++contextUsageRequestIdRef.current;
+    const epoch = compactionEpochRef.current;
     try {
       const response = await fetch(agentStatusUrl(sid));
       if (!response.ok) return;
       const snapshot = await response.json() as AgentRuntimeSnapshot;
-      if (snapshot.state) applyContextUsage(sid, runId, requestId, snapshot.state.contextUsage);
+      if (snapshot.state && epoch === compactionEpochRef.current) {
+        applyContextUsage(sid, runId, requestId, snapshot.state.contextUsage);
+      }
     } catch (error) {
       console.warn("刷新上下文用量失败", error);
     }
@@ -1321,7 +1329,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   /** 所有服务端运行状态都通过这一入口投影，避免挂载、reload、reconcile 字段漂移。 */
   const applyRuntimeState = useCallback((
     state: AgentRuntimeState | undefined,
-    usageRead?: { sid: string; runId: number; requestId: number },
+    usageRead?: RuntimeRead["usageRead"],
     // 队列、压缩、思考强度及扩展 UI 各自校验，防止迟到快照覆盖较新的实时事件。
     options: {
       queue?: boolean; compaction?: boolean; thinking?: boolean;
@@ -1332,16 +1340,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (options.compaction !== false) setIsCompacting(state?.isCompacting ?? false);
     if (options.queue !== false) updateQueuedMessages(normalizeQueuedMessages(state?.queuedMessages));
     setRunningCommands(state?.runningCommands ?? []);
-    // 压缩后还没有新回答时快照里没有速度：这里要清空，不能留着压缩前那个值。
-    if (state) setSessionThroughput(state.throughput);
     if (!state) {
       setFastEnabled(false);
       setRuntimeFastAvailable(null);
       applyShadowRuntimeState(undefined);
       return;
     }
-    if (usageRead) applyContextUsage(usageRead.sid, usageRead.runId, usageRead.requestId, state.contextUsage);
-    else setContextUsage(state.contextUsage);
+    // 用量和速度都随压缩失效。独立用量请求只参与用量排序，不影响速度清空。
+    if (options.compaction !== false) {
+      setSessionThroughput(state.throughput);
+      if (usageRead?.sid) applyContextUsage(usageRead.sid, usageRead.runId, usageRead.requestId, state.contextUsage);
+    }
     // 状态读取不带系统提示词（agentStatusUrl）：缺失不代表提示词被清空。
     if (state.systemPrompt !== undefined) setSystemPrompt(state.systemPrompt);
     if (typeof state.totalActiveMs === "number" && sessionIdRef.current) {
@@ -1396,6 +1405,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
    */
   const beginRuntimeRead = useCallback((): RuntimeRead => ({
     seq: ++runtimeReadSeqRef.current,
+    usageRead: { sid: sessionIdRef.current, runId: promptRunIdRef.current, requestId: ++contextUsageRequestIdRef.current },
     queueGeneration: queueStateGenerationRef.current,
     compactionEpoch: compactionEpochRef.current,
     thinkingRevision: thinkingChoiceRevisionRef.current,
@@ -1404,7 +1414,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   }), []);
 
   /** 按读取坐标投影一份运行态快照：凡是比它新的实时状态都不覆盖。 */
-  const applyRuntimeSnapshot = useCallback((read: RuntimeRead, state: AgentRuntimeState | undefined, usageRead?: { sid: string; runId: number; requestId: number }): { thinking: boolean } => {
+  const applyRuntimeSnapshot = useCallback((read: RuntimeRead, state: AgentRuntimeState | undefined, usageRead = read.usageRead): { thinking: boolean } => {
     const newest = read.seq > lastAppliedRuntimeSeqRef.current;
     // 队列也按读取序号校验：断线期间错过的 `queue_update` 不会推进代次，只比代次的话
     // 「取到空队列、回来时另一份快照已经显示了新队列」的响应仍然会把队列行清掉。
@@ -1468,7 +1478,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   });
 
   /** 主动取消历史补读时同时撤掉加载标记；旧请求代次失效后不会再替界面收尾。 */
+  // 定位窗口只供阅读。尾页、SSE 对账、提交及离开时保存的快照仍使用连续的原始消息。
+  const [jumpWindow, setJumpWindow] = useState<HistoryWindow | null>(null);
+  const historyWindow = jumpWindow && jumpWindow.sid === historyPage.sid && jumpWindow.leafId === activeLeafId
+    ? jumpWindow.snapshot : null;
   const cancelHistoryBackfill = useCallback(() => {
+    setJumpWindow(null);
     const request = backfillRequestRef.current;
     request.controller?.abort();
     backfillRequestRef.current = { ...request, generation: request.generation + 1, controller: null };
@@ -1485,12 +1500,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     options: { preserveScroll?: boolean; focusCompaction?: boolean; skipThinking?: boolean } = {},
   ): boolean => {
     if (sessionIdRef.current !== sid) return false;
-    backfillRequestRef.current.controller?.abort();
-    backfillRequestRef.current = {
-      sid,
-      generation: backfillRequestRef.current.generation + 1,
-      controller: null,
-    };
+    // 同叶补读只替换尾页。独立定位窗口不依赖尾页游标，不能取消用户刚发起的跳转。
+    const pending = backfillRequestRef.current;
+    if (!(options.preserveScroll && pending.targeted && pending.sid === sid && viewSnapshotRef.current.leafId === leafId)) {
+      pending.controller?.abort();
+      backfillRequestRef.current = { sid, generation: pending.generation + 1, controller: null };
+    }
     restoreShadowSnapshot(sid, snapshot.shadowMindEnabled);
     if (!options.skipThinking) viewSnapshotRef.current.thinkingLevel = snapshot.thinkingLevel;
     setContextModel(snapshot.model);
@@ -1559,15 +1574,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   /** 按活动分支游标向前加载一页；请求串行且只允许提交到发起时的会话和边界。 */
   const loadEarlierMessages = useCallback(async (): Promise<boolean> => {
     const sid = sessionIdRef.current;
-    const page = historyPage;
-    if (!sid || page.sid !== sid || !page.hasMore || page.loading || !page.oldestEntryId) return false;
+    const page = historyWindow ?? historyPage;
+    if (!sid || historyPage.sid !== sid || !page.hasMore || historyPage.loading || !page.oldestEntryId) return false;
 
     const before = page.oldestEntryId;
     const generation = backfillRequestRef.current.generation + 1;
     backfillRequestRef.current.controller?.abort();
     const controller = new AbortController();
     backfillRequestRef.current = { sid, generation, controller };
-    setHistoryPage((current) => current.sid === sid && current.oldestEntryId === before
+    setHistoryPage((current) => current.sid === sid && (historyWindow || current.oldestEntryId === before)
       ? { ...current, loading: true, failed: false }
       : current);
 
@@ -1590,6 +1605,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // 把分页关掉并说清楚，比在顶部显示一个永远重试失败的按钮好。
       if (result.kind === "missing") {
         setHistoryPage((current) => terminatePagination(current, sid));
+        if (historyWindow) setJumpWindow(null);
         addNotice({ type: "error", message: translateRef.current("chat.sessionFileMissing") });
         return false;
       }
@@ -1598,9 +1614,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         return false;
       }
 
-      const existingIds = new Set(entryIdsRef.current);
+      const existingIds = new Set(historyWindow?.entryIds ?? entryIdsRef.current);
       if (result.snapshot.entryIds.some((id) => existingIds.has(id))) {
         throw new Error("历史分页返回了重复 entryId，已拒绝前插");
+      }
+      if (historyWindow) {
+        setJumpWindow((current) => current?.snapshot === historyWindow ? { ...current, snapshot: {
+          ...result.snapshot, newerEntryId: historyWindow.newerEntryId,
+          messages: [...result.snapshot.messages, ...historyWindow.messages],
+          entryIds: [...result.snapshot.entryIds, ...historyWindow.entryIds],
+        } } : current);
+        return true;
       }
       const previousMessages = messagesRef.current;
       const previousEntryIds = entryIdsRef.current;
@@ -1639,7 +1663,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           : current);
       }
     }
-  }, [addNotice, historyPage]);
+  }, [addNotice, historyPage, historyWindow]);
 
   /** 顶部「重试」：清掉失败标记后重发同一个游标（自动翻页此时是停着的）。 */
   const retryEarlierMessages = useCallback((): void => {
@@ -1647,125 +1671,66 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     void loadEarlierMessages();
   }, [loadEarlierMessages]);
 
-  /**
-   * 按需连续向前翻页，直到包含指定 entryId 或到达分支起点；
-   * 供大纲双击/点击「跳到对话」按需加载未加载的历史轮次，且一次提交减少中间重排。
-   *
-   * 页面按 JUMP_PAGE_SIZE 取，而不是首屏的 50：跳到大纲第一轮要跨过整段历史，
-   * 固定的小页会把长会话切成上百次往返。页数上限只是防止服务端 hasMore 永不为假，
-   * 正常分支在到达起点时自然结束；找不到目标时由调用方给出提示，不静默停在原地。
-   */
-  const loadUntilEntryId = useCallback(async (targetEntryId: string): Promise<boolean> => {
+  /** 搜索与大纲共用目标页。跨分支与请求失败分开处理，网络错误不能触发树导航。 */
+  const loadUntilEntryId = useCallback(async (targetEntryId: string, onOffBranch?: () => void): Promise<boolean> => {
     const sid = sessionIdRef.current;
-    if (!sid) return false;
-    if (entryIdsRef.current.includes(targetEntryId)) return true;
-
-    const initialPage = viewSnapshotRef.current.page;
-    if (initialPage.sid !== sid || !initialPage.hasMore || !initialPage.oldestEntryId) return false;
+    if (!sid || viewSnapshotRef.current.page.sid !== sid) return false;
+    if (historyWindow?.entryIds.includes(targetEntryId)) return true;
+    if (entryIdsRef.current.includes(targetEntryId)) {
+      cancelHistoryBackfill();
+      return true;
+    }
+    const leafId = viewSnapshotRef.current.leafId;
 
     const generation = backfillRequestRef.current.generation + 1;
     backfillRequestRef.current.controller?.abort();
     const controller = new AbortController();
-    backfillRequestRef.current = { sid, generation, controller };
+    backfillRequestRef.current = { sid, generation, controller, targeted: true };
     setHistoryPage((current) => current.sid === sid ? { ...current, loading: true } : current);
 
-    let failedWhileJumping = false;
-    // 只有「顶部游标那一页」失败才给顶部挂重试：后续页失败时顶部游标没变，
-    // 从那里重试回不到这次跳转，重试入口留在大纲（再点一次那一轮）。
-    let firstPageFailed = false;
+    let timedOut = false;
+    const deadline = withPageDeadline(controller.signal, EARLIER_PAGE_TIMEOUT_MS, () => { timedOut = true; });
+    const stale = () => {
+      const currentRequest = backfillRequestRef.current;
+      return currentRequest.generation !== generation || sessionIdRef.current !== sid || !sessionHookMountedRef.current
+        || viewSnapshotRef.current.leafId !== leafId || !isNavigationActive(navigationKey);
+    };
     try {
-      let before: string | null = initialPage.oldestEntryId;
-      let hasMore: boolean = initialPage.hasMore;
-      let turnsBefore = initialPage.turnsBefore;
-      const prependedMessages: AgentMessage[] = [];
-      const prependedEntryIds: string[] = [];
-      const seenIds = new Set(entryIdsRef.current);
-      let found = false;
-
-      // 逐页请求同样带期限：任一页不返回时，顶部和大纲跳转按钮都不能一直转圈。
-      const markJumpFailure = (isFirstPage: boolean) => {
-        failedWhileJumping = true;
-        if (isFirstPage) firstPageFailed = true;
-      };
-      const fetchJumpPage = async (cursor: string, isFirstPage: boolean) => {
-        const deadline = withPageDeadline(controller.signal, EARLIER_PAGE_TIMEOUT_MS, () => markJumpFailure(isFirstPage));
-        try {
-          return await fetchSessionContext(sid, deadline.signal, { before: cursor, tail: JUMP_PAGE_SIZE, skipCache: true });
-        } catch (error) {
-          if (!failedWhileJumping && !(error instanceof DOMException && error.name === "AbortError")) markJumpFailure(isFirstPage);
-          throw error;
-        } finally {
-          deadline.release();
-        }
-      };
-
-      for (let step = 0; step < MAX_JUMP_PAGES && hasMore && before; step += 1) {
-        const result = await fetchJumpPage(before, step === 0);
-        const currentRequest = backfillRequestRef.current;
-        if (
-          currentRequest.sid !== sid
-          || currentRequest.generation !== generation
-          || sessionIdRef.current !== sid
-        ) return false;
-        // 与普通翻页同一处理：文件已经不在了就别再让大纲重复发同一个请求。
-        if (result.kind === "missing") {
-          setHistoryPage((current) => terminatePagination(current, sid));
-          addNotice({ type: "error", message: translateRef.current("chat.sessionFileMissing") });
-          return false;
-        }
-        if (result.kind !== "loaded") return false;
-
-        if (result.snapshot.entryIds.some((id) => seenIds.has(id))) {
-          throw new Error("历史分页返回了重复 entryId，已拒绝前插");
-        }
-        for (const id of result.snapshot.entryIds) seenIds.add(id);
-        prependedMessages.unshift(...result.snapshot.messages);
-        prependedEntryIds.unshift(...result.snapshot.entryIds);
-        before = result.snapshot.oldestEntryId;
-        hasMore = result.snapshot.hasMore;
-        turnsBefore = result.snapshot.turnsBefore;
-        if (result.snapshot.entryIds.includes(targetEntryId)) {
-          found = true;
-          break;
-        }
+      const readTarget = () => fetchSessionContext(sid, deadline.signal, {
+        leafId, through: targetEntryId, tail: SESSION_CONTEXT_PAGE_SIZE, skipCache: true,
+      });
+      const version = contextVersionRef.current;
+      let result = await readTarget();
+      if (stale()) return false;
+      // 补读改变了文件版本时，旧目标页不能盖过新内容。共享原请求期限，最多重读一次。
+      if (version !== contextVersionRef.current && result.kind === "loaded" && result.snapshot.version !== contextVersionRef.current) {
+        const updatedVersion = contextVersionRef.current;
+        result = await readTarget();
+        if (stale() || updatedVersion !== contextVersionRef.current) return false;
       }
-
-      if (prependedEntryIds.length > 0) {
-        const previousMessages = messagesRef.current;
-        const previousEntryIds = entryIdsRef.current;
-        const nextMessages = [...prependedMessages, ...previousMessages];
-        const nextEntryIds = [...prependedEntryIds, ...previousEntryIds];
-        const nextPage: HistoryPageState = {
-          sid,
-          oldestEntryId: before,
-          hasMore,
-          turnsBefore,
-          loading: false,
-          failed: failedWhileJumping,
-        };
-        // 同一同步段内原子更新三个 ref，避免 React 延迟执行 state updater 时首屏校验读到半更新窗口。
-        messagesRef.current = nextMessages;
-        entryIdsRef.current = nextEntryIds;
-        viewSnapshotRef.current.page = nextPage;
-        setMessages((current) => (current === previousMessages ? nextMessages : [...prependedMessages, ...current]));
-        setEntryIds((current) => (current === previousEntryIds ? nextEntryIds : [...prependedEntryIds, ...current]));
-        setHistoryPage(nextPage);
+      if (result.kind === "missing") {
+        setHistoryPage((current) => terminatePagination(current, sid));
+        setJumpWindow(null);
+        addNotice({ type: "error", message: translateRef.current("chat.sessionFileMissing") });
+        return false;
       }
-      return found || entryIdsRef.current.includes(targetEntryId);
+      if (!result.snapshot.entryIds.includes(targetEntryId)) return false;
+      setJumpWindow({ sid, leafId, snapshot: result.snapshot });
+      return true;
     } catch (error) {
-      if (!failedWhileJumping && !(error instanceof DOMException && error.name === "AbortError")) {
-        console.error("Failed to load session messages until target entry:", error);
-      }
+      if (stale() || controller.signal.aborted) return false;
+      if (timedOut) addNotice({ type: "error", message: translateRef.current("chat.sessionRefreshTimeout") });
+      else if (error instanceof SessionTargetOffBranchError) onOffBranch?.();
+      else addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) });
       return false;
     } finally {
+      deadline.release();
       if (backfillRequestRef.current.generation === generation) {
         backfillRequestRef.current.controller = null;
-        setHistoryPage((current) => current.sid === sid && current.loading
-          ? { ...current, loading: false, failed: firstPageFailed }
-          : current);
+        setHistoryPage((current) => current.sid === sid && current.loading ? { ...current, loading: false } : current);
       }
     }
-  }, [addNotice]);
+  }, [addNotice, cancelHistoryBackfill, historyWindow, isNavigationActive, navigationKey]);
   const loadSessionDetails = useCallback((sid: string): void => {
     detailsRequestRef.current.controller?.abort();
     const controller = new AbortController();
@@ -1783,6 +1748,35 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (error instanceof DOMException && error.name === "AbortError") return;
         console.error("Failed to load session details:", error);
       });
+  }, []);
+
+  // A read can fail even while the broker still reports an open stream. Retry once
+  // per connected stream. A later read, reconnect or navigation supersedes the timer.
+  const retryMissedRead = useCallback((sid: string, seq: number) => {
+    const connection = eventStreamConnectionRef.current;
+    if (connection?.sessionId !== sid || sessionReadSeqRef.current !== seq || endedSessionRef.current) return;
+    if (!connection.ready) {
+      connection.lost = true;
+      return;
+    }
+    if (connection.readRetry) {
+      // Refresh can fail twice (tail and full page) before the first timer fires.
+      if (!connection.readRetry.tried) connection.readRetry.seq = seq;
+      return;
+    }
+    const retry = { seq, tried: false };
+    connection.readRetry = retry;
+    setTimeout(() => {
+      if (eventStreamConnectionRef.current !== connection || connection.readRetry !== retry) return;
+      if (sessionReadSeqRef.current !== retry.seq) {
+        connection.readRetry = undefined;
+        return;
+      }
+      if (connection.source.readyState === STREAM_OPEN) {
+        retry.tried = true;
+        resumeEventStreamRef.current?.(sid);
+      }
+    }, 1000);
   }, []);
 
   const loadSession = useCallback(async (
@@ -2115,17 +2109,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       if (error instanceof DOMException && error.name === "AbortError") {
         return { loaded: false, agentState: null, runtimeRead: null };
       }
-      if (sessionIdRef.current === sid) {
-        // 短暂写入冲突或刷新超时不应盖住已经显示的会话。冷打开没有内容才显示重试页。
+      if (sessionIdRef.current === sid && sessionReadSeqRef.current === readSeq && sessionHookMountedRef.current) {
+        // A failed fetch says nothing about the validity of an already visible session.
         const timedOut = error instanceof DOMException && error.name === "TimeoutError";
+        const offline = error instanceof TypeError || (error instanceof DOMException && error.name === "NetworkError");
+        if (offline || timedOut) retryMissedRead(sid, readSeq);
         if (
-          (timedOut || isSessionExternalWriteError(error))
+          (offline || timedOut || isSessionExternalWriteError(error))
           && messagesRef.current.length > 0
           && viewSnapshotRef.current.page.sid === sid
         ) {
           addNotice({
             type: "warning",
-            message: timedOut
+            message: offline ? translateRef.current("i18n.networkError") : timedOut
               ? translateRef.current("chat.sessionRefreshTimeout")
               : "会话文件正在被写入，显示的是稍早的内容；写入结束后重新打开即可刷新",
           });
@@ -2173,7 +2169,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       return { loaded: false, agentState: null, runtimeRead: null };
     }
-  }, [addNotice, applyRuntimeSnapshot, beginRuntimeRead, cancelHistoryBackfill, commitContextSnapshot, loadSessionDetails, updateQueuedMessages]);
+  }, [addNotice, applyRuntimeSnapshot, beginRuntimeRead, cancelHistoryBackfill, commitContextSnapshot, isNavigationActive, loadSessionDetails, navigationKey, retryMissedRead, updateQueuedMessages]);
 
   /** Shadow lifecycle entry 使用单次 context-only 刷新，避免触发 details/backfill 或改变滚动位置。 */
   const scheduleContextRefresh = useCallback((sid: string) => {
@@ -2337,7 +2333,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     closeEvents();
     // 长连接经由同源 SharedWorker broker：连接数与窗口数解耦（不可用时自动直连）。
     const connectionStartedAt = Date.now();
-    const es = createStreamSource(`/api/agent/${encodeURIComponent(sid)}/events`);
+    const es = createStreamSource(`/api/agent/${encodeURIComponent(sid)}/events?outputDeltas=1&deferImages=1`);
+    const toolOutputs = new ToolOutputDecoder();
     // 共享上游只对第一个订阅者重放待处理问卷/审批；后接入的窗口自己补一次，
     // 否则第二个窗口看不到正在等的问卷，也无法接手回答。
     es.onNeedsReplay = () => {
@@ -2363,7 +2360,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       es.onmessage = (e) => {
         if (eventSourceRef.current !== es || sessionIdRef.current !== sid) return;
         try {
-          const event = JSON.parse(e.data) as AgentEvent;
+          const event = toolOutputs.decode(JSON.parse(e.data) as AgentEvent);
+          if (!event) return;
           if (event.type === "startup_error") {
             const retryable = event.retryable !== false;
             terminalStartupFailure = !retryable;
@@ -2396,7 +2394,6 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             eventStreamRetryNoticeRef.current = null;
             terminalStartupFailure = false;
             // 任何一次真正连上都算修好：看门狗的重建任务到此结束，之后按正常路径维护。
-            // 任何一次真正连上都算修好：看门狗的重建任务到此结束，之后按正常路径维护。
             streamRepairRef.current = false;
             const connection = eventStreamConnectionRef.current;
             // 之前就绪过的流再次连上（同一来源重连，或断开后重建来源）：要补读断线期间漏掉的事件。
@@ -2404,6 +2401,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             if (connection?.source === es) {
               connection.recovering = false;
               connection.ready = true;
+              connection.readRetry = undefined;
               connection.lost = false;
               connection.resumed = resumed;
               if (resumed) lostEventStreamSessionRef.current = null;
@@ -2442,7 +2440,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         if (eventSourceRef.current === es && agentRunningRef.current) {
           eventSourceRef.current = null;
           setTimeout(() => {
-            if (sessionHookMountedRef.current && agentRunningRef.current && sessionIdRef.current === sid) void connectEvents(sid);
+            if (sessionHookMountedRef.current && !endedSessionRef.current && agentRunningRef.current && sessionIdRef.current === sid) void connectEvents(sid);
           }, 1000);
         }
       };
@@ -2543,7 +2541,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // The model and reasoning level a fresh composer's session started with, unless the user
   // picked others since `selectedModel` / `selectedThinkingLevel` were read.
 
-  const ensureNewSession = useCallback(async () => {
+  const ensureNewSession = useCallback(async ({ waitForTools = true } = {}) => {
     if (!isNew || !newSessionCwd) return sessionIdRef.current;
     if (pendingControlKind === "initialization-failed") {
       throw new Error(pendingNewSessionControl.error);
@@ -2660,7 +2658,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     ) {
       modelSelectionActions.setThinkingLevel(result.thinkingLevel);
     }
-    await loadTools(realId);
+    // 斜杠菜单只依赖已初始化的会话。工具清单独立更新，有自己的错误处理和过期检查。
+    const toolsRead = loadTools(realId);
+    if (waitForTools) await toolsRead;
 
     if (result.kind === "initialization-failed") throw new Error(result.error);
     return realId;
@@ -2705,7 +2705,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const generation = ++slashCommandsGenerationRef.current;
     const current = () => slashCommandsGenerationRef.current === generation;
     const load = (async () => {
-      const sid = sessionIdRef.current ?? await ensureNewSession();
+      const sid = sessionIdRef.current ?? await ensureNewSession({ waitForTools: false });
       if (!sid) {
         if (current()) replaceSlashCommands([]);
         return [] as SlashCommandInfo[];
@@ -2733,8 +2733,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return load;
   }, [ensureNewSession, replaceSlashCommands, withSessionStartStream]);
 
-  const loadSlashCommands = useCallback(async () => {
-    const commands = await requestSlashCommands();
+  const loadSlashCommands = useCallback(async (force = false) => {
+    // 快速关开只共享在途请求。/reload 必须读到重载后的注册表，不能接手旧请求。
+    const commands = await ((!force && slashCommandsLoadRef.current) || requestSlashCommands());
     if (commands === null) throw new Error("读取扩展命令失败，请重试");
     return commands;
   }, [requestSlashCommands]);
@@ -2887,7 +2888,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // a file the prompt never changed keeps the view's messages (the snapshot
   // revision is the same), so it would never drop the bubble itself.
   const dropUnconfirmedBubble = useCallback((pending: UnconfirmedSend) => {
-    if (sessionHookMountedRef.current) setMessages((prev) => withoutMessage(prev, pending.bubble));
+    if (sessionHookMountedRef.current) {
+      messagesRef.current = withoutMessage(messagesRef.current, pending.bubble);
+      setMessages((prev) => withoutMessage(prev, pending.bubble));
+    }
     const snapshot = getSessionViewSnapshot(pending.sid);
     if (snapshot?.messages.includes(pending.bubble)) {
       setSessionViewSnapshot({ ...snapshot, messages: withoutMessage(snapshot.messages, pending.bubble) });
@@ -3184,7 +3188,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // 这一轮的 message_end 都已送达（连接按序），补读的去重记录留到下一轮只会误判。
     resyncedMessagesRef.current = [];
     if (sid) scheduleEventStreamClose(sid);
+    const bubble = optimisticUserMessageKeyRef.current ? optimisticUserMessageRef.current : null;
+    if (bubble?.role === "user" && typeof bubble.content === "string" && bubble.content.trim().startsWith("/")
+      && unconfirmedSendRef.current?.bubble !== bubble) {
+      // Commands need not append any entry. An unchanged history can reuse the old view.
+      messagesRef.current = withoutMessage(messagesRef.current, bubble);
+      setMessages((prev) => withoutMessage(prev, bubble));
+    }
     optimisticUserMessageKeyRef.current = null;
+    optimisticUserMessageRef.current = null;
     setAgentRunning(false);
     setAgentPhase(null);
     // 命令也结束了：pi 不会为主运行发 prompt_done，界面上的「执行命令中：/…」同样要清掉。
@@ -3255,13 +3267,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const reconcileAgentState = useCallback(async (sid: string, runId = promptRunIdRef.current) => {
     const generation = reconcileRequestGenerationRef.current + 1;
     reconcileRequestGenerationRef.current = generation;
-    const usageRequestId = ++contextUsageRequestIdRef.current;
     // 坐标必须在发请求之前取：回来时若已有更新的队列或压缩事件，这份快照就不能覆盖它们。
     const read = beginRuntimeRead();
     const snapshot = await readAgentSnapshot(sid);
     // 同一 run 的多个触发可能乱序返回，只允许最新请求提交状态。
     if (generation !== reconcileRequestGenerationRef.current || !snapshot) return;
-    await applyAgentSnapshot(sid, runId, snapshot, usageRequestId, read);
+    await applyAgentSnapshot(sid, runId, snapshot, read.usageRead.requestId, read);
   }, [applyAgentSnapshot, beginRuntimeRead, readAgentSnapshot]);
   reconcileAgentStateRef.current = reconcileAgentState;
 
@@ -3452,6 +3463,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const response = await fetchSessionContext(sid, new AbortController().signal, {
       tail: whileRunning ? SESSION_CONTEXT_PAGE_SIZE : 1,
       skipCache: true,
+    }).catch((error: unknown) => {
+      if (error instanceof TypeError || (error instanceof DOMException && ["NetworkError", "TimeoutError"].includes(error.name))) {
+        retryMissedRead(sid, beforeRead);
+      }
+      throw error;
     });
     if (response.kind !== "loaded" || sessionIdRef.current !== sid || !sessionHookMountedRef.current
       || sessionReadSeqRef.current !== beforeRead || contextVersionRef.current !== versions) return;
@@ -3520,7 +3536,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
     await restoreOptimisticBubble(sid, anchorBeforeRead, pendingBubble, pendingSendToken);
     loadSessionDetails(sid);
-  }, [commitContextSnapshot, loadSession, loadSessionDetails, rememberResyncedMessages, restoreOptimisticBubble, settleResyncedStreaming]);
+  }, [commitContextSnapshot, loadSession, loadSessionDetails, rememberResyncedMessages, restoreOptimisticBubble, retryMissedRead, settleResyncedStreaming]);
   const readIdleMessagesRef = useRef(readIdleMessages);
   readIdleMessagesRef.current = readIdleMessages;
   const idleMessageReadsRef = useRef<((sid: string, request?: IdleMessageReadRequest) => Promise<void>) | null>(null);
@@ -3536,6 +3552,22 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const handleAgentEvent = useCallback((event: AgentEvent) => {
     if (endedSessionRef.current) return;
     switch (event.type) {
+      case "session_replaced": {
+        const sid = sessionIdRef.current;
+        const next = event.newSessionId;
+        if (!sid || event.sessionId !== sid || typeof next !== "string" || !next.trim() || next !== next.trim()
+          || next === sid || !sessionHookMountedRef.current || !isNavigationActive(navigationKey) || !onSessionForked) return;
+        // The extension already created the destination. Claim this handoff before
+        // closing, so a duplicate frame or the old session's shutdown cannot navigate again.
+        endedSessionRef.current = sid;
+        cancelEventStreamGrace();
+        closeEvents();
+        deleteSessionViewSnapshot(sid);
+        opts.chatInputRef?.current?.prepareDraftKeyChange(sid);
+        rekeyDraft(sid, next);
+        onSessionForked(next);
+        return;
+      }
       case "session_ended": {
         const sid = sessionIdRef.current;
         if (!sid || event.sessionId !== sid) return;
@@ -3702,6 +3734,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       case "message_end": {
         if (isSystemMessageEvent(event)) break;
         const completed = event.message as AgentMessage | undefined;
+        // An extension can start a run with a blank user message while its command bubble is pending.
+        if (completed?.role === "user" && (typeof completed.content === "string"
+          ? !completed.content.trim() : Array.isArray(completed.content)
+            && completed.content.every((block) => block.type === "text" && !block.text.trim()))) break;
         // detached completion 可能在父轮结束后到达，状态区仍必须消费。
         if (!agentRunningRef.current && completed?.role !== "custom") break;
         flushStreamDeltas();
@@ -3790,21 +3826,18 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // SDK 为了展开 inline skill 会把命令整理到前缀；展示层保留发送前的原始输入。
           // 仅替换仍紧邻末尾的乐观消息，队列消息在首轮 message_end 后会正常追加。
           const delivered = normalizeAssistantMessage(completed);
-          const deliveredKey = userMessageKey(delivered);
           const optimisticKey = optimisticUserMessageKeyRef.current;
           optimisticUserMessageKeyRef.current = null;
-          const bubble = optimisticKey === deliveredKey ? optimisticUserMessageRef.current : null;
+          // A live upload now has a history URL. The original bubble still owns its entry id.
+          const bubble = optimisticKey ? optimisticUserMessageRef.current : null;
+          optimisticUserMessageRef.current = null;
           deliveredUserMessageRef.current = { timestamp: delivered.timestamp, messages: bubble ? [bubble, delivered] : [delivered] };
           // While the run's own bubble waits, a delivered user message is its prompt.
           if (optimisticKey) markPromptLanded();
           liveMessageSeqRef.current += 1;
           setMessages((prev) => {
             const last = prev[prev.length - 1];
-            if (optimisticKey && last?.role === "user" && userMessageKey(last) === optimisticKey) {
-              return optimisticKey === deliveredKey
-                ? prev
-                : prev;
-            }
+            if (bubble && last === bubble) return prev;
             const next = [...prev, delivered];
             lastStreamedMessageCountRef.current = next.length;
             return next;
@@ -4029,7 +4062,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         break;
       }
     }
-  }, [addNotice, cancelEventStreamGrace, updateQueuedMessages, clearAskQuestionnaire, closeEvents, markPromptLanded, onSessionEnded, opts.chatInputRef, consumeShadowEntry, dispatch, enqueueStreamDelta, enterMainRun, flushStreamDeltas, handleExtensionUiRequest, invalidateSessionReads, isNew, toolSelectionKnown, loadTools, loadCompactedSession, loadSession, modelSelectionActions, newSessionCwd, onPendingNewSessionEvent, onSessionListRefresh, onToolEnd, reconcileAgentState, refreshContextUsage, resetStreamDeltas, scheduleContextRefresh, scheduleEventStreamClose, streamingStore]);
+  }, [addNotice, cancelEventStreamGrace, updateQueuedMessages, clearAskQuestionnaire, closeEvents, markPromptLanded, isNavigationActive, navigationKey, onSessionForked, onSessionEnded, opts.chatInputRef, consumeShadowEntry, dispatch, enqueueStreamDelta, enterMainRun, flushStreamDeltas, handleExtensionUiRequest, invalidateSessionReads, isNew, toolSelectionKnown, loadTools, loadCompactedSession, loadSession, modelSelectionActions, newSessionCwd, onPendingNewSessionEvent, onSessionListRefresh, onToolEnd, reconcileAgentState, refreshContextUsage, resetStreamDeltas, scheduleContextRefresh, scheduleEventStreamClose, streamingStore]);
   handleAgentEventRef.current = handleAgentEvent;
 
   const handleSend = useCallback(async (message: string, images?: AttachedImage[], fromStash = false) => {
@@ -4118,6 +4151,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const savedViewIds = entryIdsRef.current;
     const lastEntryIdAtSend = savedViewIds.at(-1) ?? null;
     const sameTextAfterSend = countUserMessages(messagesRef.current.slice(savedViewIds.length), userKey);
+    messagesRef.current = [...messagesRef.current, userMsg];
     setMessages((prev) => [...prev, userMsg]);
     optimisticUserMessageKeyRef.current = userKey;
     optimisticUserMessageRef.current = userMsg;
@@ -4129,10 +4163,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     // sent message yet: the queue rows show it, and the transcript shows it when
     // the flush delivers it. Drop the optimistic bubble for it.
     const dropOptimisticUserMessage = () => {
-      setMessages((prev) => {
-        const index = prev.lastIndexOf(userMsg);
-        return index === -1 ? prev : [...prev.slice(0, index), ...prev.slice(index + 1)];
-      });
+      messagesRef.current = withoutMessage(messagesRef.current, userMsg);
+      setMessages((prev) => withoutMessage(prev, userMsg));
+      optimisticUserMessageRef.current = null;
       optimisticUserMessageKeyRef.current = null;
     };
     const piImages = images?.map((img) => ({ type: "image" as const, data: img.data, mimeType: img.mimeType }));
@@ -4301,14 +4334,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       // 本次等待失败不代表订阅失效；可恢复启动错误仍由底层重连，保留后续事件和弹窗。
       if (!(e instanceof EventStreamConnectionError && e.status === "startup_error" && e.retryable)) closeEvents();
       const optimisticKey = optimisticUserMessageKeyRef.current;
-      if (optimisticKey) {
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          return last?.role === "user" && userMessageKey(last) === optimisticKey
-            ? prev.slice(0, -1)
-            : prev;
-        });
-      }
+      if (optimisticKey) dropOptimisticUserMessage();
       const detail = e instanceof Error ? e.message : String(e);
       if (isNavigationActive(navigationKey)) setSubmissionError({ navigationKey, message: detail });
       if (!(e instanceof AgentCommandError && e.missingCwd)) addNotice({ type: "error", message: `消息发送失败，输入已保留：${detail}` });
@@ -4762,6 +4788,12 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const recommendation: { model: SelectedModel | null } = { model: null };
     const preferredThinking = await modelSelectionActions.load({
       cwd: newSessionCwd ?? session?.cwd ?? "",
+      refreshKey: modelsRefreshKey,
+      force: !signal, // /reload 结束后必须重新读取资源。
+      onCatalogReplaced: () => {
+        setAllModelList(null);
+        allModelsLoadRef.current = null;
+      },
       initializeNewSession: isNew && !sessionIdRef.current,
       applyPinnedThinking: !explicitAutoThinkingRef.current
         && thinkingLevelOverrideRef.current === null
@@ -4769,9 +4801,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       onPreferredThinking: (model) => { recommendation.model = model; },
       signal,
     });
-    // The maps replace the ones loadAllModels merged into: load that list again.
-    setAllModelList(null);
-    allModelsLoadRef.current = null;
+    if (signal?.aborted) return;
     if (!isNew || sessionIdRef.current) return;
     if (thinkingLevelOverrideRef.current !== null) return;
     // `undefined` = 这次加载不适用或已被切模型取代，别把它当成"没有推荐"清掉刚切到的推荐；
@@ -4793,7 +4823,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       && latestSettings.recommendationModel?.provider === recommendation.model?.provider
       && latestSettings.recommendationModel?.modelId === recommendation.model?.modelId) return;
     onPendingNewSessionEvent(newSessionCwd, { type: "SET_THINKING_LEVEL", level: next, source: "auto", recommendationModel: recommendation.model });
-  }, [currentDraftControl, isNew, modelSelectionActions, newSessionCwd, onPendingNewSessionEvent, session?.cwd]);
+  }, [currentDraftControl, isNew, modelSelectionActions, modelsRefreshKey, newSessionCwd, onPendingNewSessionEvent, session?.cwd]);
 
   // pi's /model "all" scope: names and reasoning levels of models outside
   // `enabledModels` join the maps, so a picked unscoped model shows them too.
@@ -4900,7 +4930,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           await Promise.all([
             loadSession(sid, false, true),
             loadTools(sid),
-            loadSlashCommands(),
+            loadSlashCommands(true),
             loadModels(),
           ]);
           return complete({ handled: true, message: "Reloaded session resources" });
@@ -5137,7 +5167,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         await reconcileAgentState(sid, promptRunIdRef.current);
       }
     })();
-  }, [applyRuntimeSnapshot, reconcileAgentState, restoreRuntimeFromLoad]);
+  }, [applyRuntimeSnapshot, beginRuntimeRead, reconcileAgentState, restoreRuntimeFromLoad]);
   resumeEventStreamRef.current = resumeEventStream;
 
   /**
@@ -5539,13 +5569,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (sid) void loadTools(sid);
   }, [loadTools]);
   const handleToolPresetChange = useCallback(async (preset: ToolPreset, customNames: string[] | null = null) => {
+    const toolProjectKey = session?.cwd ?? newSessionCwd ?? "";
     // 上一次切换还没落地时连偏好都不能写：这份名单是旧的，写进去会让之后的新会话采用它。
     // 运行、手动压缩和 `!` 命令期间服务端会拒绝 set_tools，这时同样不能写偏好，
     // 否则新会话会沿用一个从没生效过的选择。
     if (toolSelectionPendingRef.current || agentRunningRef.current || bashRunningRef.current || isCompacting) return;
     if (creationSettingsLocked) {
       // 创建设置还锁着：只记下档位偏好，具体名单等解锁后由界面重放。
-      setPreferredToolPreset(preset);
+      setPreferredToolPreset(toolProjectKey, preset);
       return;
     }
     const toolNames = customNames ?? getToolNamesForPreset(preset);
@@ -5553,8 +5584,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     if (!sid) {
       // 还没有会话：这就是待创建会话要用的那一档。记进草稿状态（创建入口按它取名单），
       // 同时写偏好——那是其它新草稿的默认值，不是这一份草稿的事实来源。
-      setPreferredToolPreset(preset);
-      setPreferredCustomTools(customNames);
+      setPreferredToolPreset(toolProjectKey, preset);
+      setPreferredCustomTools(toolProjectKey, customNames);
       setCustomToolNames(customNames);
       setToolSelectionKnown(true);
       setToolPresetState(preset);
@@ -5567,8 +5598,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const result = await sendAgentCommand<{ sessionId?: string; recreated?: boolean }>(sid, { type: "set_tools", toolNames });
       // 服务端接受之后才写浏览器偏好：被拒绝的切换（运行、压缩、还有要移回的消息）
       // 不能变成之后新会话的默认工具。
-      setPreferredToolPreset(preset);
-      setPreferredCustomTools(customNames);
+      setPreferredToolPreset(toolProjectKey, preset);
+      setPreferredCustomTools(toolProjectKey, customNames);
       if (sessionIdRef.current !== sid) return;
       // 服务端确认之后才改当前会话的档位与勾选：切换可能被拒绝（例如还有待移回的消息），
       // 那时界面必须停在原来的选择上，否则用户以为换了档，模型其实还在用旧工具。
@@ -5596,7 +5627,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       toolSelectionPendingRef.current = false;
       setToolSelectionPending(false);
     }
-  }, [creationSettingsLocked, isCompacting, setToolPresetState, clearSlashCommands, closeEvents, clearAskQuestionnaire, ensureEventsConnected, loadTools, applyRuntimeSnapshot, beginRuntimeRead, addNotice, newSessionCwd, onPendingNewSessionEvent]);
+  }, [session?.cwd, creationSettingsLocked, isCompacting, setToolPresetState, clearSlashCommands, closeEvents, clearAskQuestionnaire, ensureEventsConnected, loadTools, applyRuntimeSnapshot, beginRuntimeRead, addNotice, newSessionCwd, onPendingNewSessionEvent]);
 
   // One lease request: it resets the session's idle countdown (renewIdleTimer()). A reply
   // that does not come within SESSION_LEASE_TIMEOUT_MS, or no network, counts as "unanswered".
@@ -5912,8 +5943,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       ? `${displayModel.provider}:${displayModel.modelId}`
       : null;
     return {
-      names: modelNames,
-      list: modelList,
+      names: modelPreview?.names ?? modelNames,
+      list: modelPreview?.list ?? modelList,
       error: modelError,
       scopeWarnings: modelScopeWarnings,
       dataDiagnostics: modelDataDiagnostics,
@@ -5925,7 +5956,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         supported: modelKey ? (modelThinkingLevels[modelKey] ?? null) : null,
       }),
       isAutoThinkingSelection: isNew && thinkingLevelOverrideRef.current === null,
-      model: displayModel,
+      model: displayModel ?? (isNew ? modelPreview?.defaultModel ?? null : null),
       isAutoModelSelection: isNew && newSessionModel === null,
       availableThinkingLevels: modelKey ? (modelThinkingLevels[modelKey] ?? null) : null,
       thinkingLevelMap: modelKey ? (modelThinkingLevelMaps[modelKey] ?? null) : null,
@@ -5935,7 +5966,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       modelSwitching,
     };
   }, [
-    displayModel, displayModelFastAvailable, isNew, modelDataDiagnostics, modelError, modelList, modelNames,
+    displayModel, displayModelFastAvailable, isNew, modelDataDiagnostics, modelError, modelList, modelNames, modelPreview,
     fastEnabled, fastPending, modelScopeWarnings, modelSwitching, modelThinkingLevelMaps, modelThinkingLevels, newSessionModel, newSessionDefaultThinkingLevel, runtimeFastAvailable, thinkingLevel,
   ]);
 
@@ -5951,12 +5982,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   return useMemo(() => ({
     // State
     data: details, loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, liveUserEntryIds, streamingStore,
-    historyCursor: historyPage.sid === sessionIdRef.current ? historyPage.oldestEntryId : null,
-    hasEarlierMessages: historyPage.sid === sessionIdRef.current && historyPage.hasMore,
+    historyWindow, returnToLatest: cancelHistoryBackfill,
+    historyCursor: historyPage.sid === sessionIdRef.current ? (historyWindow ?? historyPage).oldestEntryId : null,
+    hasEarlierMessages: historyPage.sid === sessionIdRef.current && (historyWindow ?? historyPage).hasMore,
     loadingEarlierMessages: historyPage.sid === sessionIdRef.current && historyPage.loading,
     earlierPageFailed: historyPage.sid === sessionIdRef.current && historyPage.failed,
-    earlierTurnCount: historyPage.sid === sessionIdRef.current ? historyPage.turnsBefore : 0,
-    missingCwd, canForkMissingCwd, isModelScopeActive: modelSelectionState.isScoped, allModelList, loadAllModels, agentRunning, modelState: modelViewState, modelActions: modelViewActions, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending,
+    earlierTurnCount: historyPage.sid === sessionIdRef.current ? (historyWindow ?? historyPage).turnsBefore : 0,
+    missingCwd, canForkMissingCwd, isModelScopeActive: modelPreview?.isScoped ?? modelSelectionState.isScoped, allModelList, loadAllModels, agentRunning, modelState: modelViewState, modelActions: modelViewActions, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending,
     externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad, refreshSession,
     retryInfo, contextUsage, systemPrompt, shadowMindEnabled, shadowMindAvailable, shadowMindTogglePending, forkingEntryId,
     isCompacting, compactError, compactResult, sessionStats,
@@ -5985,8 +6017,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     handleAgentEventRef,
   }), [
     missingCwd, canForkMissingCwd,
-    details, loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, liveUserEntryIds, streamingStore, historyPage,
-    agentRunning, allModelList, loadAllModels, modelSelectionState.isScoped, startSideChat,
+    details, loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, liveUserEntryIds, streamingStore, historyPage, historyWindow, cancelHistoryBackfill,
+    agentRunning, allModelList, loadAllModels, modelPreview, modelSelectionState.isScoped, startSideChat,
     modelViewState, modelViewActions, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending,
     externalWriteBlocked, recalledPending, recallError, handleRetryBlockedLoad, refreshSession,
     retryInfo, contextUsage, systemPrompt, shadowMindEnabled, shadowMindAvailable, shadowMindTogglePending, forkingEntryId,

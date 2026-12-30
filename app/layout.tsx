@@ -3,9 +3,11 @@ import { Noto_Sans_Mono } from "next/font/google";
 import Script from "next/script";
 import { PwaRegistration } from "@/components/PwaRegistration";
 import { THEME_INIT_SCRIPT } from "@/lib/theme";
+import { SESSION_BOOT_SCRIPT } from "@/lib/session-boot-script";
 import "./globals.css";
 import "./project-trust.css";
 import "./sidebar-menu.css";
+import "../components/MarkdownBody.css";
 
 const notoSansMono = Noto_Sans_Mono({
   // 只预载当前界面需要的子集；其他字符仍可按 unicode-range 按需取字。
@@ -84,6 +86,7 @@ export default function RootLayout({
       <head>
         <link rel="manifest" href="/manifest.webmanifest" crossOrigin="use-credentials" />
         <meta name="google" content="notranslate" />
+        <script dangerouslySetInnerHTML={{ __html: SESSION_BOOT_SCRIPT }} />
         <script
           dangerouslySetInnerHTML={{
             __html: THEME_INIT_SCRIPT,

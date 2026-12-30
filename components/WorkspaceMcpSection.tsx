@@ -33,7 +33,7 @@ function mcpDotTone(state: SessionMcpServer["state"]): "ok" | "warn" | "err" | "
 }
 
 /** 与工作区其它栏目共用折叠样式；组件仅在整卡展开时挂载，隐藏标签页暂停轮询。 */
-export function WorkspaceMcpSection({ sessionId }: { sessionId?: string | null }) {
+export function WorkspaceMcpSection({ sessionId, autoPoll = true }: { sessionId?: string | null; autoPoll?: boolean }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(() => loadWorkspaceHudMcpOpen());
   const [expandedServers, setExpandedServers] = useState<Record<string, boolean>>(() => loadWorkspaceHudMcpExpandedServers());
@@ -41,6 +41,7 @@ export function WorkspaceMcpSection({ sessionId }: { sessionId?: string | null }
   const { data, error, refresh } = usePolledJson<SessionMcpSnapshot>(
     sessionId ? `/api/agent/${encodeURIComponent(sessionId)}?view=mcp` : null,
     4000,
+    autoPoll,
   );
   // 请求切换后的首帧可能仍持有上一份数据，身份不符时不展示。
   const snapshot = data?.sessionId === sessionId ? data : null;

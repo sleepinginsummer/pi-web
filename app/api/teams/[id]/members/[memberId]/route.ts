@@ -106,12 +106,15 @@ export async function PATCH(req: Request, context: { params: Promise<{ id: strin
 export async function DELETE(req: Request, context: { params: Promise<{ id: string; memberId: string }> }) {
   try {
     const { id, memberId } = await context.params;
-    const mode = new URL(req.url).searchParams.get("mode") ?? "remove";
-    if (mode !== "remove" && mode !== "archive") {
+    const { searchParams } = new URL(req.url);
+    const mode = searchParams.get("mode") ?? "remove";
+    if (mode !== "remove" && mode !== "archive" && mode !== "permanent") {
       return NextResponse.json({ error: `无效的操作模式: ${mode}` }, { status: 400 });
     }
-    if (mode === "archive") {
-      const result = await archiveTeamMemberSession(id, memberId, { allowLeader: true });
+    if (mode === "archive" || mode === "permanent") {
+      const result = await archiveTeamMemberSession(id, memberId, {
+        allowLeader: true, mode, expectedSessionId: searchParams.get("sessionId") ?? undefined,
+      });
       return NextResponse.json({
         archived: result.archived,
         archivedSessionId: result.archivedSessionId,

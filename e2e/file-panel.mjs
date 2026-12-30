@@ -49,6 +49,16 @@ export async function checkFilePanel(page, filePath) {
   // 初始化时语言识别可能替换 iframe；用可重新定位的 FrameLocator 等待真实预览，
   // 后续仍核对 previewInstance，布局切换造成的意外重载不会被重定位掩盖。
   const frame = page.frameLocator("#file-panel iframe");
+  if (page.viewportSize().width > 640) {
+    // 验证预览脚本和父窗口握手、真实源码行以及 fork 保留的 @ 格式。
+    const pick = panel.getByRole("button", { name: "Pick an element", exact: true });
+    await pick.click();
+    await frame.locator("p").click();
+    const expected = `@${basename(filePath)}:4 `;
+    await page.waitForFunction((value) => document.querySelector(".chat-input-textarea")?.value === value, expected);
+    assert.equal(await pick.getAttribute("aria-pressed"), "false");
+    await page.locator(".chat-input-textarea").fill("");
+  }
   await frame.locator("#notes").fill("Keep this note");
   await frame.locator("#filter").selectOption({ label: "Pending" });
   await frame.locator("html").evaluate(() => scrollTo(0, 120));
@@ -75,6 +85,9 @@ export async function checkFilePanel(page, filePath) {
     for (let i = 0; i < 2; i++) {
       await sessionInfo.click();
       await sessionPopover.waitFor();
+      // 弹层首次懒加载时不能让整个工作区进入 Suspense 的隐藏状态并重建预览。
+      assert.equal(await frame.locator("html").evaluate(() => window.previewInstance), instance);
+      assert.equal(await frame.locator("#notes").inputValue(), "Keep this note");
       await toggle.click();
       assert.equal(await sessionPopover.count(), 0, "Full-width mode dismisses inert top-bar menus");
       assert.equal(await panel.getByRole("button", { name: "Restore file panel width", exact: true }).getAttribute("aria-pressed"), "true");

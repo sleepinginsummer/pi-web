@@ -1,19 +1,8 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import "./__fixtures__/css-modules.mjs";
 import test from "node:test";
 import { createJiti } from "jiti";
 
-// The padlock (LockToggle) imports a CSS module: its class names stand for themselves.
-registerHooks({
-  load(url, context, nextLoad) {
-    if (!url.endsWith(".module.css")) return nextLoad(url, context);
-    return {
-      format: "module",
-      shortCircuit: true,
-      source: "export default new Proxy({}, { get: (_, key) => String(key) });",
-    };
-  },
-});
 
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const React = await jiti.import("react");
@@ -22,6 +11,7 @@ const { I18nContext } = await jiti.import("@/hooks/useI18n");
 const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
 const I18nProvider = createEnglishTestProvider(I18nContext);
 const { AgentMiniStrip } = await jiti.import("./AgentMiniStrip.tsx");
+const { AgentProgress, runningAgentPairs } = await jiti.import("./AgentSessionPanel.tsx");
 
 function session(id, created, relation) {
   return { path: `/tmp/${id}.jsonl`, id, cwd: "/tmp", created, modified: created, messageCount: 1, firstMessage: id, ...(relation ? { relation } : {}) };
@@ -33,6 +23,17 @@ const members = [
   session("b", "2026-01-03T00:00:00.000Z", { kind: "subagent", parentSessionId: "main", profile: "plan", description: "Plan", status: "running" }),
   session("s", "2026-01-04T00:00:00.000Z", { kind: "side", parentSessionId: "main" }),
 ];
+
+test("only running subagents are polled and progress shows the reply, tool names and total", () => {
+  assert.deepEqual(runningAgentPairs(members, new Set(["main", "b", "s"])), [["b", "main"]]);
+  assert.deepEqual(runningAgentPairs(members, new Set()), []);
+  const html = renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(AgentProgress, {
+    progress: { text: "Reviewing <changes>", tools: ["read", "bash"], calls: 7 },
+  })));
+  assert.match(html, /aria-label="Tool Calls 7"/);
+  assert.match(html, />read, bash</);
+  assert.match(html, />Reviewing &lt;changes&gt;</);
+});
 
 function render(selectedSessionId, locked = false) {
   return renderToStaticMarkup(React.createElement(I18nProvider, null, React.createElement(AgentMiniStrip, {

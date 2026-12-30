@@ -92,7 +92,7 @@ test("大纲标题判定与跳转挂载都走主对话同一套规则", () => {
   assert.match(source, /headingScanCache\.clear\(\);/);
   // 流式正文每帧都变，进缓存只会占位并挤掉别的回答：它直接扫、不写缓存。
   assert.match(source, /\? hasOutlineHeadings\(block\.text\)/);
-  assert.match(source, /streamingMessage && messageIndex === allMessages\.length - 1 \? \{ streaming: true \}/);
+  assert.match(source, /streaming \? \{ streaming: true \}/);
   // 标题判定只按 allNodes 扫一次，渲染循环里不再逐轮重扫整段回答。
   assert.match(source, /const nodesWithHeadings = useMemo\(\(\) => \{/);
   assert.match(source, /const hasHeadings = nodesWithHeadings\.has\(node\.index\);/);
@@ -219,7 +219,7 @@ test("锁定浮层后仍能展开：悬停不展开，点胶囊钉住", () => {
   // 展开状态是「悬停」「钉住」「移动端抽屉」的并集，渲染与取大纲都看它。
   assert.match(source, /const previewOpen = minimapHovered \|\| previewPinned \|\| variant === "sheet";/);
   assert.match(source, /\{previewOpen && totalTurnCount > 0 && \(/);
-  assert.match(source, /if \(!previewOpen \|\| !sessionId \|\| turnsBefore <= 0\) \{/);
+  assert.match(source, /if \(!previewOpen \|\| !sessionId \|\| \(turnsBefore <= 0 && !hasNewerHistory\)\) \{/);
   assert.doesNotMatch(source, /\{minimapHovered && totalTurnCount > 0 && \(/);
 
   // 钉住的那份不随鼠标离开自动收起。

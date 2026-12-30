@@ -20,7 +20,7 @@ import type { SessionEntry } from "@/lib/types";
 import { readSubagentRun, readSubagentSessionResources } from "@/lib/subagents";
 import { readSideRelation, sideOwnEntries } from "@/lib/side-session";
 import { readSessionToolSelection } from "@/lib/session-tool-selection";
-import { attachTranscriptNotices, hasAnyNoticeEnabled, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
+import { attachTranscriptNotices, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
 import { readIndexedSessionFullView } from "@/lib/session-content-index";
 import { sessionExternalWritePayload } from "@/lib/session-external-write";
 import { writeSessionInfoThroughLiveSession } from "@/lib/session-info-writer";
@@ -76,16 +76,11 @@ export async function GET(
 
     const liveEntries = liveSm ? liveSm.getEntries() : null;
     const noticesCwd = header?.cwd ?? "";
-    // 仅在开启 showCacheMissNotices（默认关闭）时才按需全量读取计算缓存/费用通知；
-    // 关闭时非存活会话全程走内容索引，避免大文件全量解析。
-    const transcriptNotices = noticesCwd && hasAnyNoticeEnabled(noticesCwd)
+    const transcriptNotices = liveEntries
       ? readSessionTranscriptNotices({
-          entries: (liveEntries ?? openSessionManager(resolvedPath!).getEntries()) as unknown as SessionEntry[],
-          cwd: noticesCwd,
-          leafId,
-          models: liveRpc?.inner.modelRuntime,
+          entries: liveEntries as unknown as SessionEntry[], cwd: noticesCwd, leafId, models: liveRpc?.inner.modelRuntime,
         })
-      : undefined;
+      : indexed!.notices(noticesCwd);
 
     const contextEntries = (liveEntries ?? indexed!.entries) as unknown as SessionEntry[];
     const contextLeafId = liveSm ? leafId : contextEntries.at(-1)?.id ?? null;

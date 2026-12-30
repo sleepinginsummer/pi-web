@@ -25,7 +25,7 @@ const MAX_QUERY_LENGTH = 500;
 const CACHE_TTL_MS = 10_000;
 const CACHE_MAX_ENTRIES = 20;
 /** Directories read in parallel by the non-git fallback. */
-const WALK_CONCURRENCY = 8;
+const WALK_CONCURRENCY = 4;
 
 interface FileListing {
   /** Full listing up to the hard cap (not the client cap) */
@@ -195,10 +195,14 @@ export async function GET(req: NextRequest) {
     if (cached && cached.expiresAt > now) {
       storeCacheEntry(cache, cwd, cached);
     } else {
+      const listing = await listFiles(cwd);
+      // A cold walk can outlast the TTL. Concurrent readers share the derived index too.
+      const completedAt = Date.now();
       for (const [key, entry] of cache) {
-        if (entry.expiresAt <= now) cache.delete(key);
+        if (entry.expiresAt <= completedAt) cache.delete(key);
       }
-      cached = { listing: await listFiles(cwd), expiresAt: now + CACHE_TTL_MS };
+      const shared = cache.get(cwd);
+      cached = shared?.listing === listing ? shared : { listing, expiresAt: completedAt + CACHE_TTL_MS };
       storeCacheEntry(cache, cwd, cached);
     }
 

@@ -569,6 +569,47 @@ test("迟到的整页快照不覆盖读取期间落地的实时消息", async ()
   }
 });
 
+test("网络中断时整页刷新保留消息，仍连着的 SSE 延迟补读一次", async () => {
+  const env = await setup();
+  try {
+    env.server.online = false;
+    assert.equal(await env.hook.result.refreshSession(), false);
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    assert.equal(env.hook.result.error, null);
+    env.append(["e5", user("five")]);
+    env.server.online = true;
+    mock.timers.tick(1000);
+    await env.flush();
+    assert.deepEqual(env.texts(), ["three", "four", "five"]);
+    const reads = env.server.reads.tail;
+    mock.timers.tick(1000);
+    await env.flush();
+    assert.equal(env.server.reads.tail, reads);
+  } finally {
+    env.teardown();
+  }
+});
+
+test("空白用户事件不认领命令气泡，确认空闲即移除命令，重读失败也不残留", async () => {
+  const env = await setup();
+  try {
+    env.server.busy = true;
+    await env.hook.result.handleSend("/review");
+    await env.emit({ type: "message_end", message: user(" ") });
+    assert.deepEqual(env.texts(), ["three", "four", "/review"]);
+    env.server.busy = false;
+    env.server.hold.add("full");
+    await env.emit({ type: "prompt_done" });
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    env.server.failContext = true;
+    await env.release("full");
+    assert.deepEqual(env.texts(), ["three", "four"]);
+  } finally {
+    env.teardown();
+  }
+});
+
 test("回到页面时网络还没通：联网后补上那次没读成的消息", async () => {
   const env = await setup();
   try {

@@ -8,6 +8,9 @@ import vs from "react-syntax-highlighter/dist/esm/styles/prism/vs";
 import vscDarkPlus from "react-syntax-highlighter/dist/esm/styles/prism/vsc-dark-plus";
 import ReactMarkdown, { type Components } from "react-markdown";
 import { useTheme } from "@/hooks/useTheme";
+import { MarkdownContentsButton } from "./MarkdownContentsButton";
+import { QuoteSelectionPopover, type QuoteSelectionPopoverProps } from "./QuoteSelectionPopover";
+import { PICK_CANCEL, PICK_DONE, PICK_HELLO, PICK_READY, PICK_SET, parsePickedLines, pickedMentionPath } from "@/lib/html-preview-pick-client";
 import { useFileWatch } from "@/hooks/useFileWatch";
 import {
   DOCX_PREVIEW_MAX_BYTES,
@@ -69,6 +72,7 @@ interface Props {
   onMentionLines?: (relativePath: string, startLine: number, endLine: number) => void;
   /** Insert this file's relative path into the chat input (@ mention). */
   onAtMention?: (relativePath: string, isDir: boolean) => void;
+  quoteActions?: Omit<QuoteSelectionPopoverProps, "rootRef" | "filePath">;
   gitRefreshKey?: number;
   initialDisplayMode?: DisplayMode;
   /** PDF page to open on first render (`#page=N` from a markdown link). */
@@ -1223,6 +1227,7 @@ export function FileViewer({
   onOpenFile,
   onMentionLines,
   onAtMention,
+  quoteActions,
   gitRefreshKey,
   initialDisplayMode,
   initialState,
@@ -1252,6 +1257,7 @@ export function FileViewer({
       onOpenFile={onOpenFile}
       onMentionLines={onMentionLines}
       onAtMention={onAtMention}
+      quoteActions={quoteActions}
       gitRefreshKey={gitRefreshKey}
       initialDisplayMode={initialDisplayMode}
       initialState={initialState}
@@ -1269,6 +1275,7 @@ function TextFileViewer({
   onOpenFile,
   onMentionLines,
   onAtMention,
+  quoteActions,
   gitRefreshKey,
   initialDisplayMode,
   initialState,
@@ -1556,6 +1563,13 @@ function TextFileViewer({
 
   // 文件版本变化时重新读取内容与 diff；重连但版本未变时保留 iframe 的预览状态。
   // HTML 预览用同一个版本号刷新 iframe，不再需要单独的 revision 状态。
+  useEffect(() => {
+    if (!error || !watchEnabled) return;
+    const retry = () => { void fetchContent(filePath); };
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [error, fetchContent, filePath, watchEnabled]);
+
   const loadedBustRef = useRef(bust);
   useEffect(() => {
     if (bust === loadedBustRef.current) return;
@@ -1615,12 +1629,14 @@ function TextFileViewer({
     () => (frontmatter ? normalizeDisplayMath(frontmatter.body) : ""),
     [frontmatter],
   );
-  useMarkdownMath(markdownPreview);
-  useMarkdownHtml(markdownPreview);
+  const markdownPreviewRef = useRef<HTMLDivElement>(null);
+  const mathReady = useMarkdownMath(markdownPreview);
+  const htmlReady = useMarkdownHtml(markdownPreview);
 
   const viewerContent = data?.content ?? "";
   const sourceLines = useMemo(() => viewerContent.split("\n"), [viewerContent]);
   const effectiveDisplayMode = isDeletedDiff ? "diff" : displayMode;
+  const htmlFrameUrl = isHtml && effectiveDisplayMode === "preview" && !editing ? htmlPreviewSrc : null;
   const useLightweightSource = sourceLines.length > SOURCE_HIGHLIGHT_MAX_LINES
     && !(effectiveDisplayMode === "diff" && hasGitDiff)
     && !(effectiveDisplayMode === "preview" && hasPreview);
@@ -1745,6 +1761,62 @@ function TextFileViewer({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [displayMode, mentionLineRange, onMentionLines]);
+
+  // The raw document answers only when small enough to carry the picker.
+  // Shift keeps the picker active for consecutive mentions.
+  const htmlFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const [htmlPickReady, setHtmlPickReady] = useState(false);
+  const [htmlPicking, setHtmlPicking] = useState(false);
+  const htmlPickAvailable = !!onMentionLines && !!htmlFrameUrl && htmlPickReady && !editing;
+  useEffect(() => {
+    if (!htmlPickAvailable) setHtmlPicking(false);
+  }, [htmlPickAvailable]);
+  useLayoutEffect(() => {
+    setHtmlPickReady(false);
+    setHtmlPicking(false);
+  }, [htmlFrameUrl]);
+  useEffect(() => {
+    if (!htmlPickReady) return;
+    htmlFrameRef.current?.contentWindow?.postMessage({ type: PICK_SET, on: htmlPicking }, "*");
+  }, [htmlPickReady, htmlPicking]);
+  const handleHtmlFrameLoad = useCallback(() => {
+    setHtmlPickReady(false);
+    htmlFrameRef.current?.contentWindow?.postMessage({ type: PICK_HELLO }, "*");
+  }, []);
+  useLayoutEffect(() => {
+    if (!htmlFrameUrl) return;
+    const handleMessage = (event: MessageEvent) => {
+      if (!htmlFrameRef.current || event.source !== htmlFrameRef.current.contentWindow) return;
+      const message = event.data as { type?: unknown; lines?: unknown; page?: unknown; keep?: unknown } | null;
+      if (!message || typeof message !== "object") return;
+      if (message.type === PICK_READY) {
+        setHtmlPickReady(true);
+      } else if (message.type === PICK_CANCEL) {
+        setHtmlPicking(false);
+      } else if (message.type === PICK_DONE && htmlPicking) {
+        const page = pickedMentionPath(filePath, message.page, cwd);
+        if (page === null) return;
+        const lines = parsePickedLines(message.lines);
+        if (lines) onMentionLines?.(page, lines.startLine, lines.endLine);
+        else onAtMention?.(page, false);
+        if (message.keep !== true) setHtmlPicking(false);
+      }
+    };
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, [cwd, filePath, htmlFrameUrl, htmlPicking, onAtMention, onMentionLines]);
+  useEffect(() => {
+    if (!htmlPicking) return;
+    // Ahead of the global Escape, which would stop the run.
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      setHtmlPicking(false);
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [htmlPicking]);
 
   useEffect(() => {
     if (!scrollRestorePendingRef.current || loading) return;
@@ -2003,6 +2075,26 @@ function TextFileViewer({
                 </svg>
               </button>
             )}
+            {htmlPickAvailable && (
+              <button
+                type="button"
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => setHtmlPicking((current) => !current)}
+                title={t("files.pickElement")}
+                aria-label={t("files.pickElement")}
+                aria-pressed={htmlPicking}
+                className="file-viewer-icon-button"
+                style={{
+                  background: htmlPicking ? "var(--bg-selected)" : "transparent",
+                  color: htmlPicking ? "var(--text)" : "var(--text-muted)",
+                }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h7" />
+                  <path d="m13 13 8 3-3.5 1.5L16 21Z" />
+                </svg>
+              </button>
+            )}
             {(onAtMention || onMentionLines) && !editing && (
               <button
                 type="button"
@@ -2052,6 +2144,9 @@ function TextFileViewer({
                   </svg>
                 </button>
               </>
+            )}
+            {isMarkdown && !editing && effectiveDisplayMode === "preview" && (
+              <MarkdownContentsButton rootRef={markdownPreviewRef} source={markdownPreview} plugins={`${mathReady}:${htmlReady}`} />
             )}
           </div>
 
@@ -2141,6 +2236,8 @@ function TextFileViewer({
         ) : isHtml && effectiveDisplayMode === "preview" ? (
           <iframe
             key={htmlPreviewSrc}
+            ref={htmlFrameRef}
+            onLoad={handleHtmlFrameLoad}
             src={htmlPreviewSrc}
             sandbox="allow-scripts"
             style={{ width: "100%", height: "100%", border: "none", background: "var(--bg)" }}
@@ -2148,6 +2245,7 @@ function TextFileViewer({
           />
         ) : isMarkdown && effectiveDisplayMode === "preview" ? (
           <div
+            ref={markdownPreviewRef}
             className="markdown-body markdown-file-preview"
             style={{ padding: "24px 32px" }}
           >
@@ -2160,6 +2258,9 @@ function TextFileViewer({
             >
               {markdownPreview}
             </ReactMarkdown>
+            {quoteActions && (
+              <QuoteSelectionPopover {...quoteActions} rootRef={markdownPreviewRef} filePath={getRelativeFilePath(filePath, cwd)} />
+            )}
           </div>
         ) : isDelimitedTable && effectiveDisplayMode === "preview" ? (
           <DelimitedTable

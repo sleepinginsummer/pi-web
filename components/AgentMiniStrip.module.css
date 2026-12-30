@@ -1,0 +1,40 @@
+.label {
+  flex-shrink: 0;
+  max-width: 30%;
+}
+
+.progress {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  gap: 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.tools, .reply {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tools {
+  flex-shrink: 0;
+  max-width: min(10em, 38%);
+  color: var(--accent);
+}
+
+.count {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.reply {
+  min-width: 0;
+  flex: 1 1 auto;
+  text-align: start;
+}

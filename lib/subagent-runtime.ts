@@ -41,14 +41,18 @@ import { appendSubagentInputFiles, loadSubagentInputFiles, subagentInputLimits }
 import { getProjectTrustStatus } from "./project-trust";
 import { createSubagentCodemodeExtension, createSubagentMcpExtensions } from "./builtin-extensions";
 import type { McpHost } from "./mcp-host";
-import { createSubagentMcpPolicyExtension } from "./mcp-read-only-policy";
+import { createSubagentMcpPolicyExtension, isReadOnlySelection } from "./mcp-read-only-policy";
+import { readSessionToolSelection } from "./session-tool-selection";
+import { createProjectCommandShellExtensions, isProjectCommandExtensionPath, preferUserProjectCommandExtensions } from "./project-command-env";
+import { readSubagentPreview } from "./subagent-progress-preview";
+import { buildSubagentProgress, messageText, projectRunMessages, type SubagentActiveTool, type SubagentProgress } from "./subagent-progress";
 import { resolveShellTools } from "./powershell-settings";
 import { isBuiltInSubagentsEnabled, readSubagentSettings } from "./subagent-settings";
 import { SubagentQueue } from "./subagent-queue";
 import { isolateSessionEntryPersistence } from "./session-message-persistence";
 import { sessionPathKey } from "./session-path";
 import { attachRuntimeEntryStorage } from "./runtime-entry-storage";
-import { addWorktree, removeWorktree } from "./worktree";
+import { addWorktree, isWorktreeRoot, removeWorktree } from "./worktree";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { writeUnflushedSession } from "./session-file-write";
@@ -60,6 +64,8 @@ interface HostSession {
   readonly cwd: string;
   isAlive(): boolean;
   isRunning(): boolean;
+  /** The tool calls running now (`AgentSessionWrapper`). */
+  getActiveTools?(): readonly SubagentActiveTool[];
   waitUntilReady(): Promise<void>;
   waitForCompactionContinuation?(): Promise<void> | undefined;
   /**
@@ -111,6 +117,8 @@ type StoredSubagentExecution = {
    * first run's `createdAt`. Absent on a run stored before a hot reload.
    */
   dispatchedAt?: number;
+  /** What `getProgress()` reads, set once the run leaves the queue: its session, where its entries begin, and when. */
+  progress?: { manager: SessionManager; from: number; initialLeaf: string | null; startedAt: number };
 };
 
 /** A run's completion `notifyParent()` is delivering; `since` is absent on one added before a hot reload. */
@@ -152,44 +160,20 @@ function lastAssistantStop(sessionManager: { getEntries?: () => unknown }): { ab
   return undefined;
 }
 
-type RunMessage = { role?: unknown; stopReason?: unknown; content?: unknown };
-
-function messageText(message: RunMessage): string {
-  if (!Array.isArray(message.content)) return typeof message.content === "string" ? message.content.trim() : "";
-  return message.content
-    .map((block: { type?: unknown; text?: unknown }) => (block?.type === "text" && typeof block.text === "string" ? block.text : ""))
-    .join("").trim();
-}
-
-type RunEntry = { type?: unknown; id?: unknown; targetId?: unknown; replacement?: { content?: unknown } | null; message?: RunMessage };
-
 /**
  * A run's report: the text of every assistant message the run appended (entries from `from` on)
  * that ended its turn without tool calls, in order. A steer that reaches the child while it writes
  * its answer starts another turn after it, and that turn's reply (often a short acknowledgement)
- * alone would replace the report (#1726). Messages are read as pi projects them for the model: a
- * `context_edit` with no replacement drops one (pi's own recovery omits a provider error before
- * its retry and a `length`-truncated draft before its compaction retry), and one with a
- * replacement rewrites its content, the latest edit winning. The run's last message counts
- * however it ended, as `getLastAssistantText()` reads it, so a stopped or limited run keeps its
- * partial output. The session's entries are append-only, so compaction during the run keeps
- * earlier answers, and a resumed run never reports an earlier run's text.
+ * alone would replace the report (#1726). Messages are read as pi projects them for the model
+ * (`projectRunMessages()`). The run's last message counts however it ended, as
+ * `getLastAssistantText()` reads it, so a stopped or limited run keeps its partial output. The
+ * session's entries are append-only, so compaction during the run keeps earlier answers, and a
+ * resumed run never reports an earlier run's text.
  */
 function runResultText(sessionManager: { getEntries?: () => unknown }, from: number): string | undefined {
   const entries = sessionManager.getEntries?.();
   if (!Array.isArray(entries)) return undefined;
-  const runEntries = (entries as RunEntry[]).slice(from);
-  // An edit always follows its target, so the run's own range holds every edit of its messages.
-  const edits = new Map<unknown, RunEntry["replacement"]>();
-  for (const entry of runEntries) if (entry?.type === "context_edit") edits.set(entry.targetId, entry.replacement);
-  const messages = runEntries.flatMap((entry): RunMessage[] => {
-    if (entry?.type !== "message" || entry.message?.role !== "assistant") return [];
-    if (!edits.has(entry.id)) return [entry.message];
-    const replacement = edits.get(entry.id);
-    if (!replacement) return [];
-    const content = typeof replacement.content === "string" ? [{ type: "text", text: replacement.content }] : replacement.content;
-    return [{ ...entry.message, content }];
-  });
+  const messages = projectRunMessages(entries, from).filter((message) => message.role === "assistant");
   let last = messages.length - 1;
   // `getLastAssistantText()` passes over a request stopped before any output.
   while (last >= 0 && messages[last].stopReason === "aborted" && Array.isArray(messages[last].content) &&
@@ -287,6 +271,12 @@ async function prepareChildMcp(session: HostSession | void, stored: StoredSubage
   }
   stored.abortRequested = true;
   throw new Error("Stopped while connecting MCP servers");
+}
+
+export function getLiveSubagentPreview(sessionId: string, parentId: string, active: readonly SubagentActiveTool[]) {
+  const stored = getSubagentRuns().get(sessionId);
+  if (stored?.run.status !== "running" || stored.run.parentSessionId !== parentId || !stored.progress) return undefined;
+  return readSubagentPreview(stored.progress, active);
 }
 
 function getSubagentRuns(): Map<string, StoredSubagentExecution> {
@@ -613,6 +603,13 @@ export function createSubagentController(
 
       const runInBackground = request.runInBackground ?? profile.runInBackground;
       const isolation = profile.isolation === "off" ? undefined : request.isolation ?? profile.isolation;
+      // Creating the branch and checkout mutates the repository even for a read-only child.
+      if (isolation === "worktree") {
+        const entries = request.parentContext.sessionManager.getEntries().filter((entry) => entry.type === "custom");
+        if (isReadOnlySelection(readSessionToolSelection(entries))) {
+          throw new Error('This session uses a read-only tool selection, so it cannot create a git worktree for an isolated subagent. Omit isolation: "worktree", or switch the session to a preset that allows changes.');
+        }
+      }
       const parentModelRuntime = childModelRuntime(parent);
       // Sized by the window of the model expected to read the copy, and refused before a worktree
       // or child session exists.
@@ -620,6 +617,11 @@ export function createSubagentController(
         expectedSubagentModel(parentModelRuntime, request.model, profile.model, parent.inner.model),
       ));
       if (isolation === "worktree") {
+        // Match /api/worktrees (#1972): worktree creation checks out the enclosing repository,
+        // auto-allows the checkout as a file root, and inherits the parent folder's project trust.
+        if (await isWorktreeRoot(parent.cwd) === false) {
+          throw new Error("Worktree isolation can only be used from a repository or worktree root");
+        }
         isolatedWorktree = await addWorktree(parent.cwd, `pi-web-agent-${randomUUID()}`);
       }
       const childCwd = isolatedWorktree?.path ?? parent.cwd;
@@ -683,11 +685,33 @@ export function createSubagentController(
             codemode: codemodeEnabled,
           })
         : undefined;
+      const projectCommandExtensions = chatOnly
+        ? []
+        : createProjectCommandShellExtensions({
+            cwd: childCwd,
+            settings: settingsManager,
+            // Extension tools are discovered only after the loader runs. Either
+            // shell name can then resolve to the other built-in, so prepare both
+            // inactive adapters. Only activeTools below grants shell access.
+            tools: profile.loadExtensions
+              ? ["bash", "powershell"]
+              : resolveShellTools(profile.tools, settingsManager.getDefaultTools()),
+          });
       const extensionFactories = [
         ...(codemodeExtension ? [codemodeExtension] : []),
         ...(mcp ? [...mcp.extensions, createSubagentMcpPolicyExtension(() => mcpScope)] : []),
         ...(skillsBinding.loaderOptions.extensionFactories ?? []),
+        ...projectCommandExtensions,
       ];
+      const baseExtensionLoaderOptions = subagentExtensionLoaderOptions(
+        { ...profile, mcp: mcpEnabled },
+        configuredPackageRoots(childCwd, agentDir, settingsManager),
+      );
+      const extensionsOverride = projectCommandExtensions.length > 0
+        ? (base: Parameters<typeof preferUserProjectCommandExtensions>[0]) => preferUserProjectCommandExtensions(
+            baseExtensionLoaderOptions.extensionsOverride ? baseExtensionLoaderOptions.extensionsOverride(base) : base,
+          )
+        : baseExtensionLoaderOptions.extensionsOverride;
       if (!chatOnly) initTheme();
       const services = await createAgentSessionServices({
         cwd: childCwd,
@@ -695,7 +719,8 @@ export function createSubagentController(
         modelRuntime: parentModelRuntime,
         settingsManager,
         resourceLoaderOptions: {
-          ...subagentExtensionLoaderOptions({ ...profile, mcp: mcpEnabled }, configuredPackageRoots(childCwd, agentDir, settingsManager)),
+          ...baseExtensionLoaderOptions,
+          ...(extensionsOverride ? { extensionsOverride } : {}),
           ...skillsBinding.loaderOptions,
           ...(extensionFactories.length > 0 ? { extensionFactories } : {}),
           ...subagentPromptLoaderOptions({
@@ -711,14 +736,17 @@ export function createSubagentController(
 
       // `ext:` selectors that `disallowed_tools` cancels out leave an empty list, which admits none.
       const allExtensionTools = profile.loadExtensions && profile.extensionTools === undefined;
+      // Pi Web's host shell extensions stand in for built-in bash/powershell (ADR 0001), not user extensions.
+      const loadedExtensions = services.resourceLoader.getExtensions().extensions
+        .filter((extension) => !isProjectCommandExtensionPath(extension.path));
       const extensionToolNames = profile.loadExtensions
         ? profile.extensionTools !== undefined
           ? selectSubagentExtensionTools(
-            services.resourceLoader.getExtensions().extensions,
+            loadedExtensions,
             profile.extensionTools,
             profile.disallowedExtensionTools,
           )
-          : services.resourceLoader.getExtensions().extensions.flatMap((extension) => [...extension.tools.keys()])
+          : loadedExtensions.flatMap((extension) => [...extension.tools.keys()])
         : [];
       const activeTools = resolveShellTools(
         withSubagentExtensionTools(profile.tools, extensionToolNames),
@@ -859,6 +887,7 @@ export function createSubagentController(
         const limiter = installTurnLimiter(inner, stored, turnLimit);
         let result: SubagentRunInfo;
         const runStart = sessionManager.getEntries().length;
+        stored.progress = { manager: sessionManager, from: runStart, initialLeaf: sessionManager.getLeafId(), startedAt: Date.now() };
         try {
           if (childSession && !childSession.isAlive()) throw new Error(CLOSED_BEFORE_RUN);
           await prepareChildMcp(childSession, stored);
@@ -1043,6 +1072,7 @@ export function createSubagentController(
       let result: SubagentRunInfo;
       // Earlier runs' messages are on the same branch; only this run's answers are its result.
       const runStart = manager.getEntries().length;
+      stored.progress = { manager, from: runStart, initialLeaf: manager.getLeafId?.() ?? null, startedAt: Date.now() };
       // The profile's turn limit holds for a resumed run as for the first, from zero again.
       const limiter = installTurnLimiter(
         wrapper!.inner as unknown as TurnLimitedSession,
@@ -1146,6 +1176,18 @@ export function createSubagentController(
     const manager = SessionManager.open(sessionPath);
     const run = readSubagentRun(manager.getEntries() as unknown as SessionEntry[], sessionId, sessionPath);
     return run && settleOrphanedRun(run);
+  }
+
+  // Only the parent can inspect this run. Reading progress leaves completion delivery intact.
+  function getProgress(sessionId: string, parentSessionId: string): SubagentProgress | undefined {
+    const stored = getSubagentRuns().get(sessionId);
+    if (!stored?.progress || stored.run.status !== "running" || stored.run.parentSessionId !== parentSessionId) return undefined;
+    return buildSubagentProgress({
+      entries: stored.progress.manager.getEntries(),
+      from: stored.progress.from,
+      activeTools: dependencies.getSession(sessionId)?.getActiveTools?.() ?? [],
+      elapsedMs: Date.now() - stored.progress.startedAt,
+    });
   }
 
   async function steer(sessionId: string, message: string): Promise<void> {
@@ -1287,7 +1329,7 @@ export function createSubagentController(
   }
 
   return {
-    extensionRuntime: { start, resume, get, steer, abort, notifyParent, markResultConsumed },
+    extensionRuntime: { start, resume, get, steer, abort, notifyParent, markResultConsumed, getProgress },
     get,
     steer,
     abort,

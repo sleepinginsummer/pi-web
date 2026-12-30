@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { LatestRequestGate } from "@/lib/latest-request-gate";
+import { fetchInitialSessionResource } from "@/lib/session-boot-client";
 import { withRequestDeadline } from "@/lib/request-deadline";
 import { pruneSessionContextCache } from "@/lib/session-load-client";
 import type { SessionInfo } from "@/lib/types";
@@ -73,7 +74,8 @@ export function useSessionList({ refreshKey, onSessionsChange }: UseSessionListO
       if (summary) params.set("summary", "1");
       else if (directoryVersionRef.current !== null) params.set("since", String(directoryVersionRef.current));
       const data = await withRequestDeadline(summary ? 15_000 : 30_000, async (signal) => {
-        const response = await fetch(`/api/sessions${params.size > 0 ? `?${params}` : ""}`, { cache: "no-store", signal });
+        const url = `/api/sessions${params.size > 0 ? `?${params}` : ""}`;
+        const response = await (summary ? fetchInitialSessionResource : fetch)(url, { cache: "no-store", signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return response.json() as Promise<{
           sessions?: SessionInfo[];

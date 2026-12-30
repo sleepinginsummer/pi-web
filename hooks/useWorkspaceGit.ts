@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { GitStatusResponse } from "@/lib/git-types";
+import { fetchGitStatus } from "@/lib/git-status-client";
 
 export interface GitBranchesSnapshot {
   isGit: boolean;
@@ -71,6 +72,7 @@ export function resetWorkspaceGitCacheForTests(): void {
 export function useWorkspaceGit(
   cwd: string | null | undefined,
   externalRefreshKey = 0,
+  enabled = true,
 ): WorkspaceGitState {
   const [branches, setBranches] = useState<GitBranchesSnapshot | null>(() => readWorkspaceGitCache(cwd)?.branches ?? null);
   const [status, setStatus] = useState<GitStatusResponse | null>(() => readWorkspaceGitCache(cwd)?.status ?? null);
@@ -80,6 +82,17 @@ export function useWorkspaceGit(
   const [manualTick, setManualTick] = useState(0);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const [displayedCwd, setDisplayedCwd] = useState(cwd);
+  // 两类数据分开到达，换项目的第一帧就要一起换掉，不能把旧目录的变更配给新分支。
+  if (displayedCwd !== cwd) {
+    const cached = readWorkspaceGitCache(cwd);
+    setDisplayedCwd(cwd);
+    setBranches(cached?.branches ?? null);
+    setStatus(cached?.status ?? null);
+    setSwitchingBranch(false);
+    setError(null);
+    setManualTick(0);
+  }
 
   const refresh = useCallback(() => {
     setManualTick((n) => n + 1);
@@ -87,7 +100,7 @@ export function useWorkspaceGit(
 
   // 窗口重新可见/获得焦点时轻量防抖刷新（避免大仓库高频轮询）
   useEffect(() => {
-    if (!cwd) return;
+    if (!cwd || !enabled) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const scheduleRefresh = () => {
       if (document.visibilityState === "hidden") return;
@@ -103,12 +116,13 @@ export function useWorkspaceGit(
       window.removeEventListener("focus", scheduleRefresh);
       document.removeEventListener("visibilitychange", scheduleRefresh);
     };
-  }, [cwd]);
+  }, [cwd, enabled]);
 
   useEffect(() => {
-    if (!cwd) {
-      setBranches(null);
-      setStatus(null);
+    if (!cwd || !enabled) {
+      const cached = readWorkspaceGitCache(cwd);
+      setBranches(cached?.branches ?? null);
+      setStatus(cached?.status ?? null);
       setError(null);
       setLoading(false);
       return;
@@ -138,41 +152,41 @@ export function useWorkspaceGit(
     setLoading(true);
 
     const encoded = encodeURIComponent(cwd);
-    Promise.all([
-      fetch(`/api/git/branches?cwd=${encoded}`, { signal: controller.signal, cache: "no-store" })
-        .then(async (res) => {
-          if (!res.ok) {
-            const payload = await res.json().catch(() => null) as { error?: string } | null;
-            throw new Error(payload?.error ?? `HTTP ${res.status}`);
-          }
-          return res.json() as Promise<GitBranchesSnapshot>;
-        }),
-      fetch(`/api/git/status?cwd=${encoded}`, { signal: controller.signal, cache: "no-store" })
-        .then(async (res) => {
-          if (!res.ok) return null;
-          return res.json() as Promise<GitStatusResponse>;
-        })
-        .catch(() => null),
-    ])
-      .then(([branchData, statusData]) => {
-        if (controller.signal.aborted || cwdRef.current !== cwd) return;
-        writeWorkspaceGitCache(cwd, { branches: branchData, status: statusData, fetchedAt: Date.now(), seq: requestSeq });
-        setBranches(branchData);
-        setStatus(statusData);
-        setError(null);
+    const active = () => !controller.signal.aborted && cwdRef.current === cwd;
+    // 分支菜单不需要等未跟踪文件行数统计，完整缓存仍只写入同一轮的结果。
+    const branchRead = fetch(`/api/git/branches?cwd=${encoded}`, { signal: controller.signal, cache: "no-store" })
+      .then(async res => {
+        if (!res.ok) {
+          const payload = await res.json().catch(() => null) as { error?: string } | null;
+          throw new Error(payload?.error ?? `HTTP ${res.status}`);
+        }
+        return res.json() as Promise<GitBranchesSnapshot>;
+      })
+      .then(data => {
+        if (active()) {
+          setBranches(data);
+          setError(null);
+        }
+        return data;
       })
       .catch((err: unknown) => {
-        if (controller.signal.aborted || cwdRef.current !== cwd) return;
-        setError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (!controller.signal.aborted && cwdRef.current === cwd) {
-          setLoading(false);
-        }
+        if (active()) setError(err instanceof Error ? err.message : String(err));
+        return null;
       });
+    const statusRead = fetchGitStatus(cwd, controller.signal, manualTick !== 0 || externalRefreshKey !== 0)
+      .catch(() => null)
+      .then(data => {
+        if (active()) setStatus(data);
+        return data;
+      });
+    void Promise.all([branchRead, statusRead]).then(([branches, status]) => {
+      if (!active()) return;
+      if (branches && status) writeWorkspaceGitCache(cwd, { branches, status, fetchedAt: Date.now(), seq: requestSeq });
+      setLoading(false);
+    });
 
     return () => controller.abort();
-  }, [cwd, externalRefreshKey, manualTick]);
+  }, [cwd, enabled, externalRefreshKey, manualTick]);
 
   const switchBranch = useCallback(async (branch: string): Promise<{ ok: boolean; error?: string }> => {
     if (!cwd) return { ok: false, error: "No working directory" };
@@ -190,6 +204,8 @@ export function useWorkspaceGit(
         if (cwdRef.current === cwd) setError(message);
         return { ok: false, error: message };
       }
+      // 即使用户在切换完成前离开，返回该项目时也不能沿用旧分支缓存。
+      workspaceGitCache.delete(cwd);
       if (cwdRef.current === cwd) {
         setBranches({
           isGit: data.isGit ?? true,

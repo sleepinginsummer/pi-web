@@ -153,7 +153,7 @@ test("子代理先被回收，完成记录直接已读，父会话收齐回报�
     );
     return useSidebarMessages({
       ...poll, sessions: [], subagentSessionIds: poll.recentSubagentSessionIds,
-      completedTransitions: transition, unreadSessionIds: empty, teamMemberSessionIds: empty,
+      completedTransitions: transition, unreadSessionIds: empty, unreadMarks: new Map(), teamMemberSessionIds: empty,
       leaderSessionIds: empty, teamsReady: true, selectedSessionId: null,
       describeSession: () => ({ title: "", project: "" }), resolveBucket: () => "projects",
     });
@@ -183,10 +183,34 @@ test("子代理先被回收，完成记录直接已读，父会话收齐回报�
   assert.deepEqual(hook.result.messages.filter((m) => !m.read).map((m) => m.sessionId), ["parent"]);
 });
 
+test("侧栏按持久化时间合并同轮镜像，轮询过期后仍显示下一轮跨页未读", async (t) => {
+  const { useSidebarMessages } = await jiti.import("./useSidebarMessages.ts");
+  let now = 10000;
+  const props = {
+    sessions: [], subagentSessionIds: new Set(), unreadSessionIds: new Set(), unreadMarks: new Map(),
+    getUnreadMarkTime: () => 1000, getServerNow: () => ++now, awaitingInputSessionIds: new Set(),
+    completedTransitions: { revision: 1, completedInBackground: ["a"] },
+    teamMemberSessionIds: new Set(), leaderSessionIds: new Set(), teamsReady: true,
+    selectedSessionId: null, readAt: { a: 1100 },
+    describeSession: () => ({ title: "", project: "" }), resolveBucket: () => "projects",
+  };
+  const hook = renderHook(useSidebarMessages, props);
+  t.after(() => hook.unmount());
+  const mark = (time) => hook.rerender({ ...props, getUnreadMarkTime: () => 0,
+    unreadSessionIds: new Set(["a"]), unreadMarks: new Map([["a", time]]) });
+  mark(1000);
+  assert.equal(hook.result.messages.length, 1);
+  mark(9000);
+  assert.deepEqual(hook.result.messages.map((m) => [m.kind, m.createdAt, m.read]),
+    [["unread", 9000, false], ["done", 1000, true]]);
+  assert.equal(hook.result.unreadCount, 1);
+});
+
 test("列表后到时，旧消息只补标子代理已读，归档后也不恢复红点", async (t) => {
   const { useSidebarMessages } = await jiti.import("./useSidebarMessages.ts");
   const props = {
     sessions: [], subagentSessionIds: new Set(), unreadSessionIds: new Set(["child", "main"]),
+    unreadMarks: new Map([["child", 1], ["main", 1]]),
     getUnreadMarkTime: () => 1, getServerNow: () => 2, awaitingInputSessionIds: new Set(),
     completedTransitions: null, teamMemberSessionIds: new Set(), leaderSessionIds: new Set(),
     teamsReady: true, selectedSessionId: null, readAt: {},

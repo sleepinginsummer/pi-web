@@ -57,7 +57,7 @@ gh workflow enable publish.yml --repo sleepinginsummer/pi-web
 
 从运行中的 pi-web 会话执行构建，可能继承 `TURBOPACK=auto`。发布脚本使用 `next build --webpack`，Next 会立即报 `Multiple bundler flags set`。只对构建子进程清除变量即可，不需要修改产品脚本或重启 dev。
 
-英文 e2e 则通过 `PI_WEB_E2E_ENGLISH_FIXTURE=1` 重建测试词典。该变量也不能带进正式发布构建。
+CI 和正式发布都使用中文构建。仅手动运行历史英文套件时才在独立测试目录设置 `PI_WEB_E2E_ENGLISH_FIXTURE=1`。
 
 ### 单个浏览器上下文不是完整隔离
 

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
@@ -20,6 +21,8 @@ export interface InterruptedRun {
   sessionFile: string;
   /** 这一轮开始的时间（ISO）。 */
   startedAt: string;
+  /** 旧记录缺少此字段，只与同时间的旧记录匹配。 */
+  runId?: string;
 }
 
 interface StoredRuns {
@@ -62,7 +65,8 @@ function isInterruptedRun(value: unknown): value is InterruptedRun {
   return typeof run.sessionId === "string"
     && typeof run.cwd === "string"
     && typeof run.sessionFile === "string"
-    && typeof run.startedAt === "string";
+    && typeof run.startedAt === "string"
+    && (run.runId === undefined || typeof run.runId === "string");
 }
 
 function load(storePath = getInterruptedRunsPath()): Map<string, InterruptedRun> {
@@ -109,22 +113,20 @@ function update(change: (next: Map<string, InterruptedRun>) => boolean, storePat
 }
 
 /**
- * 一轮真正开始时登记。**每次都换新的 `startedAt`**：它就是这个轮次的身份。
- *
- * 沿用旧记录的时间看似无害，但进程重启后磁盘上留着上一进程的旧轮次记录：用户手动打开这个
- * 会话、它自己也开了一轮，identity 没变，启动快照里那条旧候选就仍被当作「同一轮」而被认领掉
- * （随后因为正在运行被跳过），下一次重启这个正在跑的任务就再也恢复不了。
+ * 每次登记都生成独立轮次 ID。结算后旧时间不再保留，同毫秒重开或时钟回拨都可能复用时间。
+ * 保留原有时间排序和过期判断，启动时的旧快照不能认领后来登记的新轮次。
  */
 export function markSessionRunStarted(input: { sessionId: string; cwd: string; sessionFile: string }): void {
   if (!input.sessionFile) return;
   update((next) => {
-    // 同一毫秒内可能接管旧轮次。身份不能相同，否则旧快照收尾时会删掉新标记。
+    // 同一会话连续接管时，保持原有的时间顺序。
     const previous = Date.parse(next.get(input.sessionId)?.startedAt ?? "");
     const now = Date.now();
     next.set(input.sessionId, {
       sessionId: input.sessionId,
       cwd: input.cwd,
       sessionFile: input.sessionFile,
+      runId: randomUUID(),
       startedAt: new Date(previous >= now ? previous + 1 : now).toISOString(),
     });
     return true;
@@ -183,8 +185,11 @@ export function snapshotInterruptedRuns(options: {
   return readInterruptedRuns(storePath);
 }
 
+function sameInterruptedRun(current: InterruptedRun, snapshot: InterruptedRun): boolean {
+  return current.startedAt === snapshot.startedAt && current.runId === snapshot.runId;
+}
 /**
- * 消费快照里的那一条：只有文件里仍是同一轮（`startedAt` 没变）才删掉并返回。
+ * 仅认领仍与启动快照匹配的轮次。
  * 期间被结算过、或者同一会话已经开始了新的一轮，都返回 null 让调用方跳过——新记录归新轮次。
  */
 export function claimInterruptedRun(run: InterruptedRun, options: {
@@ -193,7 +198,7 @@ export function claimInterruptedRun(run: InterruptedRun, options: {
   let claimed: InterruptedRun | null = null;
   update((next) => {
     const current = next.get(run.sessionId);
-    if (!current || current.startedAt !== run.startedAt) return false;
+    if (!current || !sameInterruptedRun(current, run)) return false;
     next.delete(run.sessionId);
     claimed = current;
     return true;
@@ -202,7 +207,7 @@ export function claimInterruptedRun(run: InterruptedRun, options: {
 }
 
 /**
- * 只读核对：文件里仍是快照里的这一轮（`startedAt` 相同）才返回当前记录。
+ * 只读核对轮次身份，使用与最终认领相同的条件。
  *
  * 恢复会话要先打开 wrapper、等扩展初始化，这段异步等待可能很久；在此之前不能消费记录，
  * 否则初始化超时或此时进程再次退出，这条未跑完的轮次就永久丢了。
@@ -211,7 +216,7 @@ export function currentInterruptedRun(run: InterruptedRun, options: {
   storePath?: string;
 } = {}): InterruptedRun | null {
   const current = load(options.storePath ?? getInterruptedRunsPath()).get(run.sessionId);
-  return current && current.startedAt === run.startedAt ? current : null;
+  return current && sameInterruptedRun(current, run) ? current : null;
 }
 
 

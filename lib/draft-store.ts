@@ -1,6 +1,6 @@
 import type { UserMessage } from "./types";
 import { prependChatDraft } from "./queued-messages";
-import { prependSubmittedInput } from "./optimistic-input-submission";
+import { mergeDraftReferences, prependSubmittedInput } from "./optimistic-input-submission";
 import {
   MAX_ATTACHED_IMAGES,
   isBase64ImageWithinLimits,
@@ -132,13 +132,9 @@ const storeHolds = new Map<string, number>();
 let storeTimer: ReturnType<typeof setTimeout> | null = null;
 let flushListenersAdded = false;
 
-/** 新会话草稿按目录暂存在页面中，只有正式会话 ID 对应的草稿才跨刷新保存。 */
-function isStoredDraftKey(key: string): boolean {
-  return !key.startsWith(NEW_SESSION_PREFIX);
-}
-
+// freshDraftKey already identifies one composer per cwd, including after a reload.
 function readStoredDraft(key: string): ChatDraft | null {
-  if (seededKeys.has(key) || !isStoredDraftKey(key)) return null;
+  if (seededKeys.has(key)) return null;
   seededKeys.add(key);
   const storage = getBrowserStorage();
   if (!storage) return null;
@@ -174,6 +170,14 @@ function storedDraftKeys(storage: DraftStorage): string[] {
   return keys;
 }
 
+// 首次写入从存储中的最大时间继续计数，刷新前后同毫秒的写入也能按顺序淘汰。
+let lastStoredAt: number | undefined;
+function nextStoredAt(storage: DraftStorage): number {
+  lastStoredAt ??= storedDraftKeys(storage).reduce((latest, key) => Math.max(latest, storedDraftTime(storage, key)), 0);
+  lastStoredAt = Math.max(Date.now(), lastStoredAt + 1);
+  return lastStoredAt;
+}
+
 function evictOldStoredDrafts(storage: DraftStorage): void {
   const keys = storedDraftKeys(storage);
   if (keys.length <= MAX_STORED_DRAFTS) return;
@@ -193,7 +197,7 @@ function writeStoredDraft(storage: DraftStorage, key: string): void {
       return;
     }
     const added = storage.getItem(storageKey) === null;
-    storage.setItem(storageKey, JSON.stringify({ text, at: Date.now() }));
+    storage.setItem(storageKey, JSON.stringify({ text, at: nextStoredAt(storage) }));
     if (added) evictOldStoredDrafts(storage);
   } catch {
     // Full or refused storage: an older copy must not come back instead.
@@ -221,7 +225,9 @@ function flushWhenHidden(): void {
 }
 
 function scheduleStoredDraft(key: string): void {
-  if (!isStoredDraftKey(key) || storeHolds.has(key) || !getBrowserStorage()) return;
+  if (storeHolds.has(key) || !getBrowserStorage()) return;
+  // Within a batch, A → B → A must write B before A.
+  pendingStores.delete(key);
   pendingStores.add(key);
   if (!flushListenersAdded) {
     flushListenersAdded = true;
@@ -235,7 +241,6 @@ function scheduleStoredDraft(key: string): void {
 /** Written at once: a reload right after a send must not bring the text back. */
 function removeStoredDraft(key: string): void {
   pendingStores.delete(key);
-  if (!isStoredDraftKey(key)) return;
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -350,7 +355,10 @@ export function mergeRestoredSubmissionDraft(
   submittedImages: ChatDraftImage[] | undefined,
   currentText: string,
   currentImages: ChatDraftImage[],
+  submittedReferences?: SessionReferenceTarget[],
+  currentReferences?: SessionReferenceTarget[],
 ): ChatDraft {
+  const references = mergeDraftReferences(submittedReferences, currentReferences);
   const images = [...(submittedImages ?? []), ...currentImages]
     .filter(isBase64ImageWithinLimits)
     .slice(0, MAX_ATTACHED_IMAGES)
@@ -359,6 +367,7 @@ export function mergeRestoredSubmissionDraft(
   return {
     value: mergeRestoredSubmissionText(submittedText, currentText),
     images,
+    ...(references && { references }),
   };
 }
 
@@ -393,7 +402,10 @@ export function restoreDraftSubmission(
     images,
     current.value,
     current.images,
+    undefined,
+    current.references,
   );
+  if (current.textAttachment) restored.textAttachment = current.textAttachment;
   setDraft(key, restored);
   return restored;
 }
@@ -408,14 +420,17 @@ export function rekeyDraft(
   const storedPrevious = getDraft(previousKey);
   const previous = currentDraft && !isEmptyDraft(currentDraft)
     ? cloneDraft(currentDraft)
-    : (storedPrevious ?? (currentDraft ? cloneDraft(currentDraft) : null));
+    : storedPrevious;
   const next = getDraft(nextKey);
   clearDraft(previousKey);
   if (!previous) return next;
 
   const merged = next
-    ? mergeRestoredSubmissionDraft(next.value, next.images, previous.value, previous.images)
+    ? mergeRestoredSubmissionDraft(next.value, next.images, previous.value, previous.images, next.references, previous.references)
     : previous;
+  if (next?.textAttachment || previous.textAttachment) {
+    merged.textAttachment = [next?.textAttachment, previous.textAttachment].filter(Boolean).join("\n\n");
+  }
   setDraft(nextKey, merged);
   return cloneDraft(merged);
 }
@@ -427,7 +442,7 @@ export type DraftTransfer = (targetKey: string) => void;
  * 只有源记录仍是同一份时才删除；后写入的正文和附件必须留在源键。闭包只能提交一次。
  */
 export function captureDraftTransfer(sourceKey: string): DraftTransfer | null {
-  const source = drafts.get(sourceKey);
+  const source = drafts.get(sourceKey) ?? readStoredDraft(sourceKey);
   if (!source) return null;
   const captured = cloneDraft(source);
   let committed = false;
@@ -437,6 +452,7 @@ export function captureDraftTransfer(sourceKey: string): DraftTransfer | null {
     const current = getDraft(targetKey) ?? { value: "", images: [] };
     setDraft(targetKey, {
       ...prependChatDraft(captured, current),
+      references: mergeDraftReferences(captured.references, current.references),
       textAttachment: [captured.textAttachment, current.textAttachment].filter(Boolean).join("\n\n") || undefined,
     });
     if (drafts.get(sourceKey) === source) clearDraft(sourceKey);

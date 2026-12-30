@@ -29,6 +29,10 @@ test("a small HTML preview gets the storage polyfill injected", async () => {
   assert.equal(response.status, 200);
   const body = await response.text();
   assert.match(body, /data-pi-web-polyfill="storage"/);
+  assert.match(body, /data-pi-web-polyfill="pick"/);
+  assert.match(body, /<body data-pi-l="1">ok/);
+  assert.match(response.headers.get("content-security-policy"), /sandbox allow-scripts/);
+  assert.doesNotMatch(response.headers.get("content-security-policy"), /allow-same-origin/);
   assert.equal(Number(response.headers.get("content-length")), Buffer.byteLength(body));
 });
 

@@ -5,7 +5,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { writePrivateFileAtomic } from "./atomic-file";
 import { projectTreeForResponse } from "./project-tree";
 import { countTurnsBefore, turnAnchorShape } from "./session-turns";
-import { createPageWalker } from "./session-page-budget";
+import { historyBranchMap, historyPageStart, historyTail, historyWindowAround } from "./session-page-budget";
 import { getTurnAnchors, type TurnAnchorMessage } from "./message-display";
 import { hasOutlineFinalAnswer } from "./outline-final-answer";
 import type { SessionContext, SessionEntry, SessionTreeNode } from "./types";
@@ -19,6 +19,8 @@ import {
   type SessionUsageSummary,
 } from "./session-stats";
 import { SIDE_META_TYPE } from "./side-session";
+import { collectTranscriptNotices, filterTranscriptNotices, projectNoticeFields, readNoticeSettings, withSessionPrices, type NoticeFields } from "./transcript-notices-server";
+import { NOTICE_SETTING_KEYS, type TranscriptNotice } from "./transcript-notices";
 
 interface IndexedRecord {
   id: string;
@@ -38,6 +40,7 @@ interface IndexedRecord {
   /** assistant 回答的真实输出 token 与 pi 记录的生成耗时（1.1 起），按分支算平均吐字速度用。 */
   outputTokens?: number;
   generationMs?: number;
+  notice?: NoticeFields;
 }
 
 interface FileIdentity {
@@ -52,7 +55,8 @@ interface PersistedSessionContentIndex {
   // 5：新增会话用量统计、side 边界和摘要元数据，旧索引需重建。
   //    观察员开关字段已随该功能下线不再写入，旧索引里残留的字段读取时忽略。
   // 6：记录里带上回答的输出量与生成耗时（按分支算平均吐字速度），旧索引需重建。
-  format: 6;
+  // 7：追加时投影提示所需的用量、诊断摘要和可见性。旧索引首次按需重建。
+  format: 7;
   filePath: string;
   identity: FileIdentity;
   indexedBytes: number;
@@ -89,7 +93,7 @@ declare global {
  * 会把几百万条记录留在内存里。32 份足够覆盖最近浏览的几个项目，兼顾内存占用。
  */
 const MAX_CACHED_INDEXES = 32;
-/** 内存索引总记录数上限（约 30MB 堆占用），防止多个超大会话叠加撑爆内存。 */
+/** 索引按记录总数限制，防止多个超大会话叠加。单条占用取决于提示和预览字段。 */
 export const MAX_CACHED_INDEX_RECORDS = 100_000;
 const ORPHAN_GC_INTERVAL_MS = 30 * 60 * 1000;
 let lastOrphanGcAt = 0;
@@ -178,7 +182,7 @@ function loadPersisted(filePath: string): PersistedSessionContentIndex | null {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as PersistedSessionContentIndex;
     if (
-      parsed.format !== 6
+      parsed.format !== 7
       || parsed.filePath !== filePath
       || !isRecord(parsed.identity)
       || !Number.isSafeInteger(parsed.indexedBytes)
@@ -248,6 +252,7 @@ function toIndexedRecord(entry: Record<string, unknown>, offset: number, length:
     type: entry.type,
     offset,
     length,
+    notice: projectNoticeFields(entry as unknown as SessionEntry),
     ...(turn ? { turn } : {}),
     ...previewOf(entry),
     ...(entry.type === "thinking_level_change" && typeof entry.thinkingLevel === "string" ? { thinkingLevel: entry.thinkingLevel } : {}),
@@ -361,7 +366,7 @@ function buildProjectedTree(records: IndexedRecord[]): SessionTreeNode[] {
 
 function blankIndex(filePath: string, identity: FileIdentity): PersistedSessionContentIndex {
   return {
-    format: 6,
+    format: 7,
     filePath,
     identity,
     indexedBytes: 0,
@@ -438,7 +443,7 @@ async function* serializeIndex(index: PersistedSessionContentIndex): AsyncGenera
 async function buildOrUpdateIndex(filePath: string, attempt = 1, isCurrent: () => boolean = () => true): Promise<PersistedSessionContentIndex> {
   const current = fileIdentity(filePath);
   const memory = indexes().get(filePath);
-  const persisted = (memory?.format === 6 ? memory : null) ?? loadPersisted(filePath);
+  const persisted = (memory?.format === 7 ? memory : null) ?? loadPersisted(filePath);
   if (persisted && persisted.identity.size === current.size && persisted.identity.mtimeNs === current.mtimeNs && persisted.identity.ctimeNs === current.ctimeNs) {
     rememberIndex(filePath, persisted);
     return persisted;
@@ -478,6 +483,43 @@ async function buildOrUpdateIndex(filePath: string, attempt = 1, isCurrent: () =
   rememberIndex(filePath, index);
   scheduleOrphanIndexGc();
   return index;
+}
+
+// 已发布的索引不可变，追加、重写或淘汰后自然失效。每份索引只记一个分支，
+// 防止频繁切换叶子让缓存无限增长。异常父链的断点也随叶子重新计算。
+interface IndexedBranchView {
+  leafId: string | null;
+  byId: ReadonlyMap<string, IndexedRecord>;
+  notices?: Map<string, TranscriptNotice[]>;
+  throughput?: SessionThroughput | null;
+  settings?: ReturnType<typeof resolveBranchSettings>;
+  shadowMindEnabled?: boolean;
+  lastTurnCount?: { first: string; last: string; count: number };
+}
+
+const branchViews = new WeakMap<PersistedSessionContentIndex, IndexedBranchView>();
+
+function indexedBranch(index: PersistedSessionContentIndex, leafId: string | null) {
+  const hit = branchViews.get(index);
+  if (hit && hit.leafId === leafId) return hit;
+  const byId = historyBranchMap(index.records, leafId);
+  const view: IndexedBranchView = { leafId, byId };
+  branchViews.set(index, view);
+  return view;
+}
+
+export function readIndexedTranscriptNotices(index: PersistedSessionContentIndex, cwd: string, leafId: string | null) {
+  if (!cwd) return undefined;
+  const settings = readNoticeSettings(cwd);
+  if (!NOTICE_SETTING_KEYS.some(key => settings[key])) return undefined;
+  const branch = indexedBranch(index, leafId);
+  if (!branch.notices) {
+    // 价格和未命中比较依赖全文件顺序，预热消息依赖分支。不能只对当前页扫描。
+    const rows = index.records.map(({ id, parentId, type, notice }) => ({ id, parentId, type, ...notice }));
+    branch.notices = collectTranscriptNotices(rows, withSessionPrices(rows), { leafId });
+  }
+  // 设置可能独立于会话文件发生变化。
+  return filterTranscriptNotices(branch.notices, settings);
 }
 
 export async function getSessionContentIndex(filePath: string): Promise<PersistedSessionContentIndex> {
@@ -539,6 +581,8 @@ export async function readIndexedSessionEntry(filePath: string, entryId: string)
 }
 
 export interface IndexedContextPage {
+  targetMissing?: boolean;
+  newerEntryId?: string;
   entries: SessionEntry[];
   leafId: string | null;
   /** 某条记录之上的轮次数，按索引中的完整祖先链计算。 */
@@ -579,47 +623,52 @@ function branchThroughput(
 
 export async function readIndexedContextPage(
   filePath: string,
-  options: { leafId?: string; before?: string; tail: number },
+  options: { leafId?: string; before?: string; tail: number; through?: string },
   preloadedIndex?: PersistedSessionContentIndex,
 ): Promise<IndexedContextPage> {
   const index = preloadedIndex ?? await getSessionContentIndex(filePath);
-  const byId = new Map(index.records.map((record) => [record.id, record]));
   const activeLeafId = options.leafId ?? index.leafId;
-  let current = byId.get(options.before ?? activeLeafId ?? "");
-  if (options.before) current = current?.parentId ? byId.get(current.parentId) : undefined;
-  const selected: IndexedRecord[] = [];
-  // 与内存路径共用同一份页预算：尾部连续的非消息记录不占 tail，按条数一刀切会
-  // 让首屏一条消息都没有。索引里有每条记录的字节长度，顺带限制单页读取量。
-  const walker = createPageWalker(options.tail);
-  // 环检测：分页本身有上限，但父链成环时会把同一条记录反复算进页面。
-  const visited = new Set<string>();
-  while (current && !visited.has(current.id)) {
-    visited.add(current.id);
-    selected.push(current);
-    // 索引中只需读取元信息即可按可见消息分页，不用解析全部历史内容。
-    const countsAsVisible = current.type === "compaction"
-      || current.previewRole === "user"
-      || current.previewRole === "assistant";
-    if (walker.accept(countsAsVisible, current.length)) break;
-    current = current.parentId ? byId.get(current.parentId) : undefined;
-  }
-  const settings = resolveBranchSettings(byId, options.before ?? activeLeafId ?? null);
-  selected.reverse();
+  const branch = indexedBranch(index, activeLeafId);
+  const { byId } = branch;
+  const current = historyPageStart(byId, activeLeafId, options.before);
+  const visible = (record: IndexedRecord) => record.type === "compaction" || record.previewRole === "user" || record.previewRole === "assistant";
+  const window = options.through
+    ? historyWindowAround(byId, current?.id ?? null, options.through, options.tail, visible, (record) => record.length)
+    : undefined;
+  const selected = options.through ? window?.entries ?? []
+    : historyTail(byId, current, options.tail, visible, (record) => record.length);
+  // 翻页设置以游标所在位置为准。尾页、统计和定位共用当前叶子的结果。
+  const settings = options.before && current
+    ? resolveBranchSettings(byId, options.before)
+    : (branch.settings ??= resolveBranchSettings(byId, activeLeafId));
+  if (branch.throughput === undefined) branch.throughput = branchThroughput(byId, activeLeafId) ?? null;
+  branch.shadowMindEnabled ??= index.records.findLast((record) => typeof record.shadowMindEnabled === "boolean")?.shadowMindEnabled ?? false;
+  const entries = selected.length ? readRecords(filePath, selected) : [];
+  // 回边只在本次索引视图中断开，投影和 hasMore 也要使用同一条边。
+  if (entries.length && selected[0].parentId === null) entries[0].parentId = null;
   return {
-    entries: readRecords(filePath, selected),
+    ...(window === null ? { targetMissing: true } : {}),
+    ...(window?.newerEntryId ? { newerEntryId: window.newerEntryId } : {}),
+    entries,
     leafId: activeLeafId,
-    throughput: branchThroughput(byId, activeLeafId),
+    throughput: branch.throughput ? { ...branch.throughput } : undefined,
     // 页内只有当前页的记录，向上数轮次必须走索引里的全部祖先（#791）。
     turnsBefore: (entryId: string) => {
       const oldest = selected.findIndex((record) => record.id === entryId);
       const record = byId.get(entryId);
       if (!record) return 0;
       const page = oldest < 0 ? [record] : selected.slice(oldest);
-      return countTurnsBefore(byId, page, (entry) => entry.turn ?? null);
+      // 固定叶子和首尾 ID 唯一确定这一段。末条不同会影响跨页扩展消息的轮次判断。
+      const last = page.at(-1)!.id;
+      const cached = branch.lastTurnCount;
+      if (cached?.first === entryId && cached.last === last) return cached.count;
+      const count = countTurnsBefore(byId, page, (entry) => entry.turn ?? null);
+      branch.lastTurnCount = { first: entryId, last, count };
+      return count;
     },
-    settings,
+    settings: { ...settings },
     // 与 wrapper 的 getEntries() 一致：开关属于整个会话，不随分支或分页回退。
-    shadowMindEnabled: index.records.findLast((record) => typeof record.shadowMindEnabled === "boolean")?.shadowMindEnabled ?? false,
+    shadowMindEnabled: branch.shadowMindEnabled,
     totalActiveMs: index.totalActiveMs,
     stats: { ...index.ownStats, tokens: { ...index.ownStats.tokens } },
     version: index.version,
@@ -670,14 +719,14 @@ export async function readIndexedSessionUsageSummary(
   leafId?: string | null,
 ): Promise<SessionUsageSummary> {
   const index = await getSessionContentIndex(filePath);
-  const byId = new Map(index.records.map((record) => [record.id, record]));
   const activeLeafId = leafId === undefined ? index.leafId : leafId;
+  const branch = indexedBranch(index, activeLeafId);
   return {
     tokens: { ...index.ownStats.tokens },
     cost: index.ownStats.cost,
     toolCalls: index.ownStats.toolCalls,
     totalActiveMs: index.ownTotalActiveMs,
-    ...resolveBranchSettings(byId, activeLeafId),
+    ...(branch.settings ??= resolveBranchSettings(branch.byId, activeLeafId)),
   };
 }
 
@@ -690,6 +739,7 @@ export async function readIndexedSessionUsageSummary(
 const SKIPPED_INFO_CUSTOM_TYPES = new Set(["shadow-mind-event", "pi-web:session-observer"]);
 
 export interface IndexedSessionFullView {
+  notices: (cwd: string) => Map<string, TranscriptNotice[]> | undefined;
   leafId: string | null;
   tree: SessionTreeNode[];
   entries: SessionEntry[];
@@ -712,7 +762,7 @@ export async function readIndexedSessionFullView(
   options: { tail: number },
 ): Promise<IndexedSessionFullView> {
   const index = await getSessionContentIndex(filePath);
-  const page = await readIndexedContextPage(filePath, { tail: options.tail });
+  const page = await readIndexedContextPage(filePath, { tail: options.tail }, index);
   const metaRecords = index.records.filter(
     (record) => record.type === "custom" && record.customType !== undefined && !SKIPPED_INFO_CUSTOM_TYPES.has(record.customType),
   );
@@ -731,6 +781,7 @@ export async function readIndexedSessionFullView(
     metaEntries,
     version: index.version,
     turnsBefore: page.turnsBefore,
+    notices: (cwd) => readIndexedTranscriptNotices(index, cwd, index.leafId),
   };
 }
 
@@ -847,8 +898,8 @@ export async function readIndexedBranchOutlineRecords(
   leafId?: string,
 ): Promise<IndexedBranchOutlineSlice> {
   const index = await getSessionContentIndex(filePath);
-  const byId = new Map(index.records.map((record) => [record.id, record]));
   const activeLeafId = leafId ?? index.leafId;
+  const { byId } = indexedBranch(index, activeLeafId);
   const branch: IndexedRecord[] = [];
   let cursor = byId.get(activeLeafId ?? "");
   // 环检测：走不到头就不会卡死（文件损坏时最多走一圈）。

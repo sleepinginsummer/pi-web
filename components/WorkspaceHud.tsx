@@ -1,7 +1,7 @@
 "use client";
 
 import React, { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { CountBadge } from "./DevServersShelf";
+import { CountBadge } from "./WorkspaceCountBadge";
 import { getFileName, getRelativeFilePath } from "@/lib/file-paths";
 import { stripAnsi } from "@/lib/ansi";
 import { isDevServerActive, useDevServers } from "@/hooks/useDevServers";
@@ -80,6 +80,8 @@ export interface WorkspaceHudProps {
   onHideArtifact: (artifactId: string) => void;
   onDeleteArtifactFile: (artifact: SessionArtifact) => Promise<{ ok: boolean; trashed?: boolean; error?: string }>;
   onRefreshArtifacts?: () => void;
+  autoPoll?: boolean;
+  onWorkspaceIntent?: () => void;
   onOpenServerPreview?: (serverId: string, label: string) => void;
   onOpenSubagent?: (sessionId: string, label: string) => void;
   /** 由 ChatWindow 提升的共享轮询状态，避免与左下角 DevServersShelf 重复轮询同一批接口。 */
@@ -140,6 +142,8 @@ export const WorkspaceHud = memo(function WorkspaceHud({
   onHideArtifact,
   onDeleteArtifactFile,
   onRefreshArtifacts,
+  autoPoll = true,
+  onWorkspaceIntent,
   onOpenServerPreview,
   onOpenSubagent,
   sharedDevServers,
@@ -620,7 +624,7 @@ export const WorkspaceHud = memo(function WorkspaceHud({
 
   return (
     <>
-      <div ref={hudRef} className={isMobile ? "workspace-hud-toolbar" : `workspace-hud-anchor${isExpandedCard ? " is-expanded" : ""}`}>
+      <div ref={hudRef} onPointerDownCapture={onWorkspaceIntent} onFocusCapture={onWorkspaceIntent} onClickCapture={onWorkspaceIntent} className={isMobile ? "workspace-hud-toolbar" : `workspace-hud-anchor${isExpandedCard ? " is-expanded" : ""}`}>
         {isMobile && sessionTitle ? (
           <div className="workspace-hud-toolbar-titled">
             <button
@@ -1176,7 +1180,7 @@ export const WorkspaceHud = memo(function WorkspaceHud({
                 )}
               </div>}
 
-              <WorkspaceMcpSection key={sessionId ?? "new"} sessionId={sessionId} />
+              <WorkspaceMcpSection key={sessionId ?? "new"} sessionId={sessionId} autoPoll={autoPoll} />
               {/* ⑥ Todo 列表 */}
               {hasTodos && <div className="workspace-hud-section">
                 <button type="button" className="workspace-hud-sec-header" onClick={() => toggleSection("todos")}>

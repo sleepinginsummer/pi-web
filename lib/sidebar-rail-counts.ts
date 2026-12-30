@@ -47,6 +47,7 @@ export function buildRailCounts(input: RailCountInput): SidebarRailCounts {
   const unreadSessions = new Set(unreadMessages.map((message) => message.sessionId));
   for (const sessionId of unreadSessions) counts[resolveSessionBucket(sessionId, input)].unread += 1;
 
+  counts.messages.ask = input.awaitingInputSessionIds.size;
   for (const sessionId of input.awaitingInputSessionIds) counts[resolveSessionBucket(sessionId, input)].ask += 1;
   for (const sessionId of input.runningSessionIds) counts[resolveSessionBucket(sessionId, input)].running = true;
 
@@ -63,13 +64,13 @@ export function unreadSessionsForView(input: {
   view: "messages" | SessionBucket;
   bucketOf: (sessionId: string) => SessionBucket;
 }): string[] {
-  const result: string[] = [];
+  const result = new Set<string>();
   for (const sessionId of input.sessionIds) {
     if (!input.unreadSessionIds.has(sessionId)) continue;
     if (input.view !== "messages" && input.bucketOf(sessionId) !== input.view) continue;
-    result.push(sessionId);
+    result.add(sessionId);
   }
-  return result;
+  return [...result];
 }
 
 /** 循环取下一个：游标为空或已不在列表里时从第一个开始。 */

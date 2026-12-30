@@ -290,10 +290,16 @@ export function useFileWatch({
       setWatching(false);
       if (es.readyState === STREAM_CLOSED) reopen();
     };
+    const reconnect = () => {
+      watchFailuresRef.current = 0;
+      setWatchAttempt((attempt) => attempt + 1);
+    };
+    window.addEventListener("online", reconnect);
     es.addEventListener("error", markDisconnected);
     es.onerror = markDisconnected;
 
     return () => {
+      window.removeEventListener("online", reconnect);
       clearTimeout(staleTimer);
       clearTimeout(retryTimer);
       syncRequestRef.current += 1;

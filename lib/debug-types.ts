@@ -210,7 +210,7 @@ export interface DebugServerGlobal {
   fileWatches: number;
   terminals: {
     count: number;
-    /** Open terminal event streams. */
+    /** Per-PTY subscriptions. A page can carry several on one terminal event stream. */
     listeners: number;
     /** Shells with no stream, killed at their cleanup time unless one reattaches. */
     detached: number;

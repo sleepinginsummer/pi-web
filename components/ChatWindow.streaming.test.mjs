@@ -16,6 +16,7 @@ const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "http:
 Object.defineProperties(globalThis, {
   window: { configurable: true, value: dom.window }, document: { configurable: true, value: dom.window.document },
   navigator: { configurable: true, value: dom.window.navigator }, HTMLElement: { configurable: true, value: dom.window.HTMLElement },
+  KeyboardEvent: { configurable: true, value: dom.window.KeyboardEvent },
   Element: { configurable: true, value: dom.window.Element }, Node: { configurable: true, value: dom.window.Node },
   getComputedStyle: { configurable: true, value: dom.window.getComputedStyle.bind(dom.window) },
   CSS: { configurable: true, value: { supports: () => false } },
@@ -32,12 +33,15 @@ window.HTMLElement.prototype.scrollTo = function ({ top }) { this.scrollTop = to
 const originalFetch = globalThis.fetch;
 let completeMountResponses;
 const mountResponses = new Promise((resolve) => { completeMountResponses = resolve; });
-globalThis.fetch = async (url) => {
-  await mountResponses;
+function mountResponse(url) {
   const data = String(url).includes("/api/thinking-level-preferences")
     ? { thinkingLevel: "medium" }
     : { models: { "fixture:fixture": "Fixture" }, modelList: [{ provider: "fixture", id: "fixture", name: "Fixture", fastAvailable: false }], defaultModel: { provider: "fixture", modelId: "fixture" }, defaultThinkingLevel: "medium", thinkingLevels: { "fixture:fixture": ["off", "low", "medium", "high"] }, thinkingLevelMaps: {}, thinkingLevelPins: {}, modelScopeWarnings: [], providers: [], commands: [] };
   return new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json" } });
+}
+globalThis.fetch = async (url) => {
+  await mountResponses;
+  return mountResponse(url);
 };
 const { render, cleanup } = await import("@testing-library/react");
 const actual = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
@@ -71,9 +75,66 @@ const { ChatWindow } = instrumented.evalModule(source, { filename: new URL("./Ch
 afterEach(() => { cleanup(); mock.timers.reset(); frames.clear(); });
 after(async () => { cleanup(); globalThis.fetch = originalFetch; delete globalThis.__streamRenderProbe; dom.window.close(); await rm(fixtures, { recursive: true, force: true }); });
 
+test("新会话先提交输入框，工作区交互可抢在空闲任务前启动查询", async (t) => {
+  const requests = [];
+  const original = globalThis.fetch;
+  const previous = Object.getOwnPropertyDescriptor(document, "visibilityState");
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  window.requestAnimationFrame = globalThis.requestAnimationFrame;
+  window.cancelAnimationFrame = globalThis.cancelAnimationFrame;
+  t.after(() => {
+    if (previous) Object.defineProperty(document, "visibilityState", previous);
+    else delete document.visibilityState;
+    delete window.requestAnimationFrame;
+    delete window.cancelAnimationFrame;
+    globalThis.fetch = original;
+  });
+  const workspace = ["/api/git/branches", "/api/git/status", "/api/servers", "/api/scheduled-tasks", "/api/background-commands"];
+  globalThis.fetch = async (url) => {
+    const endpoint = String(url).split("?")[0];
+    requests.push(endpoint);
+    if (workspace.includes(endpoint)) return Response.json({ servers: [], errors: [], commands: [], tasks: [], files: [], branches: [] });
+    if (endpoint === "/api/models" || endpoint === "/api/thinking-level-preferences") return mountResponse(url);
+    return Response.json({});
+  };
+  const view = renderChatWindow({ newSessionCwd: "/workspace-intent" });
+  await act(async () => { await globalThis.__streamRenderProbe.mountLoad; });
+  assert.ok(view.container.querySelector("textarea"));
+  assert.equal(requests.filter(url => url === "/api/models").length, 1);
+  assert.deepEqual(requests.filter(url => workspace.includes(url) || url === "/api/app-update"), []);
+  t.diagnostic(`ChatWindow before idle: ${requests.join(", ")}`);
+  await act(async () => {
+    view.container.querySelector(".composer-context-pill button").dispatchEvent(new window.Event("pointerdown", { bubbles: true }));
+  });
+  assert.deepEqual(requests.filter(url => workspace.includes(url)).sort(), workspace.sort());
+});
+
+test("已有会话正文未返回时立即续租，工作区自动请求仍等待首屏", async (t) => {
+  const original = globalThis.fetch;
+  const requests = [];
+  const context = Promise.withResolvers();
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).split("?")[0];
+    requests.push(`${init?.method ?? "GET"} ${path}`);
+    if (path.endsWith("/context")) return context.promise;
+    if (path.endsWith("/lease")) return Response.json({ success: true, running: false });
+    if (path === "/api/models") return mountResponse(url);
+    return Response.json({ alive: false });
+  };
+  t.after(() => { globalThis.fetch = original; });
+  const view = renderChatWindow({ session: { id: "lease-test", cwd: "/lease-test", firstMessage: "hello" }, newSessionCwd: null });
+  await act(async () => {});
+  assert.ok(requests.includes("GET /api/sessions/lease-test/context"));
+  assert.ok(requests.includes("POST /api/agent/lease-test/lease"));
+  assert.equal(requests.some(path => /\/api\/(git|servers|scheduled-tasks|background-commands)\b|\/artifacts$/.test(path)), false);
+  t.diagnostic(`ChatWindow loading: ${requests.join(", ")}`);
+  view.unmount();
+  context.resolve(Response.json({}, { status: 503 }));
+});
+
 const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }], provider: "fixture", model: "fixture", timestamp: 1 });
 
-function renderChatWindow() {
+function renderChatWindow(props = {}) {
   return render(React.createElement(I18nProvider, null, React.createElement(ChatWindow, {
     session: null,
     navigationKey: 1,
@@ -83,6 +144,7 @@ function renderChatWindow() {
     onPendingNewSessionEvent() {},
     isNavigationActive: () => true,
     notificationController: { notificationEnabled: false, notifySession() {} },
+    ...props,
   })));
 }
 
@@ -204,6 +266,31 @@ test("运行中照常逐段折叠：过程行还在，最后一段在行下露�
   assert.match(view.container.textContent, /Earlier completed thought/);
 });
 
+test("Q 将聊天区选中的文字一次性传给主输入框", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const chatInputRef = React.createRef();
+  const view = renderChatWindow({ quoteSelectionEnabled: true, chatInputRef });
+  const probe = globalThis.__streamRenderProbe;
+  await act(async () => {
+    completeMountResponses();
+    await probe.mountLoad;
+    probe.result.setMessages([{ role: "user", content: [{ type: "text", text: "Quote this" }], timestamp: 1 }]);
+  });
+  const text = view.getByText("Quote this");
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  range.getBoundingClientRect = () => ({ bottom: 120, left: 40, width: 80 });
+  window.getSelection().removeAllRanges();
+  window.getSelection().addRange(range);
+  await act(async () => { text.dispatchEvent(new window.Event("pointerup", { bubbles: true })); });
+  const quotes = [];
+  chatInputRef.current.insertQuote = (quote) => quotes.push(quote);
+  await act(async () => { document.dispatchEvent(new window.KeyboardEvent("keydown", { key: "q", bubbles: true })); });
+  assert.deepEqual(quotes, ["> Quote this\n\n"]);
+  assert.equal(document.querySelector('[aria-keyshortcuts="Q"]'), null);
+  window.getSelection().removeAllRanges();
+});
+
 test("执行 ! 时侧聊分隔线留在原位且不占过程预览名额", { timeout: 10_000 }, async () => {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const view = renderChatWindow();
@@ -241,7 +328,15 @@ test("执行 ! 时侧聊分隔线留在原位且不占过程预览名额", { tim
       })),
     ]);
   });
-  assert.match(view.container.textContent, /Inherited answer.*侧聊从这里开始.*echo first.*echo second.*echo third/s);
+  assert.doesNotMatch(view.container.textContent, /Inherited answer|Original prompt/);
+  assert.match(view.container.textContent, /显示主会话历史.*echo first.*echo second.*echo third/s);
+  const toggle = () => view.getByRole("separator").querySelector("button");
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  await act(async () => { toggle().click(); });
+  assert.equal(toggle().getAttribute("aria-expanded"), "true");
+  assert.match(view.container.textContent, /Inherited answer.*收起主会话历史.*echo first.*echo second.*echo third/s);
+  await act(async () => { toggle().click(); });
+  assert.doesNotMatch(view.container.textContent, /Inherited answer|Original prompt/);
   assert.doesNotMatch(view.container.textContent, /较早的.*条处理记录|隐藏的扩展消息/);
 });
 

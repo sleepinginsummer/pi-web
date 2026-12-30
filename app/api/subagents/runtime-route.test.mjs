@@ -8,6 +8,7 @@ const jiti = createJiti(import.meta.url, {
   moduleCache: false,
 });
 const { GET, POST } = await jiti.import("./[id]/route.ts");
+const { POST: progress } = await jiti.import("./progress/route.ts");
 
 const id = "subagent-route-test";
 const context = { params: Promise.resolve({ id }) };
@@ -65,6 +66,54 @@ function installRunningSubagent(t) {
     stop() { running = false; },
   };
 }
+
+test("progress polls read only new run entries and never send thinking, arguments or result bodies", async (t) => {
+  installRunningSubagent(t);
+  const entries = [{ id: "old", type: "message", message: { role: "assistant", content: "earlier run" } }];
+  let reads = 0, scans = 0;
+  const manager = {
+    getLeafId: () => entries.at(-1).id,
+    getEntryCount: () => entries.length,
+    getEntry(key) { reads++; return entries.find((entry) => entry.id === key); },
+    getEntries() { scans++; return entries; },
+  };
+  const run = { status: "running", parentSessionId: "parent" };
+  globalThis.__piSubagentRuns.set(id, { run, progress: { manager, from: 1, initialLeaf: "old" } });
+  const active = [{ toolName: "bash", args: { command: "private" } }];
+  globalThis.__piSessions.get(id).getActiveTools = () => active;
+  const load = async (parent = "parent") => {
+    const response = await progress(request([[id, parent], ["gone", parent]]));
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return (await response.json()).progress;
+  };
+  assert.deepEqual(await load("another"), {});
+  assert.deepEqual(await load(), { [id]: { text: "", tools: ["bash"], calls: 1 } });
+  entries.push({ id: "new", parentId: "old", type: "message", message: { role: "assistant", content: [
+    { type: "thinking", thinking: "private" }, { type: "text", text: "Inspecting\nchanges" },
+  ] } });
+  assert.deepEqual(await load(), { [id]: { text: "Inspecting changes", tools: ["bash"], calls: 1 } });
+  active.length = 0;
+  entries.push({ id: "result", parentId: "new", type: "message", message: { role: "toolResult", toolName: "bash", content: "private" } });
+  await load();
+  assert.deepEqual(await load(), { [id]: { text: "Inspecting changes", tools: ["bash"], calls: 1 } });
+  assert.equal(reads, 2);
+  assert.equal(scans, 0);
+  entries.push({ id: "edit", parentId: "result", type: "context_edit", targetId: "new", replacement: { content: "Revised" } });
+  assert.equal((await load())[id].text, "Revised");
+  assert.equal((await load())[id].calls, 1);
+  assert.equal(scans, 1);
+  manager.getLeafId = () => "old";
+  assert.deepEqual(await load(), { [id]: { text: "", tools: [], calls: 0 } });
+  assert.equal(scans, 2);
+  manager.getLeafId = () => "new";
+  assert.deepEqual(await load(), { [id]: { text: "Inspecting changes", tools: [], calls: 0 } });
+  assert.equal(scans, 3);
+  assert.equal((await load())[id].calls, 0);
+  assert.equal(scans, 3, "stable leaf requires no further scan");
+  run.status = "completed";
+  assert.deepEqual(await load(), {});
+  assert.equal((await progress(request([[id]]))).status, 400);
+});
 
 test("subagent route reads live state and accepts steer and abort actions", async (t) => {
   const state = installRunningSubagent(t);

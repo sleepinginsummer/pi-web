@@ -45,7 +45,8 @@ import {
   type SessionReferenceTarget,
 } from "@/lib/session-reference-target";
 import { formatShortRelativeTime } from "@/lib/i18n/format";
-import { getMarkdownListContinuation } from "@/lib/markdown-list-continuation";
+import { getMarkdownListContinuation, getMarkdownListIndentEdit } from "@/lib/markdown-list-continuation";
+import { isInterruptKey } from "@/lib/interrupt-key";
 import { quoteSeparator } from "@/lib/quoted-selection";
 import { isBareMcpCommand, isBuiltinMcpCommand } from "@/lib/mcp-command";
 import { DismissButton } from "./DismissButton";
@@ -90,6 +91,7 @@ interface Props {
   onSend: (message: string, images?: AttachedImage[], fromStash?: boolean) => boolean | void | Promise<boolean | void>;
   sendError?: string | null;
   onAbort: () => void;
+  onScrollTranscript?: (direction: "up" | "down") => void;
   onQueuedSubmit?: (message: string, mode: "steer" | "followUp", images?: AttachedImage[], fromStash?: boolean) => Promise<boolean>;
   /** Sends the draft to a new side chat instead of the running agent. */
   onSideChat?: (message: string) => void;
@@ -882,7 +884,7 @@ const PathMentionPalette = memo(function PathMentionPalette({
 });
 
 export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatInput({
-  onSend, sendError, onAbort, onSideChat, onQueuedSubmit, isStreaming, creationSettingsLocked = false, extensionsInitializing = false, modelState, modelActions, missingCwd, onForkMissingCwd, allModelList, onLoadAllModels,
+  onSend, sendError, onAbort, onScrollTranscript, onSideChat, onQueuedSubmit, isStreaming, creationSettingsLocked = false, extensionsInitializing = false, modelState, modelActions, missingCwd, onForkMissingCwd, allModelList, onLoadAllModels,
   contextUsage, sessionStats, onCompact, onAbortCompaction, isCompacting, compactError, onDismissCompactError, compactResult, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending, onToolPresetChange, onRefreshTools,
   retryInfo, queuedMessages, inputHistory = [], onRecallQueue,
   slashCommands, slashCommandsLoading, onLoadSlashCommands, onGetArgumentCompletions,
@@ -1222,10 +1224,15 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         value: valueRef.current,
         images: attachedImagesRef.current.map(imageToDraftImage),
         textAttachment: textAttachmentRef.current ?? undefined,
+        references: attachedReferencesRef.current,
       };
       const moved = rekeyStoredDraft(previousKey, nextKey, currentDraft) ?? { value: "", images: [] };
       draftKeyRef.current = nextKey;
       const movedImages = draftImagesToAttachedImages(moved.images);
+      attachedReferencesRef.current = moved.references ?? [];
+      setAttachedReferences(attachedReferencesRef.current);
+      textAttachmentRef.current = moved.textAttachment ?? null;
+      setTextAttachment(textAttachmentRef.current);
       valueRef.current = moved.value;
       setValue(moved.value);
       setAttachedImages((current) => {
@@ -1297,6 +1304,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         value: textareaRef.current?.value ?? valueRef.current,
         images: attachedImagesRef.current.map(imageToDraftImage),
         textAttachment: textAttachmentRef.current ?? undefined,
+        references: attachedReferencesRef.current,
       });
       // 旧 render 的写回 effect 和 key-change effect 都不再拥有这个键。
       draftKeyRef.current = undefined;
@@ -1628,15 +1636,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     if (!ta) return;
     // Shift+Enter on desktop, Enter on mobile keyboards: every newline the
     // textarea inserts arrives here, while IME confirmations and sends do not.
+    // The new item and the numbers it shifts further down are one undoable edit.
     const continueList = (event: InputEvent) => {
-      if (event.inputType !== "insertLineBreak" || event.isComposing) return;
-      const edit = getMarkdownListContinuation(ta.value, ta.selectionStart, ta.selectionEnd);
+      if (event.inputType !== "insertLineBreak" || !event.cancelable || event.defaultPrevented) return;
+      if (event.isComposing || isComposingRef.current) return;
+      const { selectionStart, selectionEnd } = ta;
+      const edit = getMarkdownListContinuation(ta.value, selectionStart, selectionEnd);
       if (!edit) return;
-      event.preventDefault();
       ta.setSelectionRange(edit.start, edit.end);
-      // insertText keeps the edit on the native undo stack and fires the input
-      // event that updates the controlled value.
-      document.execCommand(edit.text ? "insertText" : "delete", false, edit.text);
+      if (!document.execCommand(edit.text ? "insertText" : "delete", false, edit.text)) {
+        ta.setSelectionRange(selectionStart, selectionEnd);
+        return; // The browser can still perform the original edit.
+      }
+      event.preventDefault();
+      ta.setSelectionRange(edit.caret, edit.caret);
     };
     ta.addEventListener("beforeinput", continueList);
     return () => ta.removeEventListener("beforeinput", continueList);
@@ -1823,7 +1836,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   // 渲染和键盘共用唯一菜单；@ 路径收起后也不能把其中的 / 当作斜杠命令重新露出。
   const activeInputPalette = historyMenuOpen ? "history"
     : atQuery !== null ? (atMenuOpen ? "file" : null)
-      : slashMenuOpen && slashQuery !== null ? "slash" : null;
+      : slashMenuOpen && slashQuery !== null && (!slashQuery || slashCommandsLoading || displayedSlashCommands.length > 0) ? "slash" : null;
 
   // Open/reset the menu whenever the @token appears or changes (mirrors the
   // slash menu: Escape closes it, the next keystroke re-opens it).
@@ -1883,10 +1896,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       : []
   ), [hashQuery, hashSessions, currentProjectRoot]);
 
-  // A query of several words that matches nothing is prose after a `#tag`, not
-  // a search: the menu closes rather than stay up (taking the arrow keys) for
-  // the rest of the line.
-  const hashGaveUp = hashQuery !== null && hashSessions !== null && hashMatches.length === 0 && /\s/.test(hashQuery.query);
+  // An unmatched #token leaves the arrow keys to the textarea. Keep the token
+  // active until the session catalogue arrives, including for pasted queries.
+  const hashGaveUp = hashQuery !== null && hashSessions !== null && hashMatches.length === 0 && hashQuery.query !== "";
   const hashTokenKey = hashQuery === null || hashGaveUp ? null : `${hashQuery.start}:${hashQuery.query}`;
   useEffect(() => {
     if (hashTokenKey === null) {
@@ -2309,7 +2321,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         }
       }
 
-      if (activeInputPalette === "slash" && !extensionUiOpen) {
+      if (activeInputPalette === "slash" && !extensionUiOpen && !isComposing) {
+        if (e.key.startsWith("Arrow") && !displayedSlashCommands.length) return;
         if (e.key === "ArrowDown") {
           e.preventDefault();
           setSlashActiveIndex(getNextSlashIndex("down"));
@@ -2381,6 +2394,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
 
       // # session menu — mirrors the @ file menu; skip while composing.
       if (hashMenuOpen && hashQuery !== null && !extensionUiOpen && !isComposing) {
+        if (e.key.startsWith("Arrow") && !hashMatches.length) return;
         if (e.key === "ArrowDown") {
           e.preventDefault();
           setHashActiveIndex((i) => cycleListIndex(i, hashMatches.length, 1));
@@ -2413,8 +2427,30 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         return;
       }
 
-      // Esc stops the agent when no slash/@/history menu or IME composition is active.
-      if (e.key === "Escape" && !isComposing && isStreaming && onAbort) {
+      if (!isComposing && !extensionUiOpen && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const ta = e.currentTarget;
+        if (e.key === "Tab") {
+          const edit = getMarkdownListIndentEdit(ta.value, ta.selectionStart, ta.selectionEnd, e.shiftKey ? "outdent" : "indent");
+          if (edit) {
+            e.preventDefault();
+            // Replace the whole block in one undoable edit, including any renumbered siblings.
+            ta.setSelectionRange(edit.start, edit.end);
+            replaceTextareaRange(ta, edit.start, edit.end, edit.text);
+            ta.setSelectionRange(edit.selectionStart, edit.selectionEnd);
+            scrollTextareaCaretIntoView(ta);
+            return;
+          }
+        }
+        if ((e.key === "PageUp" || e.key === "PageDown") && onScrollTranscript && !e.shiftKey
+          && !activeInputPalette && !hashMenuOpen && !hasCurrentArgumentResults
+          && !(ta.value && ta.scrollHeight > ta.clientHeight)) {
+          e.preventDefault();
+          onScrollTranscript(e.key === "PageUp" ? "up" : "down");
+          return;
+        }
+      }
+
+      if (!isComposing && isStreaming && onAbort && isInterruptKey(nativeEvent)) {
         e.preventDefault();
         onAbort();
         return;
@@ -2429,7 +2465,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
         }
       }
     },
-    [isMobile, enterSendMode, isStreaming, onQueuedSubmit, onAbort, activeInputPalette, argumentCompletions, argumentCompletionIndex, applyArgumentCompletion, onGetArgumentCompletions, slashCommands, invalidateArgumentCompletion, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMatches, atActiveIndex, applyAtCompletion, hashMenuOpen, hashQuery, hashMatches, hashActiveIndex, applyHashCompletion, inputHistory, historyActiveIndex, applyHistoryInput, extensionUiOpen, value]
+    [isMobile, enterSendMode, isStreaming, onQueuedSubmit, onAbort, onScrollTranscript, activeInputPalette, argumentCompletions, argumentCompletionIndex, applyArgumentCompletion, onGetArgumentCompletions, slashCommands, invalidateArgumentCompletion, displayedSlashCommands, slashActiveIndex, applySlashCommand, sendQueued, handleSend, getNextSlashIndex, atMatches, atActiveIndex, applyAtCompletion, hashMenuOpen, hashQuery, hashMatches, hashActiveIndex, applyHashCompletion, inputHistory, historyActiveIndex, applyHistoryInput, extensionUiOpen, value]
   );
 
   const handleInput = useCallback((event: React.FormEvent<HTMLTextAreaElement>) => {
@@ -2446,11 +2482,14 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   const handlePaste = useCallback((e: React.ClipboardEvent) => {
     if (compact) return;
     const items = Array.from(e.clipboardData?.items ?? []);
-    const imageItems = items.filter((item) => item.type.startsWith("image/"));
-    if (imageItems.length) {
+    const files = items.filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile()).filter((file): file is File => file !== null);
+    const images = files.filter((file) => file.type.startsWith("image/"));
+    const uploads = files.filter((file) => !file.type.startsWith("image/"));
+    if (images.length || (uploads.length && onAttachFiles)) {
       e.preventDefault();
-      const files = imageItems.map((item) => item.getAsFile()).filter((f): f is File => f !== null);
-      void processImageFiles(files, { clipboardFallback: true });
+      if (images.length) void processImageFiles(images, { clipboardFallback: true });
+      if (uploads.length) onAttachFiles?.(uploads);
       return;
     }
     const pastedText = e.clipboardData?.getData("text/plain") ?? "";
@@ -2479,7 +2518,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     setAtQuery(null);
     setHashQuery(null);
     setSlashMenuOpen(false);
-  }, [compact, processImageFiles]);
+  }, [compact, processImageFiles, onAttachFiles]);
 
   // The loader's identity follows session state and changes while the palette
   // is open. Read it through a ref: as a dependency it re-ran the effect below,
@@ -2506,32 +2545,42 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
     }
   }, [slashQuery]);
 
-  // Lazy-load skill dormancy (disable-model-invocation) each time the slash
-  // palette opens, so toggles made in the skills panel are reflected on the
-  // next open. Failures degrade silently to the unannotated palette.
+  // 只为实际加载的技能补标记。先显示命令，再读设置，避免目录扫描阻塞新会话初始化。
+  // 同目录重新打开时保留已有排序，等本次读取确认变化后再更新。
+  const showSkillFlags = activeInputPalette === "slash" && !slashCommandsLoading
+    && slashCommands?.some(command => command.source === "skill");
   useEffect(() => {
-    if (activeInputPalette !== "slash" || !cwd) return;
-    const requestCwd = cwd;
-    let cancelled = false;
-    setSkillDormancyState({ cwd: requestCwd, values: {} });
-    fetch(`/api/skills?cwd=${encodeURIComponent(requestCwd)}`)
-      .then((res) => {
-        if (!res.ok) throw new Error(`skills fetch failed: ${res.status}`);
-        return res.json() as Promise<Partial<SkillsResponse>>;
-      })
-      .then((data) => {
-        if (cancelled) return;
-        const dormancy: Record<string, boolean> = {};
-        for (const skill of data.skills ?? []) dormancy[skill.name] = skill.disableModelInvocation;
-        setSkillDormancyState({ cwd: requestCwd, values: dormancy });
-      })
-      .catch(() => {
-        if (!cancelled) setSkillDormancyState({ cwd: requestCwd, values: {} });
-      });
+    if (!showSkillFlags || !cwd) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    // 快速选中或收起时省去整次目录扫描，避免同步读技能文件卡住紧接着的首发。
+    const refresh = setTimeout(() => {
+      void fetch(`/api/skills?cwd=${encodeURIComponent(cwd)}`, { signal })
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`skills fetch failed: ${res.status}`);
+          const data = await res.json() as Partial<SkillsResponse>;
+          if (signal.aborted) return;
+          // 未标记和 false 的显示相同，只比较需要置灰的技能，避免整份菜单重复渲染。
+          const values: Record<string, boolean> = {};
+          for (const skill of data.skills ?? []) if (skill.disableModelInvocation) values[skill.name] = true;
+          setSkillDormancyState(previous => {
+            const known = previous?.cwd === cwd ? previous.values : {};
+            const names = Object.keys(values);
+            if (names.length === Object.keys(known).length && names.every(name => known[name])) return previous;
+            return { cwd, values };
+          });
+        })
+        .catch(error => {
+          if (signal.aborted) return;
+          console.debug("读取技能状态失败", error);
+          setSkillDormancyState(null);
+        });
+    }, 300);
     return () => {
-      cancelled = true;
+      clearTimeout(refresh);
+      controller.abort();
     };
-  }, [activeInputPalette, cwd]);
+  }, [showSkillFlags, cwd]);
 
   useEffect(() => {
     if (slashActiveIndex >= displayedSlashCommands.length) {
@@ -2585,8 +2634,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   // 主按钮按「后续消息」显示，提交路径不变（仍是 handleSend，服务端会 park 到压缩结束）。
   const sendAfterCompaction = Boolean(isCompacting) && !isStreaming;
 
+  const mobileRunRow = isMobile && !compact && isStreaming;
   const primaryActionButtons = isStreaming && !bashMode ? (
-    <div style={{ display: "flex", alignItems: "center", gap: 5, minHeight: isMobile ? 34 : 32, flexShrink: 0, alignSelf: isMobile || compact ? "flex-end" : "center" }}>
+    <div style={{ display: "flex", alignItems: "center", gap: 5, minHeight: isMobile ? 34 : 32, flexShrink: mobileRunRow ? 1 : 0, alignSelf: isMobile || compact ? "flex-end" : "center" }}>
       {onSideChat && (
         <button
           type="button"
@@ -3428,12 +3478,19 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               fontFamily: "inherit",
               minHeight: compact ? 96 : 24,
               maxHeight: textareaMaxHeight === null ? COMPOSER_MAX_HEIGHT : `min(${COMPOSER_MAX_HEIGHT}, ${textareaMaxHeight}px)`,
-              overflow: "auto",
+              overflowX: "hidden",
+              overflowY: "hidden",
             }}
           />
 
-          {(isMobile || compact) && primaryActionButtons}
+          {(compact || (isMobile && !mobileRunRow)) && primaryActionButtons}
           </div>
+          {mobileRunRow && (
+            <div className="chat-mobile-run-row">
+              <ComposerStopButton onAbort={onAbort} />
+              {primaryActionButtons}
+            </div>
+          )}
 
           {/* 一体化卡片内部底栏：桌面端放附件/模型/推理/Fast + 右侧发送/停止；移动端放附件/模型 + 折叠控制菜单 */}
           {/* 用户点 + 展开过这一排：键盘打开时也不收起（globals.css 的 is-user-expanded），
@@ -3477,9 +3534,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 }}
               >
                 <svg width={isMobile ? 18 : 15} height={isMobile ? 18 : 15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-                  <circle cx="8.5" cy="8.5" r="1.5" />
-                  <polyline points="21 15 16 10 5 21" />
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
                 </svg>
               </button>
               <ModelPicker

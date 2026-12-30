@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { takeHighlightBudget, waitForHighlight } from "@/lib/highlight-queue";
 import { loadPrismLanguage } from "@/lib/prism-languages";
 
 /**
@@ -26,4 +27,16 @@ export function usePrismLanguages(language?: string | false | null): boolean {
   }, [target]);
 
   return Boolean(target && readyLang === target);
+}
+
+/** Share the per-task Prism budget between fences and tool cards. */
+export function useHighlightTurn(language: string, chars: number): boolean {
+  const ready = usePrismLanguages(language);
+  const [granted, setGranted] = useState(false);
+  useEffect(() => {
+    if (!ready || granted) return;
+    if (takeHighlightBudget(chars)) setGranted(true);
+    else return waitForHighlight(() => setGranted(true));
+  }, [chars, granted, ready]);
+  return ready && granted;
 }

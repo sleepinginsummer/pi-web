@@ -4,6 +4,7 @@ import { createAgentSessionFromServices, createAgentSessionServices, getAgentDir
 import { KeybindingsManager as TuiKeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { createHash, randomUUID } from "crypto";
 import { existsSync, statSync } from "fs";
+import { dirname } from "node:path";
 import { writeUnflushedSession } from "./session-file-write";
 import { sessionNotFoundError } from "./errors";
 import type { AgentRuntimeSnapshot, AgentRuntimeState } from "./agent-state";
@@ -50,6 +51,8 @@ import {
   createProjectCommandBashExtension,
   createProjectCommandBashOperations,
   createProjectCommandPowerShellExtension,
+  createProjectCommandShellExtensions,
+  preferUserProjectCommandExtensions,
   preferUserBashExtension,
   preferUserPowerShellExtension,
 } from "./project-command-env";
@@ -72,7 +75,7 @@ import type { AgentMessage } from "./types";
 import { forgetSessionCompletionSummary, recordSessionCompletionSummary } from "./session-completion-summaries";
 import { sessionPathKey } from "./session-path";
 import type { SlashCommandInfo } from "@earendil-works/pi-coding-agent";
-import type { AgentSessionLike, ExtensionUiContextLike, SessionThroughput, ToolInfo } from "./pi-types";
+import type { AgentSessionLike, ExtensionUiContextLike, NavigateTreeOptions, NewSessionOptions, SessionThroughput, ToolInfo } from "./pi-types";
 import type {
   ExtensionUiRequest,
   ExtensionUiResponse,
@@ -108,6 +111,7 @@ import {
   sideToolNames,
 } from "./side-session";
 import { SIDE_SESSION_NAME, sideChatNameFrom } from "./session-family";
+import type { SubagentActiveTool } from "./subagent-progress";
 import { createSubagentController, getLiveSubagentStatus, hasUnsettledSubagentRun } from "./subagent-runtime";
 import { isBuiltInSubagentsEnabled } from "./subagent-settings";
 import { resolveShellTools } from "./powershell-settings";
@@ -248,9 +252,9 @@ type ExtensionUiRequestBody = Record<string, unknown> & {
 
 type ExtensionCommandContextActionsLike = {
   waitForIdle: () => Promise<void>;
-  newSession: () => Promise<{ cancelled: boolean }>;
+  newSession: (options?: NewSessionOptions) => Promise<{ cancelled: boolean }>;
   fork: () => Promise<{ cancelled: boolean }>;
-  navigateTree: (targetId: string, options?: { summarize?: boolean }) => Promise<{ cancelled: boolean }>;
+  navigateTree: (targetId: string, options?: NavigateTreeOptions) => Promise<{ cancelled: boolean }>;
   switchSession: () => Promise<{ cancelled: boolean }>;
   reload: () => Promise<void>;
 };
@@ -271,6 +275,7 @@ type StartupModelPreferences = {
 type WrapperMcpHost = Pick<McpHost, "prepareForPrompt" | "dispose"> & Partial<Pick<McpHost, "debugSnapshot" | "serverStates" | "menuServerStates" | "adapterServerCounts">>;
 
 type AgentSessionWrapperOptions = {
+  startNewSession?: (id: string, file: string, options: RpcSessionStartOptions) => Promise<AgentSessionWrapper>;
   persistedSessionFile?: boolean;
   exactSystemPrompt?: () => string;
   chatOnly?: boolean;
@@ -414,6 +419,8 @@ export interface RpcSessionStartOptions {
   parentModelRuntime?: ModelRuntime;
   toolNames?: string[];
   initialModel?: { provider: string; modelId: string };
+  /** An extension handoff inherits a model without changing the user's global default. */
+  initialModelExplicit?: boolean;
   allowInitialModelFallback?: boolean;
   thinkingLevel?: ThinkingLevel;
   /**
@@ -598,6 +605,11 @@ export class AgentSessionWrapper {
   /** `agent_start` 已发、`agent_settled` 尚未到达：SDK 可能正在等异步结算钩子，此时 `prompt()` 只登记延迟执行并立刻返回。 */
   private awaitingAgentSettled = false;
   private sessionReplacement: "fork" | "clone" | null = null;
+  private readonly startNewSession?: AgentSessionWrapperOptions["startNewSession"];
+  private openingSession = false;
+  private replacedBy?: { id: string; file: string };
+  private activeMutations = 0;
+  private navigatingTree = false;
   // Whether the last run ended because it was stopped (pi 1.1's `agent_settled.aborted`), not finished.
   private lastRunAborted = false;
   // 用户按下 Stop 之后、这一轮结算之前：这期间迟到的 agent_start 不登记重启恢复标记。
@@ -716,6 +728,7 @@ export class AgentSessionWrapper {
     this.chatOnlyExtensionModel = options.chatOnlyExtensionModel;
     this.sideChat = options.sideChat === true;
     this.subagentSession = options.subagentSession === true;
+    if (!this.sideChat && !this.subagentSession) this.startNewSession = options.startNewSession;
     this.startupNotices = options.startupIssues ? [] : null;
     for (const issue of options.startupIssues ?? []) this.notifyIssue(issue);
     const sessionEntries = () => (
@@ -989,7 +1002,7 @@ export class AgentSessionWrapper {
   }
 
   isRunning(): boolean {
-    return this._alive && (this.pendingPrompts.active || this.inner.isStreaming || this.inner.isCompacting
+    return this._alive && (this.openingSession || this.pendingPrompts.active || this.inner.isStreaming || this.inner.isCompacting
       || this.manualCompactionWork.size > 0 || this.shellRunning);
   }
 
@@ -1180,6 +1193,15 @@ export class AgentSessionWrapper {
     const structured = this.mcpHost?.adapterServerCounts?.();
     if (structured !== undefined) return structured;
     return readMcpAdapterCounts(this.extensionCommandCandidates(), this.extensionStatuses.get("mcp"));
+  }
+
+  getActiveTools(): SubagentActiveTool[] {
+    const now = performance.now();
+    return [...this.activeToolEvents.values()].map(({ start, startedAt }) => ({
+      toolName: String(start.toolName),
+      args: start.args,
+      elapsedMs: now - startedAt,
+    }));
   }
 
   /** The MCP host's state for the debug panel; null without a host (Chat only, MCP unavailable). */
@@ -1410,12 +1432,12 @@ export class AgentSessionWrapper {
         : Array.isArray(content)
           ? content.flatMap((block: { type?: string; text?: string }) => block.type === "text" && block.text ? [block.text] : []).join(" ")
           : "";
+      const replies = ((this.lastAgentEndMessages ?? []) as AgentMessage[]).map(normalizeAssistantMessage);
       recordSessionCompletionSummary({
         sessionId: this.sessionId,
         title: compactNotificationText(manager.getSessionName() || firstUserText, NOTIFICATION_TITLE_CHARS),
-        preview: getAssistantNotificationPreview(
-          ((this.lastAgentEndMessages ?? []) as AgentMessage[]).map(normalizeAssistantMessage),
-        ),
+        failed: replies.findLast((message) => message.role === "assistant")?.stopReason === "error",
+        preview: getAssistantNotificationPreview(replies),
       });
     } catch (error) {
       console.error("[pi-web] could not record the completion summary:", error instanceof Error ? error.message : error);
@@ -1683,6 +1705,7 @@ export class AgentSessionWrapper {
       || entries.some((entry) => entry.type === "message" && entry.message.role === "user")) {
       throw new Error("This session already has messages and cannot accept a first prompt");
     }
+    this.assertNotReplacing();
     this.persistPendingSession();
     // 首发在初始化之前就会确认。先保存正文，写盘失败直接拒绝，让客户端保留草稿。
     if (this.pendingMessageStore) {
@@ -2538,10 +2561,39 @@ export class AgentSessionWrapper {
    */
   private async navigateTreeKeepingToolSelection(
     targetId: string,
-    options: { summarize?: boolean },
+    options: NavigateTreeOptions,
   ): Promise<{ cancelled: boolean }> {
+    this.assertNotReplacing();
+    this.assertModelPreferenceWritable();
+    if (this.navigatingTree) return { cancelled: true };
     const activeBefore = this.inner.getActiveToolNames();
-    const result = await this.inner.navigateTree(targetId, options);
+    this.navigatingTree = true;
+    const manager = this.inner.sessionManager;
+    // session_before_tree and branch summarization can both wait. Recheck at the SDK's
+    // synchronous leaf change, before branchWithSummary can append to a stale file.
+    const restore: Array<() => void> = [];
+    let result;
+    try {
+      for (const key of ["branch", "branchWithSummary", "resetLeaf"] as const) {
+        const original = manager[key];
+        if (typeof original !== "function") continue;
+        const descriptor = Object.getOwnPropertyDescriptor(manager, key);
+        const guarded = (...args: unknown[]) => {
+          this.assertModelPreferenceWritable();
+          return Reflect.apply(original, manager, args);
+        };
+        Object.defineProperty(manager, key, { configurable: true, writable: true, value: guarded });
+        restore.push(() => {
+          if (manager[key] !== guarded) return;
+          if (descriptor) Object.defineProperty(manager, key, descriptor);
+          else Reflect.deleteProperty(manager, key);
+        });
+      }
+      result = await this.inner.navigateTree(targetId, options);
+    } finally {
+      for (const reset of restore) reset();
+      this.navigatingTree = false;
+    }
     if (result.cancelled || this.chatOnly) return { cancelled: result.cancelled };
 
     const entries = this.inner.sessionManager.getEntries() as unknown as SessionEntry[];
@@ -2713,6 +2765,10 @@ export class AgentSessionWrapper {
   }
 
   onEvent(listener: EventListener): () => void {
+    if (this.replacedBy) {
+      listener({ type: "session_replaced", sessionId: this.sessionId, newSessionId: this.replacedBy.id });
+      return () => {};
+    }
     if (this.extensionShutdownComplete) {
       listener({ type: "session_ended", sessionId: this.sessionId });
       return () => {};
@@ -2782,7 +2838,7 @@ export class AgentSessionWrapper {
       || this.pendingPrompts.active;
   }
 
-  private async shutdownAfterSessionReplacement(replacement: "fork" | "clone"): Promise<void> {
+  private async shutdownAfterSessionReplacement(replacement: "fork" | "clone" | "new"): Promise<void> {
     try {
       await this.shutdown();
     } catch (error) {
@@ -2803,7 +2859,25 @@ export class AgentSessionWrapper {
     return release;
   }
 
+  private assertNotReplacing(): void {
+    if (this.openingSession || this.replacedBy) throw new Error("Session is being replaced");
+  }
+
   async send(command: Record<string, unknown>, diagnostics?: RequestDiagnostics, firstPrompt?: ParkedPrompt): Promise<unknown> {
+    const type = command.type as string;
+    const mutation = !canRunWithExternalSessionChange(type) && type !== "extension_ui_response";
+    if (mutation) this.assertNotReplacing();
+    // Prompts are tracked through their own admission and command queues, beyond the POST.
+    const track = mutation && type !== "prompt" && type !== "steer" && type !== "follow_up";
+    if (track) this.activeMutations++;
+    try {
+      return await this.dispatchCommand(command, diagnostics, firstPrompt);
+    } finally {
+      if (track) this.activeMutations--;
+    }
+  }
+
+  private async dispatchCommand(command: Record<string, unknown>, diagnostics?: RequestDiagnostics, firstPrompt?: ParkedPrompt): Promise<unknown> {
     // `steer` / `follow_up` 就是带 `streamingBehavior` 的提示，在入口一次归一：每条提交只做一次
     // 启动等待、只经过一个提交锁入口。递归回 `send()` 会让它多等一次扩展绑定与模型初始化，
     // 后到的普通提示反而先拿到锁（流式回合里 B 会插到先提交的 A 前面）。
@@ -2868,6 +2942,7 @@ export class AgentSessionWrapper {
         let releaseAdmission: (() => void) | undefined;
         try {
           releaseAdmission = await this.acquirePromptAdmission();
+          this.assertNotReplacing();
           // Stop 落在等待期间（启动、提交锁）时，这条提交是 Stop 之前发的，不该再当作新提交开一轮：
           // 否则它会在旧回合结束、锁释放后才读到新代次，被正常接收并发出去。
           if (this.stopEpoch !== stopEpochAtArrival) {
@@ -2940,6 +3015,8 @@ export class AgentSessionWrapper {
               reject(error);
             };
           });
+          // A replacement can begin while session references are resolving.
+          this.assertNotReplacing();
           const promptToken = this.pendingPrompts.begin();
           notifyRunningChange();
           const finishPrompt = () => {
@@ -2991,6 +3068,7 @@ export class AgentSessionWrapper {
           let commandText: string;
           let dispatchesCommand: boolean;
           try {
+            this.assertNotReplacing();
             multiSkill = expandMultiSkillCommand(promptMessage, loadedSkills);
             // pi runs an extension command before anything else and starts no run, then calls back
             // only once its handler returns. Waiting for that acknowledgement would hold the POST,
@@ -3860,7 +3938,9 @@ export class AgentSessionWrapper {
     // A synchronous throw becomes a rejection, and a rejection that arrives
     // after the deadline is still handled by the race.
     const handled = (async () => {
-      await emit.call(this.inner.extensionRunner, { type: "session_shutdown", reason: "quit" });
+      await emit.call(this.inner.extensionRunner, this.replacedBy
+        ? { type: "session_shutdown", reason: "new", targetSessionFile: this.replacedBy.file }
+        : { type: "session_shutdown", reason: "quit" });
     })();
     if (await this.raceShutdownDeadline(handled) === "timeout") {
       console.warn(
@@ -4469,16 +4549,96 @@ export class AgentSessionWrapper {
     };
   }
 
+  /** A command owns its prompt until its handler returns. Never leave other work on a retiring wrapper. */
+  private canOpenSession(): boolean {
+    return this.isAlive() && !this.extensionShutdownRequested && !this.forceShutdownOnIdle
+      && !this.sessionReplacement && !this.replacedBy && !this.navigatingTree
+      && !this.activeMutations && !this.runtimeReloadsInProgress && !this.shellRunning
+      && !this.inner.isStreaming && !this.inner.isCompacting && !this.inner.isRetrying
+      && !this.manualCompactionWork.size && !this.mcpPromptWait && this.runningCommands.length <= 1
+      && !this.parkedDuringCompaction.length && !this.inner.agent.hasQueuedMessages()
+      && !hasUnsettledSubagentRun(this.sessionId) && this.diskFreshness() === "current";
+  }
+
+  private async runExtensionNewSession(options?: NewSessionOptions): Promise<{ cancelled: boolean }> {
+    const start = this.startNewSession;
+    const { sessionManager, sessionFile, extensionRunner } = this.inner;
+    const cancelled = { cancelled: true };
+    if (!start || this.openingSession || !sessionFile || !sessionManager.isPersisted() || !this.canOpenSession()) return cancelled;
+    const epoch = this.stopEpoch;
+    if (extensionRunner.hasHandlers?.("session_before_switch")) {
+      const result = await extensionRunner.emit?.({ type: "session_before_switch", reason: "new" }) as { cancel?: boolean } | undefined;
+      // A dialog can outlive a Stop, a queued message, another switch or an external write.
+      if (result?.cancel || this.openingSession || epoch !== this.stopEpoch || !this.canOpenSession()) return cancelled;
+    }
+
+    this.openingSession = true;
+    try {
+      const manager = SessionManager.create(sessionManager.getCwd(), dirname(sessionFile), {
+        parentSession: options?.parentSession || sessionFile,
+      });
+      const file = manager.getSessionFile();
+      if (!file || !writeUnflushedSession(manager, file)) throw new Error("Missing new session header");
+      const id = manager.getSessionId();
+      cacheSessionPath(id, file);
+      invalidateSessionListCache();
+      const { model, thinkingLevel } = this.startupModel();
+      const toolNames = readSessionToolSelection(sessionManager.getEntries() as unknown as SessionEntry[]);
+      const next = await start(id, file, {
+        ...(toolNames !== undefined ? { toolNames } : {}),
+        ...(model ? { initialModel: { provider: model.provider, modelId: model.id } } : {}),
+        allowInitialModelFallback: true,
+        initialModelExplicit: false,
+        thinkingLevelExplicit: false,
+        ...(isThinkingLevel(thinkingLevel) ? { thinkingLevel } : {}),
+      });
+      await next.waitUntilReady();
+      if (epoch !== this.stopEpoch || !this.canOpenSession()) return cancelled;
+      next.assertModelPreferenceWritable();
+      const setup = options?.setup;
+      if (setup) {
+        await withSessionReloadWriteGuard(next.inner.sessionManager, () => next.assertModelPreferenceWritable(),
+          () => setup(next.inner.sessionManager));
+        next.assertModelPreferenceWritable();
+        next.inner.refreshContext?.();
+      }
+      if (epoch !== this.stopEpoch || !this.canOpenSession()) return cancelled;
+      this.replacedBy = { id, file };
+      invalidateSessionListCache();
+      // A kickoff in withSession belongs to the destination. Tell the source streams first.
+      this.emit({ type: "session_replaced", sessionId: this.sessionId, newSessionId: id });
+      if (options?.withSession) {
+        if (!next.inner.createReplacedSessionContext) throw new Error("Missing replacement session context");
+        await options.withSession(next.inner.createReplacedSessionContext());
+      }
+      return { cancelled: false };
+    } finally {
+      this.openingSession = false;
+      if (this.replacedBy) void this.shutdownAfterReplacingCommand();
+    }
+  }
+
+  private async shutdownAfterReplacingCommand(): Promise<void> {
+    // SDK-injected commands can run outside send(). Give their handler a turn to unwind too.
+    do {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50).unref());
+    } while (this.isAlive() && (this.isRunning() || this.preparingPrompts > 0));
+    if (this.isAlive() && !this.parkedDuringCompaction.length && !this.inner.agent.hasQueuedMessages()) {
+      await this.shutdownAfterSessionReplacement("new");
+    }
+  }
+
   private createExtensionCommandContextActions(): ExtensionCommandContextActionsLike {
     return {
       waitForIdle: async () => {
         const agent = this.inner.agent as { waitForIdle?: () => Promise<void> };
         await agent.waitForIdle?.();
       },
-      newSession: async () => ({ cancelled: true }),
+      newSession: (options) => this.runExtensionNewSession(options),
       fork: async () => ({ cancelled: true }),
-      navigateTree: (targetId, options) =>
-        this.navigateTreeKeepingToolSelection(targetId, { summarize: options?.summarize }),
+      navigateTree: (targetId, options) => this.sideChat || this.subagentSession
+        ? Promise.resolve({ cancelled: true })
+        : this.navigateTreeKeepingToolSelection(targetId, options ?? {}),
       switchSession: async () => ({ cancelled: true }),
       reload: async () => {
         // As pi's TUI: a command runs inside its own prompt, so the pending
@@ -4498,6 +4658,7 @@ export class AgentSessionWrapper {
           } as ExtensionUiRequest as AgentEvent);
           return;
         }
+        this.assertNotReplacing();
         await this.reloadRuntime({
           beforeSessionStart: () => {
             this.inner.extensionRunner.setUIContext?.(this.createExtensionUiContext(), "rpc");
@@ -5674,6 +5835,9 @@ export async function startRpcSession(
       skills: subagentResources.skills,
       exactSystemPrompt: subagentExactPrompt,
     }) : undefined;
+    const subagentProjectCommandExtensions = subagentResources && !chatOnly
+      ? createProjectCommandShellExtensions({ cwd: sessionCwd, settings: settingsManager, tools: subagentResources.tools })
+      : [];
     const subagentExtensionFactories = [
       ...(parentModelRuntime ? [] : [llamaCppExtension]),
       ...(subagentCodemode ? [subagentCodemode] : []),
@@ -5681,7 +5845,16 @@ export async function startRpcSession(
         ? [...subagentMcp.extensions, createSubagentMcpPolicyExtension(() => subagentResources)]
         : []),
       ...(skillsBinding?.loaderOptions.extensionFactories ?? []),
+      ...subagentProjectCommandExtensions,
     ];
+    const subagentBaseLoaderOptions = subagentResources
+      ? subagentExtensionLoaderOptions(subagentResources, configuredPackageRoots(sessionCwd, agentDir, settingsManager))
+      : undefined;
+    const subagentExtensionsOverride = subagentBaseLoaderOptions && subagentProjectCommandExtensions.length > 0
+      ? (base: Parameters<typeof preferUserProjectCommandExtensions>[0]) => preferUserProjectCommandExtensions(
+          subagentBaseLoaderOptions.extensionsOverride ? subagentBaseLoaderOptions.extensionsOverride(base) : base,
+        )
+      : subagentBaseLoaderOptions?.extensionsOverride;
     let loadedServices: Awaited<ReturnType<typeof createAgentSessionServices>> | null = null;
     const servicesSdkStartedAt = performance.now();
     const services = await createAgentSessionServices({
@@ -5691,7 +5864,8 @@ export async function startRpcSession(
       settingsManager,
       resourceLoaderOptions: subagentResources
         ? {
-            ...subagentExtensionLoaderOptions(subagentResources, configuredPackageRoots(sessionCwd, agentDir, settingsManager)),
+            ...subagentBaseLoaderOptions,
+            ...(subagentExtensionsOverride ? { extensionsOverride: subagentExtensionsOverride } : {}),
             ...skillsBinding!.loaderOptions,
             extensionFactories: subagentExtensionFactories,
             ...subagentPromptLoaderOptions({
@@ -5795,8 +5969,12 @@ export async function startRpcSession(
     const restoredModel = savedModel
       ? services.modelRuntime.getModel(savedModel.provider, savedModel.modelId)
       : undefined;
-    // A model outside `enabledModels` is a valid explicit choice, as pi's --model with --models.
-    const availableModels = await services.modelRuntime.getAvailable();
+    // 当前会话的范围解析已经检查过可用性。只有指定了范围外的模型才需要完整名单，
+    // 允许回退的请求仍独立核对最新可用性。
+    const useVisibleModels = !sessionFile && !chatOnly && !allowInitialModelFallback && (
+      !initialModel || scope.visible.some((model) => model.provider === initialModel.provider && model.id === initialModel.modelId)
+    );
+    const availableModels = useVisibleModels ? scope.visible : await services.modelRuntime.getAvailable();
     const effectiveInitialModel = initialModel && !deferredInitialModel && (
       !allowInitialModelFallback
       || availableModels.some((model) => model.provider === initialModel.provider && model.id === initialModel.modelId)
@@ -5910,7 +6088,7 @@ export async function startRpcSession(
       persistedPreferences = await persistExplicitStartupPreferences(
         services.settingsManager,
         {
-          ...(effectiveInitialModel ? { model: effectiveInitialModel } : {}),
+          ...(effectiveInitialModel && options.initialModelExplicit !== false ? { model: effectiveInitialModel } : {}),
           // 只有显式选择才更新全局默认档位；自动推荐只作用于这个会话。
           ...(thinkingLevel && thinkingLevelExplicit ? { thinkingLevel } : {}),
         },
@@ -5969,6 +6147,10 @@ export async function startRpcSession(
           : {}),
         sideChat: isSideChat,
         subagentSession: Boolean(subagentResources),
+        ...(!subagentResources && !isSideChat ? {
+          startNewSession: async (id: string, file: string, startOptions: RpcSessionStartOptions) =>
+            (await startRpcSession(id, file, undefined, startOptions)).session,
+        } : {}),
         persistedSessionFile: Boolean(sessionFile),
         ...(subagentResources || isSideChat ? {} : { startupIssues: limitStartupNotices(startupIssues) }),
         ...(mcpHost ? { mcpHost } : {}),

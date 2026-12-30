@@ -31,7 +31,9 @@ function stripTags(html) {
  * 这些节点渲染上不可见（`.markdown-body` 不设置 white-space），比较时统一折叠。
  */
 function collapseBlockWhitespace(html) {
-  return html.replace(/<span class="markdown-code-stream-chunk">([\s\S]*?)<\/span>/g, "$1").replace(/>\s+</g, "><");
+  // Only the finished fence has a fold button. Compare the language and body in both states.
+  return html.replace(/<button [^>]*class="markdown-code-lang markdown-code-fold"[^>]*><svg[^]*?<\/svg>([^<]*)<\/button>/g, '<span class="markdown-code-lang">$1</span>')
+    .replace(/<span class="markdown-code-stream-chunk">([\s\S]*?)<\/span>/g, "$1").replace(/>\s+</g, "><");
 }
 
 // 顶层结构：标题、段落、列表、表格、代码围栏、引用、展示数学。
@@ -107,7 +109,7 @@ test("流式路径的块级缓存契约在源码里保持", () => {
 
   assert.match(source, /const StreamingMarkdownBlock = memo\(/, "前缀块必须用 memo 跳过重复解析");
   assert.match(source, /if \(isBlock\) return renderCodeBlock\(raw, lang, isStreaming\);/, "代码块渲染要复用同一分支");
-  assert.match(source, /splitStreamingMarkdown\(normalizedMarkdown\)/, "流式路径要使用分块器");
+  assert.match(source, /createStreamingMarkdownSplitter\(\)/, "流式路径要复用增量分块器");
   // 上游回调换身份时不能让 components 换身份，否则块级 memo 永远不命中。
   assert.doesNotMatch(source, /\}\), \[cwd, isStreaming, onOpenFile\]\)/, "components 依赖里不能直接放回调");
 });

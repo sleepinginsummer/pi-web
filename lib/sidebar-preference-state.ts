@@ -251,7 +251,8 @@ export function reduceSidebarPreferences(
   if (action.type === "remove_top_pinned_project") {
     const ids = uniqueNormalizedProjectIds([action.projectId]);
     const topPinnedProjectOrder = removeIds(current.topPinnedProjectOrder, ids);
-    const collapsedTopPinnedProjects = removeIds(current.collapsedTopPinnedProjects, ids);
+    const collapseIds = uniqueCollapsedIds("top-pinned-project", [action.projectId]);
+    const collapsedTopPinnedProjects = removeIds(current.collapsedTopPinnedProjects, collapseIds);
     if (sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)
       && sameIds(collapsedTopPinnedProjects, current.collapsedTopPinnedProjects)) return current;
     return {
@@ -328,7 +329,7 @@ export function reduceSidebarPreferences(
     const visible = uniqueNormalizedProjectIds(action.visibleIds);
     const source = normalizeProjectOrderId(action.source);
     const target = normalizeProjectOrderId(action.target);
-    const topPinnedProjectOrder = moveVisibleItem(current.topPinnedProjectOrder, visible, source, target);
+    const topPinnedProjectOrder = moveTopPinnedItem(current.topPinnedProjectOrder, visible, source, target);
     if (sameIds(topPinnedProjectOrder, current.topPinnedProjectOrder)) return current;
     return { ...current, revision: current.revision + (incrementRevision ? 1 : 0), topPinnedProjectOrder };
   }
@@ -401,7 +402,9 @@ export function rebaseSidebarPreferenceAction(
     return { ...action, visibleIds: current.topPinnedSessionIds.filter((id) => visibleSet.has(id)) };
   }
   if (action.type === "move_top_pinned_project") {
-    return { ...action, visibleIds: orderTopPinnedProjects(action.visibleIds, current.topPinnedProjectOrder) };
+    // 冲突后只重排仍存在的组。新组由置顶或同步动作登记。
+    const visible = new Set(uniqueNormalizedProjectIds(action.visibleIds));
+    return { ...action, visibleIds: current.topPinnedProjectOrder.filter((id) => visible.has(id)) };
   }
   if (action.type === "sync_top_pinned_projects") {
     // 冲突后放弃基于旧快照推导的同步集合，等待客户端拿到最新服务端快照后再按需补齐。

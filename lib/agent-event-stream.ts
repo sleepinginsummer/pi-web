@@ -4,6 +4,8 @@ import {
   toClientAgentEvent,
   type AgentEventLike,
 } from "./agent-event-wire";
+import { deferLiveImages, hasLiveImages, type LiveImageEntryReader } from "./live-images";
+import { ToolOutputEncoder } from "./tool-output-delta";
 import type { DebugEventStream } from "./debug-types";
 import { errorMessage } from "./errors";
 import type { RequestDiagnostics } from "./request-diagnostics";
@@ -11,6 +13,7 @@ import type { RequestDiagnostics } from "./request-diagnostics";
 export interface AgentEventStreamSession {
   readonly isStreaming: boolean;
   readonly streamingMessage: unknown;
+  readonly inner?: { readonly sessionManager: LiveImageEntryReader };
   isAlive?(): boolean;
   isExtensionShutdownRequested?(): boolean;
   onEvent(listener: (event: AgentEventLike) => void): () => void;
@@ -18,6 +21,8 @@ export interface AgentEventStreamSession {
 
 export interface AgentEventStreamOptions {
   diagnostics?: RequestDiagnostics;
+  outputDeltas?: boolean;
+  deferImages?: boolean;
   /** 只用于调试面板标记连接来源，不影响会话存活。 */
   holder?: string | null;
   address?: string | null;
@@ -204,6 +209,7 @@ export function createAgentEventStream(
       let unsubscribe: (() => void) | null = null;
       let abortHandler: (() => void) | null = null;
       // Latest `tool_execution_update` per tool call id, waiting for the flush.
+      const toolOutputs = options.outputDeltas ? new ToolOutputEncoder() : null;
       const pendingToolUpdates = new Map<unknown, AgentEventLike>();
       let toolUpdateTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -274,19 +280,24 @@ export function createAgentEventStream(
         try {
           controller.enqueue(typeof payload === "string" ? encoder.encode(payload) : payload);
           info.lastWriteAt = Date.now();
+          return true;
         } catch {
           cleanup(false);
         }
       };
       const serialize = (data: unknown) => `data: ${JSON.stringify(data)}\n\n`;
       const encode = (data: unknown, options?: { droppable?: boolean }) => {
-        enqueuePayload(serialize(data), options);
+        return enqueuePayload(serialize(data), options);
+      };
+      const sendOutput = (update: AgentEventLike) => {
+        const wire = toolOutputs?.encode(update) ?? update;
+        if (encode(wire, { droppable: true })) toolOutputs?.note(update, wire);
       };
       const flushToolUpdates = () => {
         toolUpdateTimer = null;
         const updates = [...pendingToolUpdates.values()];
         pendingToolUpdates.clear();
-        for (const update of updates) encode(update, { droppable: true });
+        for (const update of updates) sendOutput(update);
       };
       const sendClientEvent = (clientEvent: AgentEventLike) => {
         if (clientEvent.type === "tool_execution_update") {
@@ -300,6 +311,8 @@ export function createAgentEventStream(
         } else if (clientEvent.type === "agent_end") {
           pendingToolUpdates.clear();
         }
+        if (clientEvent.type === "bash_output") return sendOutput(clientEvent);
+        toolOutputs?.settle(clientEvent);
         encode(clientEvent, { droppable: isDroppableEvent(clientEvent) });
       };
       const projectEvent = (event: AgentEventLike, snapshot: unknown) => {
@@ -329,7 +342,17 @@ export function createAgentEventStream(
           options.diagnostics?.stage("replay_subscription");
           const bufferedEvents: AgentEventLike[] = [];
           let snapshotPublished = false;
+          // pi appends after emitting message_end. Wait one microtask for its entry id,
+          // flushing first if another event arrives synchronously to preserve wire order.
+          let pendingImage: AgentEventLike | null = null;
+          const flushImage = () => {
+            const event = pendingImage;
+            pendingImage = null;
+            if (!event || closed) return;
+            forwardEvent({ ...event, message: deferLiveImages(event.message, sessionId, session.inner?.sessionManager) }, snapshot);
+          };
           const handleEvent = (event: AgentEventLike) => {
+            if (pendingImage) flushImage();
             if (event.type === "session_ended") {
               encode(event);
               cleanup(true);
@@ -344,6 +367,11 @@ export function createAgentEventStream(
               return;
             }
             options.onEvent?.(event);
+            if (options.deferImages && event.type === "message_end" && hasLiveImages(event.message)) {
+              pendingImage = event;
+              queueMicrotask(flushImage);
+              return;
+            }
             forwardEvent(event, snapshot);
           };
 
@@ -431,13 +459,13 @@ export function createAgentEventStream(
             if (closed) return;
             replay[index] = prepareOptional(event);
           }
-          const preparedToolUpdates: PreparedClientEvent[] = [];
+          const preparedToolUpdates: { prepared: PreparedClientEvent; update: AgentEventLike }[] = [];
           for (const event of latestToolUpdates.values()) {
             if (closed) return;
             const clientEvent = projectEvent(event, snapshot);
             if (!clientEvent) continue;
             const prepared = prepareOptional(clientEvent);
-            if (prepared) preparedToolUpdates.push(prepared);
+            if (prepared) preparedToolUpdates.push({ prepared, update: clientEvent });
           }
           if (droppedEvents > 0) logBackpressure(sessionId, retainedBytes, backlogLimitBytes, droppedEvents, false, "preparation");
           if (closed) return;
@@ -447,7 +475,9 @@ export function createAgentEventStream(
           options.diagnostics?.finish("connected");
           for (const prepared of replay) if (prepared) enqueuePayload(prepared.data, { droppable: prepared.droppable });
           if (preparedSnapshot) enqueuePayload(preparedSnapshot.data);
-          for (const prepared of preparedToolUpdates) enqueuePayload(prepared.data, { droppable: true });
+          for (const { prepared, update } of preparedToolUpdates) {
+            if (enqueuePayload(prepared.data, { droppable: true })) toolOutputs?.note(update);
+          }
           // 初始批次已合并，直接发送后释放准备引用；不再把准备缓存留进实时更新的延迟队列。
           replay.length = 0;
           preparedToolUpdates.length = 0;

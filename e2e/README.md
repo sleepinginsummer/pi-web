@@ -17,7 +17,7 @@ node e2e/launcher-lifetime.mjs  # 实际生产 launcher：status、Stop、IPC �
 
 `test:e2e` 和 `test:terminal` 默认在空闲的当前 checkout 启动独立 Turbopack 测试服务，并使用临时 `PI_CODING_AGENT_DIR`，不读取用户模型凭据或已有会话。两者须依次运行，不能与同一 checkout 的 `next dev` 竞争 `.next/dev/lock`；其它 worktree 的开发服务不受影响。Git 用于工作目录测试，终端测试还需要可用的 node-pty。两套入口均支持 `E2E_SERVER_MODE=start`，用于在独立构建目录中验证生产服务。
 
-CI 在独立 checkout 构建后，以 `E2E_SERVER_MODE=start npm run test:e2e` 验证生产页面。在开发 checkout 不要运行 `next build`。正式部署使用 `npm start`、`npm run start:lan` 或 `bin/pi-web.js`，先轮换构建包中的 preview 密钥；测试的 `start` 模式只读取本次 CI 独立构建产物。
+CI 在独立检出中只构建一次中文生产包，以 `E2E_SERVER_MODE=start` 运行 `performance-loading.mjs`、`runtime-entry-storage.mjs`、`launcher-lifetime.mjs` 和 `npm run test:e2e:layout`，覆盖首屏、侧栏多选、存储、启动器及 11 种布局。历史英文主流程仅按需手动运行。在开发检出中不要运行 `next build`。
 
 历史主套件与终端用英文定位器，生产模式先在独立测试检出运行 `PI_WEB_E2E_ENGLISH_FIXTURE=1 npm run build`。这只在构建配置中把语言注册表替换为 `e2e/i18n-registry-fixture.ts`；正式构建不要设置该变量。中文生产依赖与交互由 `performance-loading.mjs` 和 `runtime-entry-storage.mjs` 在普通 `npm run build` 后验证。开发模式的历史入口会自行给测试子进程设置词典开关。
 

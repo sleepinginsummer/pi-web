@@ -56,7 +56,7 @@ export function resetPolledJsonCacheForTests(): void {
   polledUrlSeq.clear();
 }
 
-export function usePolledJson<T extends object>(url: string | null, intervalMs: number | ((data: T | null) => number)) {
+export function usePolledJson<T extends object>(url: string | null, intervalMs: number | ((data: T | null) => number), autoPoll = true) {
   const [data, setData] = useState<T | null>(() => readPolledCache<T>(url)?.data ?? null);
   const [error, setError] = useState<string | null>(null);
   const requestRef = useRef(0);
@@ -133,13 +133,15 @@ export function usePolledJson<T extends object>(url: string | null, intervalMs: 
   }, [url]);
 
   useEffect(() => {
-    if (!url) return;
+    // 只延后自动轮询，保留缓存和工具完成、用户操作触发的显式 refresh。
+    if (!url || !autoPoll) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let stopped = false;
     let inFlight: Promise<void> | null = null;
     const load = (): Promise<void> => {
       // 回前台与定时器可能同时到点：等这一次的结果，不再多发一个请求。
       if (inFlight) return inFlight;
+      if (abortControllerRef.current) return Promise.resolve();
       inFlight = refresh().finally(() => { inFlight = null; });
       return inFlight;
     };
@@ -152,7 +154,9 @@ export function usePolledJson<T extends object>(url: string | null, intervalMs: 
     // 避免切换瞬间与 /context 争抢连接。
     const cached = readPolledCache<T>(url);
     const initialDelay = cached ? Math.max(0, nextDelay() - (Date.now() - cached.fetchedAt)) : 0;
-    if (initialDelay > 0) {
+    if (cached && initialDelay > 0) {
+      // 延后启动期间，另一面板可能刚为同一个项目取到了新快照。
+      setData(cached.data);
       timer = setTimeout(tick, initialDelay);
     } else {
       void tick();
@@ -166,7 +170,7 @@ export function usePolledJson<T extends object>(url: string | null, intervalMs: 
       if (timer) clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [nextDelay, refresh, url]);
+  }, [autoPoll, nextDelay, refresh, url]);
 
   return { data, error, refresh, setData, setError };
 }

@@ -8,8 +8,9 @@ const followCss = await readFile(new URL("./ChatScrollFollowButton.module.css", 
 const hookSource = await readFile(new URL("../hooks/useChatScrollFollow.ts", import.meta.url), "utf8");
 
 test("长会话仅在脱离最新消息且没有待恢复滚动位置时显示返回按钮", () => {
-  assert.match(windowSource, /!pendingScrollRestore && !isFollowingLatest && !isNearBottomLatest && \(\s*<ChatScrollFollowButton/);
-  assert.match(windowSource, /onClick=\{\(\) => scrollToLatest\("smooth"\)\}/);
+  assert.match(windowSource, /!pendingScrollRestore && \(historyWindow \|\| \(!isFollowingLatest && !isNearBottomLatest\)\) && \(\s*<ChatScrollFollowButton/);
+  assert.match(windowSource, /onClick=\{jumpToLatest\}/);
+  assert.match(windowSource, /if \(!historyWindow\) return scrollToLatest\("smooth"\);\s*returnToLatest\(\);/);
   assert.match(hookSource, /const \[isNearBottom, setIsNearBottom\] = useState\(true\)/);
 });
 

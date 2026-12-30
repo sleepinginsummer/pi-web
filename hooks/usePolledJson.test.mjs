@@ -7,8 +7,8 @@ import { createJiti } from "jiti";
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { usePolledJson, resetPolledJsonCacheForTests } = await jiti.import("./usePolledJson.ts");
 
-function Probe({ url, intervalMs = 60_000 }) {
-  const { data } = usePolledJson(url, intervalMs);
+function Probe({ url, intervalMs = 60_000, autoPoll = true }) {
+  const { data } = usePolledJson(url, intervalMs, autoPoll);
   return React.createElement("div", { "data-value": data?.value ?? "" }, data?.value ?? "empty");
 }
 
@@ -96,6 +96,21 @@ test("同一 URL 跨实例并发请求乱序返回时，旧序号不能覆盖新
   // 重新挂载单个实例，共享缓存必须保留 "newer"
   await React.act(() => root.render(React.createElement(Probe, { key: "c", url })));
   assert.equal(container.textContent, "newer");
+});
+
+test("等待首屏期间另一面板更新了共享缓存，启动时直接采用新快照", async (t) => {
+  const { container, requests, root, respond } = await setup(t);
+  const url = "/api/servers?cwd=shared";
+  const render = (autoPoll) => React.act(() => root.render(React.createElement(React.Fragment, null,
+    React.createElement(Probe, { key: "chat", url, autoPoll }),
+    React.createElement(Probe, { key: "panel", url }),
+  )));
+  await render(false);
+  assert.equal(requests.length, 1);
+  await respond(requests[0], { value: "running" });
+  await render(true);
+  assert.equal(requests.length, 1);
+  assert.equal(container.firstChild.textContent, "running");
 });
 
 test("轮询 ETag 命中 304 时保留快照，不解析空正文", async (t) => {

@@ -22,5 +22,5 @@ test("attention notification hook subscribes independently of the selected sessi
   assert.match(hookSource, /createStreamSource\("\/api\/agent\/attention\/events"\)/);
   assert.ok(/notifySessionRef\.current\(\s*title,\s*body,\s*event\.sessionId,/.test(hookSource), "全局关注通知应保留标题、正文和来源会话");
   assert.ok(/attentionNeedsReply\(event\.kind\)[\s\S]{0,80}?\{ tone: "attention" \}/.test(hookSource), "等用户回答的通知带黄色色条");
-  assert.match(hookSource, /: \{ showWhenActive: true \}/, "Leader 主动通知应允许在当前会话显示");
+  assert.match(hookSource, /: \{ showWhenActive: true, report: true \}/, "Leader 主动通知应允许在当前会话显示");
 });

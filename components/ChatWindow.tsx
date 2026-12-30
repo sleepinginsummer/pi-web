@@ -1,7 +1,7 @@
 "use client";
 import { registerAbortHandler } from "@/hooks/useKeyboardShortcuts";
 import { isHiddenRelation, SIDE_BOUNDARY_MESSAGE_TYPE } from "@/lib/session-family";
-import { freshDraftKey } from "@/lib/draft-store";
+import { freshDraftKey, notifyRecalledDraft, restoreDraftSubmission } from "@/lib/draft-store";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AgentMessage, AssistantContentBlock, AssistantMessage, BashExecutionMessage, ExtensionUiRequest, SessionInfo, SessionTreeNode, ToolResultMessage, WorktreeInfo, WorktreeState } from "@/lib/types";
@@ -34,13 +34,10 @@ import { LazyChatMinimap, LazyDirectoryPicker } from "./lazy";
 import { ChatScrollFollowButton } from "./ChatScrollFollowButton";
 import { ExtensionStatusBar } from "./ExtensionStatusBar";
 import { TerminalExtraKeys, useTerminalExtraKeysVisible, useTerminalModifiers } from "./TerminalExtraKeys";
-import { DevServersShelf } from "./DevServersShelf";
+import dynamic from "next/dynamic";
 import { ComposerContextPill } from "./ComposerContextPill";
 import { WorkspaceHud, type WorkspaceHudSubagentItem } from "./WorkspaceHud";
-import { useWorkspaceGit } from "@/hooks/useWorkspaceGit";
-import { useDevServers } from "@/hooks/useDevServers";
-import { useScheduledTasks } from "@/hooks/useScheduledTasks";
-import { useBackgroundCommands } from "@/hooks/useBackgroundCommands";
+import { useWorkspaceData } from "@/hooks/useWorkspaceData";
 import { collectSessionArtifacts, countSessionFileMutations, loadHiddenArtifactIds, saveHiddenArtifactIds, type SessionArtifact } from "@/lib/session-artifacts";
 import { TODO_WIDGET_KEY } from "@/lib/todo-widget";
 import { useI18n } from "@/hooks/useI18n";
@@ -83,10 +80,13 @@ import { stabilizeCompletedToolResults } from "@/lib/stable-tool-results";
 import { getFinalAnswerViews, keepWrittenFiles, type FinalAnswerViews } from "@/lib/turn-views";
 import { getFileName } from "@/lib/file-paths";
 import { NoticeShelf } from "./NoticeShelf";
-import { buildQuotedSelection } from "@/lib/quoted-selection";
+import { QuoteSelectionPopover } from "./QuoteSelectionPopover";
+import windowStyles from "./ChatWindow.module.css";
 import { phaseHint, phaseLabel } from "@/lib/chat-phase-label";
 import { errorMessage } from "@/lib/errors";
 
+// 底栏迟到时仅挂起它自己，保持消息列表与侧栏可见。
+const DevServersShelf = dynamic(() => import("./DevServersShelf").then((module) => module.DevServersShelf), { loading: () => null });
 const MAX_MOUNTED_HISTORY_GROUPS = 160;
 
 interface Props {
@@ -298,7 +298,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
 
 
   const {
-    loading, error, sendError, activeLeafId, messages, entryIds, branchTailEntryIds, messageKeys, liveUserEntryIds, historyCursor, streamingStore, hasEarlierMessages, loadingEarlierMessages, earlierPageFailed, earlierTurnCount,
+    loading, error, sendError, activeLeafId, messages: tailMessages, entryIds: tailEntryIds, branchTailEntryIds, messageKeys: tailMessageKeys, historyWindow, returnToLatest, liveUserEntryIds, historyCursor, streamingStore, hasEarlierMessages: hasEarlierPage, loadingEarlierMessages, earlierPageFailed, earlierTurnCount,
     agentRunning, bashRunning, pendingBash, modelState, modelActions, missingCwd, canForkMissingCwd, isModelScopeActive, allModelList, loadAllModels, toolPreset, customToolNames, activeToolNames, pinnedToolNames, toolSelectionKnown, toolSelectionPending, refreshTools,
     retryInfo, contextUsage, shadowMindEnabled, shadowMindAvailable, shadowMindTogglePending, forkingEntryId,
     isCompacting, compactError, compactResult, sessionStats,
@@ -318,9 +318,25 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     navigationKey, isNavigationActive, session, newSessionCwd, pendingNewSessionControl, onPendingNewSessionEvent, onSessionCreated, onSessionCreatedInBackground, onSessionListRefresh, onSessionForked, onSessionEnded, onToolEnd: handleChatToolEnd,
     onSideSession, onDebugSnapshotReaderChange, t, modelsRefreshKey, chatInputRef, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onToolsLoaderChange, onSessionStatsPanelOpen, onOpenSettings,
   });
-  const isStreaming = useStreamingSelector(streamingStore, selectIsStreaming);
+  const allMessages = historyWindow?.messages ?? tailMessages;
+  const allEntryIds = historyWindow?.entryIds ?? tailEntryIds;
+  const allMessageKeys = historyWindow?.entryIds ?? tailMessageKeys;
+  // Keep the three parallel arrays aligned for the transcript, task groups and minimap.
+  // The side boundary itself stays visible even when no inherited row is mounted.
+  const [expandedSideId, setExpandedSideId] = useState<string | null>(null);
+  const sideId = session?.id ?? "";
+  const boundary = useMemo(() => allMessages.findIndex((message) =>
+    message.role === "custom" && message.customType === SIDE_BOUNDARY_MESSAGE_TYPE), [allMessages]);
+  const hasInherited = boundary > 0 || (boundary === 0 && hasEarlierPage);
+  const collapsed = hasInherited && expandedSideId !== sideId;
+  const displayOffset = collapsed ? boundary : 0;
+  const messages = useMemo(() => displayOffset ? allMessages.slice(displayOffset) : allMessages, [allMessages, displayOffset]);
+  const entryIds = useMemo(() => displayOffset ? allEntryIds.slice(displayOffset) : allEntryIds, [allEntryIds, displayOffset]);
+  const messageKeys = useMemo(() => displayOffset ? allMessageKeys.slice(displayOffset) : allMessageKeys, [allMessageKeys, displayOffset]);
+  const hasEarlierMessages = hasEarlierPage && !collapsed;
+  const isStreaming = useStreamingSelector(streamingStore, selectIsStreaming) && !historyWindow;
   const hasStreamingContent = useStreamingSelector(streamingStore, selectHasStreamingContent);
-  const getStreamingMessage = useCallback(() => streamingStore.getState().streamingMessage, [streamingStore]);
+  const getStreamingMessage = useCallback(() => historyWindow ? null : streamingStore.getState().streamingMessage, [historyWindow, streamingStore]);
   const displayExtensionWidgets = useMemo(
     () => withTodoWidget(extensionWidgets, todos),
     [extensionWidgets, todos],
@@ -359,7 +375,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     session?.name || (session?.firstMessage !== "(no messages)" && session?.firstMessage) || t("i18n.newSession"),
     NOTIFICATION_TITLE_CHARS,
   );
-  const notificationPreview = getAssistantNotificationPreview(messages);
+  const notificationPreview = getAssistantNotificationPreview(historyWindow ? tailMessages : messages, t("i18n.taskFailed"));
   // Subagent runs, side chats, and non-leader team members finish silently: they owe no sound or notification.
   const completionNotificationsEnabled = !isHiddenRelation(session?.relation) && !suppressCompletionNotifications;
   useCompletionEffects({
@@ -396,156 +412,32 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     else setForkPickerOpen(false);
   }, [forkIntoCwd]);
 
-  const [quotedSelection, setQuotedSelection] = useState<{
-    text: string;
-    top: number;
-    left: number;
-  } | null>(null);
-  const [quoteInputOpen, setQuoteInputOpen] = useState(false);
-  const [quoteSubmitting, setQuoteSubmitting] = useState(false);
-  const [quoteError, setQuoteError] = useState<string | null>(null);
-  const quotePopoverRef = useRef<HTMLDivElement | null>(null);
-  const quoteChatInputRef = useRef<ChatInputHandle | null>(null);
-  const closeQuotedSelection = useCallback(() => {
-    setQuotedSelection(null);
-    setQuoteInputOpen(false);
-    setQuoteError(null);
-  }, []);
-
-  useEffect(() => {
-    if (!quoteSelectionEnabled) closeQuotedSelection();
-  }, [closeQuotedSelection, quoteSelectionEnabled]);
-
-  const captureQuotedSelection = useCallback(() => {
-    if (!quoteSelectionEnabled || quoteInputOpen) return;
-    const selection = window.getSelection();
-    const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
-    const root = messageContentRef.current;
-    if (!selection || selection.isCollapsed || !range || !root || !range.intersectsNode(root)) {
-      setQuotedSelection(null);
-      return;
-    }
-    // 将跨出消息列边界的选区裁剪到消息列内部，避免拖到输入框或空白处时整次选区作废或带入外部文本。
-    const clipped = range.cloneRange();
-    if (!root.contains(clipped.startContainer)) {
-      clipped.setStart(root, 0);
-    }
-    if (!root.contains(clipped.endContainer)) {
-      clipped.setEnd(root, root.childNodes.length);
-    }
-    const text = clipped.toString().trim();
-    if (!text) {
-      setQuotedSelection(null);
-      return;
-    }
-    const rawRect = clipped.getBoundingClientRect();
-    const rect = rawRect.width === 0 && rawRect.height === 0
-      ? (clipped.getClientRects()[0] ?? rawRect)
-      : rawRect;
-    setQuotedSelection({
-      text,
-      top: Math.min(window.innerHeight - 44, rect.bottom + 8),
-      left: Math.max(64, Math.min(window.innerWidth - 64, rect.left + rect.width / 2)),
-    });
-  }, [quoteInputOpen, quoteSelectionEnabled]);
-
-  useEffect(() => {
-    if (!quoteSelectionEnabled) return;
-    const onPointerUp = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target && quotePopoverRef.current?.contains(target)) return;
-      captureQuotedSelection();
-    };
-    const onSelectionChange = () => {
-      if (quoteInputOpen) return;
-      const selection = window.getSelection();
-      if (!selection || selection.isCollapsed) {
-        setQuotedSelection(null);
-      }
-    };
-    document.addEventListener("pointerup", onPointerUp, true);
-    document.addEventListener("selectionchange", onSelectionChange);
-    return () => {
-      document.removeEventListener("pointerup", onPointerUp, true);
-      document.removeEventListener("selectionchange", onSelectionChange);
-    };
-  }, [captureQuotedSelection, quoteInputOpen, quoteSelectionEnabled]);
-
-  useEffect(() => {
-    if (!quoteInputOpen || !quotedSelection) return;
-    quoteChatInputRef.current?.insertIfEmpty(buildQuotedSelection(quotedSelection.text));
-  }, [quoteInputOpen, quotedSelection]);
-
-  useLayoutEffect(() => {
-    const popover = quotePopoverRef.current;
-    if (!popover || !quotedSelection) return;
-    const viewport = window.visualViewport;
-    const position = () => {
-      const rect = popover.getBoundingClientRect();
-      const top = viewport?.offsetTop ?? 0;
-      const left = viewport?.offsetLeft ?? 0;
-      popover.style.top = `${Math.max(top + 8, Math.min(quotedSelection.top, top + (viewport?.height ?? window.innerHeight) - rect.height - 8))}px`;
-      popover.style.left = `${Math.max(left + 8, Math.min(quotedSelection.left - rect.width / 2, left + (viewport?.width ?? window.innerWidth) - rect.width - 8))}px`;
-    };
-    position();
-    const observer = new ResizeObserver(position);
-    observer.observe(popover);
-    window.addEventListener("resize", position);
-    viewport?.addEventListener("resize", position);
-    viewport?.addEventListener("scroll", position);
-    return () => {
-      observer.disconnect();
-      window.removeEventListener("resize", position);
-      viewport?.removeEventListener("resize", position);
-      viewport?.removeEventListener("scroll", position);
-    };
-  }, [quoteError, quoteInputOpen, quotedSelection]);
-
-  useEffect(() => {
-    if (!quotedSelection) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (!quoteInputOpen && !quotePopoverRef.current?.contains(event.target as Node)) closeQuotedSelection();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing) return;
-      event.preventDefault();
-      event.stopPropagation();
-      if (!quoteSubmitting) closeQuotedSelection();
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [closeQuotedSelection, quotedSelection, quoteInputOpen, quoteSubmitting]);
-
-  const quoteSelectionHere = useCallback(() => {
-    if (!quotedSelection) return;
-    chatInputRef?.current?.insertQuote(buildQuotedSelection(quotedSelection.text));
-    closeQuotedSelection();
-  }, [chatInputRef, closeQuotedSelection, quotedSelection]);
-
-  const askSelectionInSideChat = useCallback(async (prompt: string) => {
-    if (quoteSubmitting || !prompt.trim() || !quotedSelection) return;
-    setQuoteSubmitting(true);
-    setQuoteError(null);
+  const startQuotedSideChat = useCallback((prompt: string, quote: string) => {
     unlockAudio();
-    try {
-      const refusal = await startSideChat(prompt, quotedSelection.text);
-      if (!refusal) {
-        closeQuotedSelection();
-        return;
+    return startSideChat(prompt, quote);
+  }, [startSideChat, unlockAudio]);
+
+  // ProcessDetailsGroup owns its expansion state. Measure the sticky button
+  // before its click folds the group, then keep it at the same viewport point.
+  const holdProcessHeader = useCallback((event: React.MouseEvent<HTMLDivElement>) => {
+    const header = event.target instanceof Element
+      ? event.target.closest<HTMLElement>(".process-details-summary[aria-expanded=true]") : null;
+    const container = scrollContainerRef.current;
+    if (!header || !container) return;
+    const top = header.getBoundingClientRect().top;
+    requestAnimationFrame(() => {
+      if (header.isConnected && header.getAttribute("aria-expanded") === "false") {
+        container.scrollTop += header.getBoundingClientRect().top - top;
       }
-      quoteChatInputRef.current?.prependDraft({ value: prompt, images: [] });
-      setQuoteError(refusal);
-    } catch (error) {
-      quoteChatInputRef.current?.prependDraft({ value: prompt, images: [] });
-      setQuoteError(errorMessage(error));
-    } finally {
-      setQuoteSubmitting(false);
-    }
-  }, [quotedSelection, quoteSubmitting, closeQuotedSelection, startSideChat, unlockAudio]);
+    });
+  }, [scrollContainerRef]);
+
+  const scrollTranscript = useCallback((direction: "up" | "down") => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    pauseFollowing();
+    container.scrollBy({ top: container.clientHeight * (direction === "up" ? -0.9 : 0.9) });
+  }, [pauseFollowing, scrollContainerRef]);
 
   // The composer's Side chat button: its draft goes back on a refusal, as a failed send's does.
   const askInSideChat = useCallback(async (message: string) => {
@@ -633,6 +525,23 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const transcriptRowsRef = useRef<HTMLElement | null>(null);
   const attachTranscriptRows = useSkipOffscreenRows(transcriptRowsRef);
   const prevScrollDistanceRef = useRef<number | null>(null);
+  const toggleSideContext = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (container) {
+      pauseFollowing();
+      prevScrollDistanceRef.current = captureScrollDistance(container.scrollHeight, container.scrollTop);
+    }
+    if (!collapsed) setRenderWindow({ key: renderWindowKey, count: visibleCount, offset: 0 });
+    setExpandedSideId(collapsed ? sideId : null);
+  }, [collapsed, pauseFollowing, renderWindowKey, scrollContainerRef, sideId, visibleCount]);
+  const viewingHistoryRef = useRef(false);
+  viewingHistoryRef.current = Boolean(historyWindow);
+  const jumpToLatest = useCallback(() => {
+    if (!historyWindow) return scrollToLatest("smooth");
+    returnToLatest();
+    setRenderWindow({ key: renderWindowKey, count: VISIBLE_PAGE_SIZE, offset: 0 });
+    requestAnimationFrame(() => scrollToLatest("instant"));
+  }, [historyWindow, renderWindowKey, returnToLatest, scrollToLatest]);
   const [searchLoading, setSearchLoading] = useState(false);
   const searchTargetRef = useRef(searchTarget);
   searchTargetRef.current = searchTarget;
@@ -659,7 +568,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     const content = transcriptRowsRef.current;
     if (!sessionId || !onScrollPositionChange || !container || !content || pendingScrollRestoreRef.current) return;
     // 旧历史虚拟窗口的 DOM 底部不等于整段会话末尾，不能覆盖阅读锚点。
-    const renderWindowAtTail = historyGroupWindowRef.current.end >= historyGroupWindowRef.current.total;
+    const renderWindowAtTail = !viewingHistoryRef.current && historyGroupWindowRef.current.end >= historyGroupWindowRef.current.total;
     if (renderWindowAtTail && isScrollAtTail(container.scrollTop, container.clientHeight, container.scrollHeight)) {
       onScrollPositionChange(sessionId, { atBottom: true });
       return;
@@ -736,7 +645,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       return;
     }
     restoreLoadPositionRef.current = position;
-    void loadEarlierMessages().then((loaded) => {
+    void loadUntilEntryId(position.anchorEntryId).then((loaded) => {
       if (restoreLoadPositionRef.current !== position) return;
       if (!loaded) {
         scrollToLatest("instant");
@@ -746,7 +655,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     }).finally(() => {
       if (restoreLoadPositionRef.current === position) restoreLoadPositionRef.current = null;
     });
-  }, [entryIds, hasEarlierMessages, loadEarlierMessages, loading, loadingEarlierMessages, messages.length, pendingScrollRestore, renderWindowKey, scrollToLatest, searchTarget]);
+  }, [entryIds, hasEarlierMessages, loadUntilEntryId, loading, loadingEarlierMessages, messages.length, pendingScrollRestore, renderWindowKey, scrollToLatest, searchTarget]);
 
   useLayoutEffect(() => {
     const position = pendingScrollRestore;
@@ -779,24 +688,24 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       return;
     }
     if (sessionBusy || isCompacting || loadingEarlierMessages) return;
-    if (hasEarlierMessages) {
-      setSearchLoading(true);
-      void loadEarlierMessages().then((loaded) => {
-        if (!loaded && searchTargetRef.current === searchTarget) onSearchTargetHandled?.(searchTarget);
-      }).finally(() => setSearchLoading(false));
-      return;
-    }
-    if (session?.relation?.kind !== "side" || searchBranchAttemptRef.current === searchTarget) {
+    if (searchBranchAttemptRef.current === searchTarget || (collapsed && allEntryIds.includes(searchTarget.entryId))) {
       onSearchTargetHandled?.(searchTarget);
       return;
     }
-    // 搜索会返回侧聊旧分支的命中。沿活动分支翻到头后，切到目标所在的分支再定位。
-    searchBranchAttemptRef.current = searchTarget;
     setSearchLoading(true);
-    void handleNavigate(searchTarget.entryId).then((loaded) => {
-      if (!loaded && searchTargetRef.current === searchTarget) onSearchTargetHandled?.(searchTarget);
+    prevScrollDistanceRef.current = null;
+    pauseFollowing();
+    let offBranch = false;
+    void loadUntilEntryId(searchTarget.entryId, () => { offBranch = true; }).then(async (loaded) => {
+      if (loaded || searchTargetRef.current !== searchTarget) return;
+      // 只有确认不在当前分支的侧聊命中才切树，超时或冲突保持原分支。
+      if (offBranch && session?.relation?.kind === "side") {
+        searchBranchAttemptRef.current = searchTarget;
+        if (await handleNavigate(searchTarget.entryId)) return;
+      }
+      if (searchTargetRef.current === searchTarget) onSearchTargetHandled?.(searchTarget);
     }).finally(() => setSearchLoading(false));
-  }, [entryIds, handleNavigate, hasEarlierMessages, isCompacting, loadEarlierMessages, loading, loadingEarlierMessages, onSearchTargetHandled, renderWindowKey, searchLoading, searchTarget, session?.relation?.kind, sessionBusy]);
+  }, [allEntryIds, collapsed, entryIds, handleNavigate, isCompacting, loadUntilEntryId, loading, loadingEarlierMessages, onSearchTargetHandled, pauseFollowing, renderWindowKey, searchLoading, searchTarget, session?.relation?.kind, sessionBusy]);
 
   useEffect(() => {
     if (!pendingSearchScroll || pendingSearchScroll !== searchTarget) return;
@@ -807,6 +716,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
         ?? container?.querySelector<HTMLElement>(selector);
       if (element) {
         element.scrollIntoView({ block: "start", behavior: "instant" });
+        const header = element.closest("[data-process-details]")?.querySelector<HTMLElement>(".process-details-summary[aria-expanded=true]");
+        if (container && header) container.scrollTop -= header.offsetHeight;
         element.animate(
           [{ backgroundColor: "var(--bg-selected)" }, { backgroundColor: "transparent" }],
           { duration: 2500 },
@@ -878,7 +789,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     if (!container) return;
     container.scrollTop = restoreScrollTop(container.scrollHeight, prevScrollDistanceRef.current);
     prevScrollDistanceRef.current = null;
-  }, [messages.length, renderWindow.offset, visibleCount, scrollContainerRef]);
+  }, [collapsed, messages.length, renderWindow.offset, visibleCount, scrollContainerRef]);
 
   // 历史页还在加载时持续跟随读者自己的滚动，重新记录距底部距离：
   // 恢复时保住的是读者此刻正在看的位置，而不是哨兵出现时的那一行（#2046）。
@@ -939,6 +850,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   // @mention the agent can read from disk. The composer's attach button takes
   // the same path, and it no longer needs a session cwd, so it works on phones
   // and before the first project is chosen.
+  const uploadDraftKey = session?.id ?? (newSessionCwd ? freshDraftKey(newSessionCwd) : null);
+  const uploadDraftKeyRef = useRef(uploadDraftKey);
+  uploadDraftKeyRef.current = uploadDraftKey;
   const uploadDroppedItems = useCallback(async (dropped: readonly DroppedItem[]) => {
     const { items, failed } = await collectDroppedItems(dropped);
     for (const failure of failed) {
@@ -953,7 +867,13 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       const paths = data.paths ?? [];
       // 服务端给了绝对路径（重名时名字可能已经变成 "x (1).pdf"），带空格的加引号。
       const mentions = paths.map((filePath) => buildAtMentionText(filePath, false)).join("");
-      if (mentions) chatInputRef?.current?.insertText(mentions);
+      // The shared input ref may belong to a different chat by the time the upload ends.
+      if (mentions && mountedRef.current && uploadDraftKeyRef.current === uploadDraftKey && chatInputRef?.current) {
+        chatInputRef.current.insertText(mentions);
+      } else if (mentions && uploadDraftKey) {
+        restoreDraftSubmission(uploadDraftKey, mentions);
+        notifyRecalledDraft(uploadDraftKey, { value: mentions, images: [] });
+      }
       if (paths.length > 0) {
         addNotice({ type: "success", message: t("chat.dropUploaded", { count: paths.length }) });
         onFilesUploaded?.();
@@ -964,7 +884,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     } catch (uploadError) {
       addNotice({ type: "error", message: t("chat.dropFailed", { message: errorMessage(uploadError) }) });
     }
-  }, [addNotice, chatInputRef, onFilesUploaded, t]);
+  }, [addNotice, chatInputRef, onFilesUploaded, t, uploadDraftKey]);
 
   const onDrop = useCallback((items: DroppedItem[], session?: SessionReferenceTarget, mention?: string) => {
     // A dragged session row quotes it: it joins the composer as a chip and its
@@ -990,7 +910,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
 
   const messageCwd = session?.cwd ?? newSessionCwd ?? undefined;
-  const turnAnchors = useMemo(() => getTurnAnchors(messages, { openTail: agentRunning || isStreaming }), [messages, agentRunning, isStreaming]);
+  const turnAnchors = useMemo(() => getTurnAnchors(messages, { openTail: !historyWindow && (agentRunning || isStreaming) }), [messages, historyWindow, agentRunning, isStreaming]);
   const taskSources = useMemo(() => taskReturnSources(messages), [messages]);
 
   /**
@@ -1017,7 +937,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       }}
       onRevealHistory={revealHistoryForMinimap}
       onLoadUntilEntry={loadUntilEntryId}
-      turnsBefore={earlierTurnCount}
+      hasNewerHistory={Boolean(historyWindow?.newerEntryId)}
+      turnsBefore={collapsed ? 0 : earlierTurnCount}
       turnAnchors={turnAnchors}
       {...extra}
     />
@@ -1160,11 +1081,13 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
     }
     return [];
   }, [matchedWorktreeState, messageCwd, newSessionWorktrees, session]);
-  const workspaceGit = useWorkspaceGit(panel ? null : messageCwd, gitRefreshTick);
-  // 浮卡与底栏共用同一批轮询状态，避免重复请求，操作结果两处实时同步
-  const sharedDevServers = useDevServers(panel ? null : messageCwd);
-  const sharedScheduled = useScheduledTasks(panel ? null : messageCwd);
-  const sharedBackground = useBackgroundCommands(panel ? null : messageCwd);
+  const { started: workspaceStarted, start: startWorkspace, workspaceGit, sharedDevServers, sharedScheduled, sharedBackground } =
+    useWorkspaceData(messageCwd, !loading && !error, panel, gitRefreshTick);
+  const hasShelfContent = useMemo(() => Boolean(
+    sharedDevServers.data?.servers?.length || sharedDevServers.data?.errors?.length
+    || (session?.id && (sharedScheduled.data?.tasks?.some((task) => task.sessionId === session.id)
+      || sharedBackground.data?.commands?.some((command) => command.sessionId === session.id))),
+  ), [session?.id, sharedBackground.data, sharedDevServers.data, sharedScheduled.data]);
   activityRefreshRef.current = (toolName) => {
     // 工具创建的活动立即补读；其他页面/进程创建的活动由可见页轮询发现。
     const bundled = toolName === "codemode" || toolName === "mcp";
@@ -1218,7 +1141,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       setServerArtifacts(null);
       return;
     }
-    if (loading) return;
+    if (loading || !workspaceStarted) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       fetch(`/api/sessions/${encodeURIComponent(session.id)}/artifacts`, {
@@ -1241,7 +1164,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       clearTimeout(timer);
       controller.abort();
     };
-  }, [artifactRefreshTick, liveArtifactSignature, loading, panel, session?.id]);
+  }, [artifactRefreshTick, liveArtifactSignature, loading, panel, session?.id, workspaceStarted]);
 
   const handleWorkspaceSwitchBranch = useCallback(async (branch: string) => {
     const result = await workspaceGit.switchBranch(branch);
@@ -1310,6 +1233,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   const canCreateWorktreeHere = Boolean(onCreateWorktree && matchedWorktreeState);
   const composerLeadingToolbar = !panel && messageCwd ? (
     <ComposerContextPill
+      onWorkspaceIntent={startWorkspace}
       cwd={messageCwd}
       isNewSession={!session}
       git={workspaceGit}
@@ -1323,6 +1247,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
 
   const workspaceHudElement = !panel && messageCwd ? (
     <WorkspaceHud
+      autoPoll={workspaceStarted}
+      onWorkspaceIntent={startWorkspace}
       cwd={messageCwd}
       sessionId={session?.id}
       isNewSession={!session}
@@ -1363,6 +1289,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
       onSend={handleSend}
       sendError={sendError}
       onAbort={handleAbort}
+      onScrollTranscript={isEmptyNew ? undefined : scrollTranscript}
       onSideChat={onSideSession && !isHiddenRelation(session?.relation) ? askInSideChat : undefined}
       onQueuedSubmit={agentRunning ? handleQueuedSubmit : undefined}
       isStreaming={sessionBusy}
@@ -1563,7 +1490,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
 
   return (
     <div
-      className="chat-window chat-content relative flex h-full min-w-0 flex-col overflow-hidden"
+      className={`chat-window chat-content relative flex h-full min-w-0 flex-col overflow-hidden ${windowStyles.window}`}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1687,7 +1614,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                 <div style={{ display: "flex", alignItems: "baseline", gap: 10, minWidth: 0, overflow: "hidden" }}>
                   <span style={{ fontSize: 28, fontWeight: 700, letterSpacing: 0, color: "var(--text)", flexShrink: 0, whiteSpace: "nowrap" }}>π</span>
                   <span style={{ fontSize: 22, color: "var(--text)", fontWeight: 700, letterSpacing: 0, flexShrink: 0, whiteSpace: "nowrap" }}>Pi Web</span>
-                  <NewSessionUpdateLink label={(version) => t("appUpdate.releaseNotes", { version })} />
+                  {workspaceStarted && <NewSessionUpdateLink label={(version) => t("appUpdate.releaseNotes", { version })} />}
                 </div>
               </div>
             </div>
@@ -1718,10 +1645,11 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
         <div
           ref={scrollContainerRef}
           data-chat-scroll-container
+          data-chat-scroll=""
           className={`min-w-0 flex-1 overflow-x-hidden overflow-y-auto pt-4 [scrollbar-gutter:stable]${askDialogElement ? " chat-scroll-ask-reserve" : ""}`}
           style={{ visibility: pendingScrollRestore ? "hidden" : undefined }}
         >
-          <div className="chat-transcript-inset" style={{ padding: `0 ${CHAT_COLUMN_PADDING}px 38px ${isMobile ? CHAT_COLUMN_PADDING : CHAT_MINIMAP_LEFT_PADDING}px` }}>
+          <div className="chat-transcript chat-transcript-inset" style={{ padding: `0 ${CHAT_COLUMN_PADDING}px 38px ${isMobile ? CHAT_COLUMN_PADDING : CHAT_MINIMAP_LEFT_PADDING}px` }}>
             <div ref={messageContentRef} style={{ maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
             {(() => {
               const { visibleRefIndexByMessage, writtenFilesByFinalAssistant } = messageRenderIndex;
@@ -1759,7 +1687,9 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
               const revealTaskRange = (start: number, end: number) => taskReturnRevealToken(entryIds, start, end, taskRevealTargets);
               const renderMessage = (idx: number, options: { attachRef?: boolean; keyPrefix?: string; messageOverride?: AgentMessage; showTimestamp?: boolean; writtenFiles?: WrittenFile[]; visibleBlockOffset?: number; visibleBlockLimit?: number; hiddenProcessBlockCount?: number; recoverTruncation?: boolean; turnDurationMs?: number; withNotices?: boolean; finalAnswer?: boolean; taskReturnExpanded?: boolean; onToggleTaskReturn?: () => void; showModelLine?: boolean; showFooter?: boolean; tightGap?: boolean; hideStatus?: boolean } = {}): ReactNode => {
                 const msg = options.messageOverride ?? messages[idx];
-                if (msg.role === "custom" && msg.customType === SIDE_BOUNDARY_MESSAGE_TYPE) return <SideChatDivider key="side-chat-divider" />;
+                if (msg.role === "custom" && msg.customType === SIDE_BOUNDARY_MESSAGE_TYPE) {
+                  return <SideChatDivider key="side-chat-divider" hasInherited={hasInherited} expanded={!collapsed} onToggle={toggleSideContext} />;
+                }
                 if (isHiddenCustomMessage(msg)) return null;
                 // pi's notices.* (#1265): read from the stored message, not a turn view's copy.
                 const notices = options.withNotices === false ? [] : getTranscriptNotices(messages[idx]);
@@ -1849,7 +1779,7 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
               const { groups, liveTailStartIndex } = buildMessageRenderGroups(messages, {
                 isAnchor: (_message, index) => displayAnchors[index],
                 findFinalAssistantIndex,
-                busy: sessionBusy || isStreaming,
+                busy: !historyWindow && (sessionBusy || isStreaming),
                 lastAnchorIndex: displayAnchors.findLastIndex(Boolean),
               });
               // 只折独立的任务回合。流式、待回答问卷、未完成的工具和失败的模型回复保持可见。
@@ -2239,6 +2169,8 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                   if (!hidesEmptyProcess) {
                     nodes.push(
                       <div
+                        data-process-details=""
+                        onClickCapture={holdProcessHeader}
                         key={`process-group-${messageKeys[start] ?? start}-${seg.keySuffix}`}
                         ref={seg.refIdx === undefined ? undefined : (el) => { messageRefs.current[seg.refIdx!] = el; }}
                       >
@@ -2324,12 +2256,23 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
                     })}
                   </div>
                   {endIndex < groups.length && <div ref={endSentinelRef} className="py-3 text-center text-xs text-text-muted">{t("chat.jumpToLatest")}</div>}
+                  {historyWindow && endIndex === groups.length && (
+                    <div className="flex justify-center gap-4 py-3 text-xs text-accent">
+                      {historyWindow.newerEntryId && <button type="button" disabled={loadingEarlierMessages} onClick={() => {
+                        const next = historyWindow.newerEntryId!;
+                        void loadUntilEntryId(next).then((loaded) => {
+                          if (loaded) setPendingScrollRestore({ atBottom: false, anchorEntryId: next, anchorOffset: 16, oldestEntryId: historyCursor });
+                        });
+                      }}>{t("chat.loadNewer")}</button>}
+                      <button type="button" onClick={jumpToLatest}>{t("chat.scrollToLatest")}</button>
+                    </div>
+                  )}
                   {liveTailStartIndex === null && endIndex === groups.length && renderStreamingMessage()}
                 </>
               );
             })()}
 
-            {(agentRunning || isCompacting) && !hasStreamingContent && (agentPhase || isCompacting) && (
+            {!historyWindow && (agentRunning || isCompacting) && !hasStreamingContent && (agentPhase || isCompacting) && (
               <div className="break-words py-2 text-[13px] text-text-muted">
                 <span className="animate-[pulse_1.5s_infinite]">{phaseLabel(agentPhase, t, isCompacting, (queuedMessages?.steering.length ?? 0) + (queuedMessages?.followUp.length ?? 0), runningCommands[0])}</span>
                 {(() => {
@@ -2381,11 +2324,11 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
             </div>
           </div>
         </div>
-        {!pendingScrollRestore && !isFollowingLatest && !isNearBottomLatest && (
+        {!pendingScrollRestore && (historyWindow || (!isFollowingLatest && !isNearBottomLatest)) && (
           <ChatScrollFollowButton
             isMobile={isMobile}
             label={t("chat.jumpToLatest")}
-            onClick={() => scrollToLatest("smooth")}
+            onClick={jumpToLatest}
           />
         )}
         {isMobile
@@ -2394,88 +2337,12 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
           : pendingScrollRestore || messages.length === 0 ? null : renderMinimap({})}
       </div>
 
-      {quoteSelectionEnabled && quotedSelection && createPortal(
-        <div
-          ref={quotePopoverRef}
-          role={quoteInputOpen ? "dialog" : "toolbar"}
-          aria-label={t(quoteInputOpen ? "chat.newQuoteChat" : "chat.selectionActions")}
-          style={{
-            position: "fixed",
-            top: quotedSelection.top,
-            left: quotedSelection.left,
-            zIndex: 260,
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 3,
-            width: quoteInputOpen ? "min(420px, calc(100vw - 16px))" : undefined,
-            maxWidth: "calc(100vw - 16px)",
-            maxHeight: "calc(var(--app-viewport-height, 100dvh) - 16px)",
-            overflowY: "auto",
-            padding: quoteInputOpen ? 12 : 3,
-            border: "1px solid var(--border)",
-            borderRadius: 6,
-            background: "var(--bg)",
-            boxShadow: "0 2px 10px rgba(0,0,0,0.12)",
-          }}
-        >
-          {quoteInputOpen ? (
-            <fieldset
-              disabled={quoteSubmitting}
-              aria-busy={quoteSubmitting}
-              style={{ width: "100%", minWidth: 0, margin: 0, padding: 0, border: "none", display: "flex", flexDirection: "column", gap: 10 }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ flex: 1, minWidth: 0, fontSize: 12, fontWeight: 600 }}>{t("chat.askInSideChat")}</span>
-                <button type="button" className="file-viewer-icon-button" title={t("i18n.close")} aria-label={t("i18n.close")} disabled={quoteSubmitting} onClick={closeQuotedSelection} style={{ border: "none" }}>
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
-                </button>
-              </div>
-              <ChatInput
-                ref={quoteChatInputRef}
-                compact
-                onSend={askSelectionInSideChat}
-                onAbort={closeQuotedSelection}
-                isStreaming={false}
-                modelState={modelState}
-                modelActions={modelActions}
-              />
-              {quoteError && <div role="alert" style={{ color: "#dc2626", fontSize: 12, overflowWrap: "anywhere" }}>{quoteError}</div>}
-            </fieldset>
-          ) : <>
-          <button
-            type="button"
-            className="file-viewer-icon-button"
-            title={t("chat.quoteSelection")}
-            aria-label={t("chat.quoteSelection")}
-            onPointerDown={(event) => event.preventDefault()}
-            onClick={quoteSelectionHere}
-            style={{ width: "auto", height: 35, flex: "0 0 auto", gap: 5, padding: "0 10px", border: "none", fontSize: 12, fontWeight: 500 }}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z" />
-              <path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z" />
-            </svg>
-            <span>{t("chat.quoteSelection")}</span>
-          </button>
-          {onSideSession && !isHiddenRelation(session?.relation) && (
-            <button
-              type="button"
-              className="file-viewer-icon-button"
-              title={t("chat.askInSideChat")}
-              aria-label={t("chat.askInSideChat")}
-              onPointerDown={(event) => event.preventDefault()}
-              onClick={() => { setQuoteInputOpen(true); window.getSelection()?.removeAllRanges(); }}
-              style={{ width: "auto", height: 35, flex: "0 0 auto", gap: 5, padding: "0 10px", border: "none", fontSize: 12, fontWeight: 500 }}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M21 12a8 8 0 0 1-8 8H5.5a2 2 0 0 1-1.4-3.4A8 8 0 1 1 21 12z" />
-              </svg>
-              <span>{t("chat.askInSideChat")}</span>
-            </button>
-          )}
-          </>}
-        </div>,
-        document.body,
+      {quoteSelectionEnabled && (
+        <QuoteSelectionPopover
+          rootRef={messageContentRef}
+          chatInputRef={chatInputRef}
+          startSideChat={onSideSession && !isHiddenRelation(session?.relation) ? startQuotedSideChat : undefined}
+        />
       )}
 
       <div className="chat-main-pane relative flex min-h-0 flex-col">
@@ -2502,16 +2369,17 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
         widgets={displayExtensionWidgets}
         onCommand={handleSend}
         commandsDisabled={sessionBusy}
-        leading={(
+        // Keep the status bar's reserved height while the shelf is empty or loading.
+        leading={hasShelfContent ? (
           <DevServersShelf
             cwd={messageCwd}
             sessionId={session?.id}
             onOpenPreview={onOpenServerPreview}
-            sharedDevServers={panel ? undefined : sharedDevServers}
-            sharedScheduled={panel ? undefined : sharedScheduled}
-            sharedBackground={panel ? undefined : sharedBackground}
+            sharedDevServers={sharedDevServers}
+            sharedScheduled={sharedScheduled}
+            sharedBackground={sharedBackground}
           />
-        )}
+        ) : <Fragment />}
       />
       </>
       )}
@@ -2530,13 +2398,22 @@ export const ChatWindow = memo(function ChatWindow({ panel = false, onSideSessio
   );
 });
 
-function SideChatDivider() {
+function SideChatDivider({ hasInherited, expanded, onToggle }: {
+  hasInherited: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+}) {
   const { t } = useI18n();
   return (
     // Bottom margin only: the row above keeps its own gap (useSkipOffscreenRows).
     <div role="separator" className="mb-4 flex items-center gap-3 text-xs" style={{ color: "var(--text-dim)" }}>
       <span className="h-px flex-1" style={{ background: "var(--border)" }} />
-      <span>{t("sideChat.divider")}</span>
+      {hasInherited ? (
+        <button type="button" onClick={onToggle} aria-expanded={expanded} className={windowStyles.sideToggle}>
+          <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+          {t(expanded ? "sideChat.hideInherited" : "sideChat.showInherited")}
+        </button>
+      ) : <span>{t("sideChat.divider")}</span>}
       <span className="h-px flex-1" style={{ background: "var(--border)" }} />
     </div>
   );

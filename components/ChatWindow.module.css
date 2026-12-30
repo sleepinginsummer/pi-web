@@ -1,0 +1,59 @@
+.window :global(.chat-mobile-run-row) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 0 6px 6px;
+}
+
+/* Keep Stop outside the controls hidden by the phone keyboard. Labels can
+   wrap below the visible line where only the icons fit. */
+.window :global(.chat-mobile-run-row) > div {
+  min-width: 0;
+}
+.window :global(.chat-mobile-run-row) > div button {
+  min-width: 34px;
+  flex-wrap: wrap;
+  overflow: hidden;
+  justify-content: center;
+  white-space: nowrap;
+}
+.window :global(.chat-mobile-run-row) > div button svg {
+  flex-shrink: 0;
+  height: 30px;
+}
+.window :global(.chat-mobile-run-row) > button:first-child {
+  flex-shrink: 0;
+  min-width: 44px;
+  justify-content: center;
+}
+
+/* The transcript has pt-4. Nested card and fence controls stick under the
+   expanded process summary, whose height stays fixed even on a narrow screen. */
+.window [data-process-details] :global(.process-details-summary)[aria-expanded="true"] {
+  position: sticky;
+  top: calc(var(--spacing) * -4);
+  z-index: 3;
+  width: 100% !important;
+  height: 24px;
+  background: var(--bg) !important;
+}
+.window [data-process-details] :global(.process-details-summary)[aria-expanded="true"] ~ div {
+  --stuck-top: calc(24px - var(--spacing) * 4);
+  --card-stuck-top: var(--stuck-top);
+}
+
+.sideToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.sideToggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}

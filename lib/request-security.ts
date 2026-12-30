@@ -149,11 +149,11 @@ function isProxyRewrittenSameOrigin(request: Request, origin: string): boolean {
   return originAuthority !== null && originAuthority === normalizeAuthority(host);
 }
 
-/** Reject browser cross-site API requests while preserving non-browser clients. */
+/** Sibling ports and subdomains send same-site even on GETs without Origin. */
 export function isApiRequestOriginAllowed(request: Request): boolean {
   const origin = request.headers.get("origin");
   const fetchSite = request.headers.get("sec-fetch-site");
-  if (fetchSite === "cross-site") return false;
+  if (fetchSite !== null && fetchSite !== "same-origin" && fetchSite !== "none") return false;
   if (!origin) return true;
 
   const requestOrigin = getRequestOrigin(request);
@@ -211,7 +211,10 @@ export function isApiRequestAllowed(
 ): boolean {
   if (!isApiRequestHostAllowed(request, configuredHostnames)) return false;
   if (isUserInitiatedDocumentNavigation(request)) return true;
-  if (isSandboxedPreviewAssetRequest(request)) return true;
+  // Opaque previews report cross-site or omit Fetch Metadata on plain HTTP.
+  // A sibling origin must not inherit the raw asset exception.
+  const site = request.headers.get("sec-fetch-site");
+  if ((site === "cross-site" || site === null) && isSandboxedPreviewAssetRequest(request)) return true;
   return !shouldCheckApiRequestOrigin(request) || isApiRequestOriginAllowed(request);
 }
 

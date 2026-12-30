@@ -1,12 +1,14 @@
 import { NextResponse } from "next/server";
-import { buildSessionContext, openSessionManager, readSessionHeader, resolveSessionPath } from "@/lib/session-reader";
+import { buildSessionContext, countsTowardTail, getSessionSettings, readSessionHeader, resolveSessionPath } from "@/lib/session-reader";
+import { historyBranchMap, historyPageStart, historyTail, historyWindowAround } from "@/lib/session-page-budget";
+import { countTurnsBefore, turnAnchorShape } from "@/lib/session-turns";
 import { liveSessionBrowseVersion, readSessionBrowseSnapshot, sessionVersionEtag } from "@/lib/session-browse-snapshot";
 import { computeSessionTotalActiveMs } from "@/lib/session-timing";
 import { sinceCompactionThroughputFromEntries } from "@/lib/session-throughput";
 import { getRpcSession } from "@/lib/rpc-manager";
-import { getSessionContentIndex, readIndexedContextPage } from "@/lib/session-content-index";
+import { getSessionContentIndex, readIndexedContextPage, readIndexedTranscriptNotices } from "@/lib/session-content-index";
 import { sessionExternalWritePayload } from "@/lib/session-external-write";
-import { attachTranscriptNotices, hasAnyNoticeEnabled, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
+import { attachTranscriptNotices, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
 import type { SessionEntry } from "@/lib/types";
 import { readSessionShadowMindEnabled } from "@/lib/shadow-session-protocol";
 import { computeSessionStats } from "@/lib/session-stats";
@@ -24,7 +26,8 @@ export async function GET(
   // `tail` 按可见消息计数，同时限制原始记录数；`before` 不重复边界记录。
   const rawTail = Number(url.searchParams.get("tail"));
   const tail = Number.isFinite(rawTail) && rawTail > 0 ? Math.min(rawTail, 1000) : 50;
-  const before = url.searchParams.get("before") ?? undefined;
+  const before = url.searchParams.get("before") || undefined;
+  const through = url.searchParams.get("through") || undefined;
 
   try {
     const requestStartedAt = performance.now();
@@ -40,7 +43,7 @@ export async function GET(
       }
     }
     // 304 前置判断：存活会话只要版本没变就直接回，不必先建整棵树。
-    const ifNoneMatch = before ? null : req.headers.get("if-none-match");
+    const ifNoneMatch = before || through ? null : req.headers.get("if-none-match");
     if (ifNoneMatch) {
       const liveVersion = liveSessionBrowseVersion(id);
       if (liveVersion) {
@@ -59,7 +62,14 @@ export async function GET(
         }
       }
     }
-    const live = liveRpc?.isAlive() ? await readSessionBrowseSnapshot(id) : null;
+    // 定位只需要已有记录及叶子，不构造整棵浏览树，也不重新打开会话文件。
+    const targetManager = (through || before) && liveRpc?.isAlive() ? liveRpc.inner.sessionManager : null;
+    const live = targetManager ? {
+      entries: targetManager.getEntries() as unknown as SessionEntry[],
+      leafId: targetManager.getLeafId(),
+      version: liveSessionBrowseVersion(id)!,
+      cacheStatus: "live", resolveMs: 0, readMs: performance.now() - requestStartedAt,
+    } : liveRpc?.isAlive() ? await readSessionBrowseSnapshot(id) : null;
     const filePath = live ? null : await resolveSessionPath(id);
     if (!live && !filePath) {
       return NextResponse.json({ error: "Session not found" }, { status: 404 });
@@ -78,7 +88,7 @@ export async function GET(
       "X-Session-Cache": cacheStatus,
       "X-Session-Version": version,
     };
-    if (!before && req.headers.get("if-none-match") === etag) {
+    if (ifNoneMatch === etag) {
       return new Response(null, {
         status: 304,
         headers: {
@@ -89,46 +99,44 @@ export async function GET(
     }
 
     const indexed = filePath
-      ? await readIndexedContextPage(filePath, { leafId, before, tail }, indexedFile ?? undefined)
+      ? await readIndexedContextPage(filePath, { leafId, before, tail, through }, indexedFile ?? undefined)
       : null;
     if (indexed) version = indexed.version;
     readMs = live?.readMs ?? performance.now() - readStartedAt;
 
-    const activeLeafId = leafId ?? live?.leafId ?? indexed!.leafId;
+    const activeLeafId = leafId ?? (live ? live.leafId : indexed!.leafId);
     const contextStartedAt = performance.now();
-    // `before` is the oldest entry already on the client; fetch its ancestors
-    // only (excludeLeaf) so prepending the page does not duplicate `before`.
-    const entries = live?.entries ?? indexed!.entries;
-    const contextLeafId = live ? before ?? activeLeafId : entries.at(-1)?.id ?? null;
+    const liveById = live && (through || before) ? historyBranchMap(live.entries, activeLeafId) : null;
+    const start = liveById ? historyPageStart(liveById, activeLeafId, before) : undefined;
+    const window = !liveById ? undefined : through
+      ? historyWindowAround(liveById, start?.id ?? null, through, tail, countsTowardTail)
+      : { entries: historyTail(liveById, start, tail, countsTowardTail), newerEntryId: undefined };
+    if (indexed?.targetMissing || window === null) {
+      return NextResponse.json({ context: null, leafId: activeLeafId, version }, { headers: baseHeaders });
+    }
+    const entries = window?.entries ?? live?.entries ?? indexed!.entries;
+    const contextLeafId = live && !window ? activeLeafId : entries.at(-1)?.id ?? null;
     let context = buildSessionContext(entries, contextLeafId, {
       deferThinking,
       deferToolResultImages,
-      tail,
-      excludeLeaf: Boolean(before && live),
-      fullHistory: Boolean(before),
+      tail: through ? Math.max(1, entries.length) : tail,
+      fullHistory: Boolean(before || through),
       sessionId: id,
-      ...(indexed ? { effectiveSettings: indexed.settings } : {}),
+      ...(indexed ? { effectiveSettings: indexed.settings } : live && window ? { effectiveSettings: getSessionSettings(live.entries, before && start ? before : activeLeafId) } : {}),
     });
+    if (window && liveById && context.hasMore) context.turnsBefore = countTurnsBefore(liveById, window.entries, turnAnchorShape);
     // 索引路径只读到当前页，页内向上数不到更早的轮次；改用索引的完整祖先链（#791）。
     if (indexed && context.hasMore && context.oldestEntryId) context.turnsBefore = indexed.turnsBefore(context.oldestEntryId);
-    // pi 的 showCacheMissNotices（默认关闭）开启时才附带缓存/费用通知（#1265）。它们要对比整条分支上的
-    // 前后用量，索引路径只读了当前页，所以此时额外读取完整会话；关闭时索引路径不受影响。
-    const noticesCwd = live ? liveRpc!.cwd : (filePath ? readSessionHeader(filePath)?.cwd ?? "" : "");
-    if (noticesCwd && hasAnyNoticeEnabled(noticesCwd)) {
-      const fullEntries = live?.entries ?? openSessionManager(filePath!).getEntries();
-      context = attachTranscriptNotices(context, readSessionTranscriptNotices({
-        entries: fullEntries as unknown as SessionEntry[],
-        cwd: noticesCwd,
-        leafId: activeLeafId,
-        models: liveRpc?.inner.modelRuntime,
-      }));
-    }
+    const notices = live
+      ? readSessionTranscriptNotices({ entries: live.entries, cwd: liveRpc!.cwd, leafId: activeLeafId, models: liveRpc?.inner.modelRuntime })
+      : readIndexedTranscriptNotices(indexedFile!, readSessionHeader(filePath!)?.cwd ?? "", activeLeafId);
+    context = attachTranscriptNotices(context, notices);
     const contextMs = performance.now() - contextStartedAt;
     const payload = JSON.stringify({
       context,
       leafId: activeLeafId,
       // 翻旧页只扩展窗口，不更新累计值，也不必再遍历存活会话。
-      stats: before ? undefined : live
+      stats: before || through ? undefined : live
         ? computeSessionStats(sideOwnEntries(live.entries as unknown as SessionEntry[]))
         : indexed!.stats,
       totalActiveMs: live ? computeSessionTotalActiveMs(live.entries) : indexed!.totalActiveMs,
@@ -139,6 +147,7 @@ export async function GET(
       shadowMindEnabled: live ? readSessionShadowMindEnabled(live.entries) : indexed!.shadowMindEnabled,
       version,
       tail,
+      newerEntryId: window?.newerEntryId ?? indexed?.newerEntryId,
       before: before ?? null,
     });
 

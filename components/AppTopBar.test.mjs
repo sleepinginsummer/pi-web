@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import "./__fixtures__/css-modules.mjs";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import React from "react";

@@ -29,10 +29,12 @@ writeFileSync(
   spyPath,
   [
     'import React from "react";',
+    `export * from ${JSON.stringify(reactMarkdownEntry)};`,
     `import ReactMarkdown from ${JSON.stringify(reactMarkdownEntry)};`,
     "",
     "export default function ReactMarkdownSpy(props) {",
     "  globalThis.__reactMarkdownParseCount = (globalThis.__reactMarkdownParseCount ?? 0) + 1;",
+    "  globalThis.__parsedChars = (globalThis.__parsedChars ?? 0) + props.children.length;",
     "  return React.createElement(ReactMarkdown, props);",
     "}",
     "",
@@ -44,10 +46,94 @@ const jiti = createJiti(import.meta.url, {
   tsconfigPaths: true,
   alias: { "react-markdown": spyPath },
 });
-const { cleanup, render } = await import("@testing-library/react");
+const { cleanup, render, waitFor } = await import("@testing-library/react");
 const { MarkdownBody } = await jiti.import("./MarkdownBody.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
-const { splitStreamingMarkdown } = await jiti.import("@/lib/streaming-markdown-blocks");
+const { splitStreamingMarkdown, createStreamingMarkdownSplitter } = await jiti.import("@/lib/streaming-markdown-blocks");
+
+test("追加、回删、换文档与各类半行结构的增量切分等同从头扫描", () => {
+  const split = createStreamingMarkdownSplitter();
+  const parts = ["前文", "1. 列表\n   ```ts\n   x\n   ```", "```js\nx\n\n```", "<pre>\na\n\n</pre>",
+    "<!--\nx\n\n-->", "$$\nx\n\ny\n$$", "[a][x]", "> [x]: /url", "[^n]: note", "尾🌙"];
+  for (const eol of ["\n", "\r\n"]) {
+    const doc = parts.join("\n\n").replaceAll("\n", eol);
+    for (const step of [1, 7, 31]) {
+      const previous = [];
+      for (let end = 0; end < doc.length; end += step) {
+        const source = doc.slice(0, end);
+        const result = split(source);
+        assert.deepEqual(result, splitStreamingMarkdown(source));
+        previous.push([source, result]);
+      }
+      for (const [source, result] of previous.reverse()) {
+        assert.deepEqual(split(source), result);
+        assert.deepEqual(result, splitStreamingMarkdown(source));
+      }
+    }
+  }
+});
+
+test("普通长文复用已扫描前缀，定义到达后撤销，回删恢复", () => {
+  const split = createStreamingMarkdownSplitter();
+  const prefix = "普通段落。\n\n".repeat(500);
+  const frozen = split(prefix + "尾").blocks;
+  assert.equal(frozen.length, 500);
+  assert.equal(split(prefix + "尾巴").blocks, frozen);
+  assert.equal(split(prefix + "尾巴\n\n").blocks, frozen);
+  assert.deepEqual(split(prefix + "尾巴\n\n[x]: /url").blocks, []);
+  assert.deepEqual(split(prefix + "尾巴").blocks, frozen);
+});
+
+test("长尾大量追加时不等定时器就更新格式，替换同长度文档不沿用旧解析", () => {
+  const source = "甲".repeat(5000);
+  const { container, rerender } = render(element(source));
+  rerender(element(source + "**可见**"));
+  assert.ok(container.textContent.endsWith("**可见**"));
+  rerender(element(source + "**可见**" + "乙".repeat(2048)));
+  assert.equal(container.querySelector("strong")?.textContent, "可见");
+  rerender(element(source.replaceAll("甲", "丙") + "**替换**" + "丁".repeat(2048)));
+  assert.equal(container.querySelector("strong")?.textContent, "替换");
+  assert.ok(!container.textContent.includes("甲"));
+});
+
+test("前置简单定义由每块的真实解析器解析，追加不重新解析旧段", () => {
+  const definitions = "[ref]: https://example.org\r\n\r\n";
+  const text = definitions + "[链接][ref]\r\n\r\n".repeat(30);
+  const { container, rerender } = render(element(text));
+  globalThis.__parsedChars = 0;
+  rerender(element(text + "[ref]"));
+  assert.equal(container.querySelectorAll("a").length, 31);
+  assert.ok(globalThis.__parsedChars < 100, `解析了 ${globalThis.__parsedChars} 字符`);
+  const mixed = text + "[第二个][other]\n\n[other]: /other\n\n[ref]: /duplicate";
+  rerender(element(mixed));
+  assert.equal(container.querySelector("a").href, "https://example.org/");
+  assert.equal(container.querySelectorAll("a").length, 31);
+  assert.equal(container.querySelectorAll("a")[30]?.textContent, "第二个");
+});
+
+for (const prefix of ["", "[链接][x]\n\n[x]: https://example.org\n\n"]) {
+  test(`长尾每帧可见，暂停后解析，改写和结束立即同步 ${prefix ? "跨段引用" : "单段"}`, async () => {
+    let text = prefix + "正文".repeat(3000);
+    const { container, rerender } = render(element(text));
+    globalThis.__parsedChars = 0;
+    for (let frame = 0; frame < 20; frame++) {
+      text += `第${frame}帧 `;
+      rerender(element(text));
+      assert.ok(container.textContent.endsWith(`第${frame}帧 `) || container.textContent.endsWith(`第${frame}帧`));
+      if (prefix) assert.equal(container.querySelector("a")?.href, "https://example.org/");
+    }
+    assert.ok(globalThis.__parsedChars < text.length * 3, `解析了 ${globalThis.__parsedChars} 字符`);
+    rerender(element(text + "**暂停**"));
+    await waitFor(() => assert.equal(container.querySelector("strong")?.textContent, "暂停"));
+    rerender(element("**改写**"));
+    assert.equal(container.textContent, "改写");
+    rerender(element(text));
+    rerender(element(text + "**结束**"));
+    rerender(element(text + "**结束**", false));
+    const full = render(element(text + "**结束**", false));
+    assert.equal(container.innerHTML, full.container.innerHTML);
+  });
+}
 
 afterEach(() => {
   cleanup();
@@ -68,13 +154,35 @@ function blockDocument(tail) {
   return lines.join("\n");
 }
 
-function element(text) {
+function element(text, isStreaming = true) {
   // 每次渲染都传新的回调实例：块级 memo 不应该因为上游回调换身份而失效。
   return React.createElement(
     I18nProvider,
     null,
-    React.createElement(MarkdownBody, { isStreaming: true, cwd: "/tmp", onOpenFile() {} }, text),
+    React.createElement(MarkdownBody, { isStreaming, cwd: "/tmp", onOpenFile() {} }, text),
   );
+}
+
+if (process.env.MARKDOWN_BENCH) {
+  const prose = "普通段落包含 **重点**、`code` 和一些用于测试的正文。".repeat(6);
+  for (const [name, sample] of [
+    ["paragraphs", `${prose}\n\n`],
+    ["single", prose],
+    ["references", `[ref]: https://example.org\n\n${(`[链接][ref] ${prose}\n\n`).repeat(160)}`],
+  ]) test(`benchmark ${name}`, () => {
+    const text = sample.repeat(Math.ceil(30000 / sample.length)).slice(0, 30000);
+    const { rerender } = render(element("warmup"));
+    globalThis.__parsedChars = globalThis.__reactMarkdownParseCount = 0;
+    const times = [];
+    for (let end = 250; end <= text.length; end += 250) {
+      const start = performance.now();
+      rerender(element(text.slice(0, end)));
+      times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    console.log(name, { calls: globalThis.__reactMarkdownParseCount, chars: globalThis.__parsedChars,
+      totalMs: Math.round(times.reduce((a, b) => a + b)), p95Ms: times[113].toFixed(2), maxMs: times.at(-1).toFixed(2) });
+  });
 }
 
 test("首次渲染按块解析全文", () => {

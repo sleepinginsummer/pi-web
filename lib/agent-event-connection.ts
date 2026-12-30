@@ -1,3 +1,4 @@
+import { ToolOutputDecoder } from "./tool-output-delta";
 import type { AgentEventLike } from "./agent-event-wire";
 import type { DebugEventConnectionSnapshot, DebugStreamCloseReason } from "./debug-types";
 
@@ -213,6 +214,7 @@ export class AgentEventConnection {
     };
     this.current = connection;
 
+    const toolOutputs = new ToolOutputDecoder();
     source.onmessage = (message) => {
       if (this.current !== connection) return;
       connection.lastSeenAt = Date.now();
@@ -254,7 +256,9 @@ export class AgentEventConnection {
         return;
       }
       connection.events += 1;
-      this.options.onEvent(event);
+      const decoded = toolOutputs.decode(event);
+      if (!decoded) return;
+      this.options.onEvent(decoded);
       if (event.type === "connected" && this.lostSessionId === sessionId && this.current === connection) {
         this.lostSessionId = null;
         this.options.onResumed?.(sessionId);

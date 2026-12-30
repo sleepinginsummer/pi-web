@@ -46,13 +46,33 @@ async function flush() {
   await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function mount() {
+function mount(strict = false) {
   return render(React.createElement(I18nProvider, null,
     React.createElement(DirectoryPicker, {
       initialPath: "/first",
       onCancel() {},
       onSelect() {},
-    })));
+    })), { reactStrictMode: strict });
+}
+
+for (const strict of [true, false]) {
+  test(strict ? "严格模式首次打开只浏览一次" : "在途的相同路径提交只浏览一次，失败后可重试", async (t) => {
+    const pending = deferred();
+    const fetch = t.mock.method(globalThis, "fetch", () => pending.promise);
+    mount(strict);
+    const input = document.getElementById("directory-path");
+    if (!strict) fireEvent.submit(input.form);
+    assert.equal(fetch.mock.callCount(), 1);
+    input.blur();
+    await act(async () => pending.reject(new Error("denied")));
+    assert.ok(document.activeElement === input);
+    fetch.mock.mockImplementation(async () => jsonResponse({ path: "/physical" }));
+    await act(async () => { fireEvent.submit(input.form); });
+    assert.equal(fetch.mock.callCount(), 2);
+    assert.equal(input.value, "/physical");
+    await act(async () => { fireEvent.submit(input.form); });
+    assert.equal(fetch.mock.callCount(), 3);
+  });
 }
 
 test("迟到的目录列表响应不会覆盖最新一次浏览结果", async (t) => {

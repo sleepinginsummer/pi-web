@@ -1,58 +1,45 @@
 import { CONFIGURED_TOOL_PRESET, SETTINGS_BUILTIN_TOOLS, isToolPreset, type ToolPreset } from "./tool-presets";
 import { getBrowserStorage } from "./browser-storage";
 
-const STORAGE_KEY = "pi-tool-preset";
+// The old global pick would override defaultTools in unrelated projects.
+const PRESETS = "pi-web:tool-preset-by-project";
+const CUSTOM = "pi-web:custom-tools-by-project";
+type StorageLike = Pick<Storage, "getItem" | "setItem">;
 
-interface StorageLike {
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-}
-
-/**
- * Only an explicit pick from the tool dropdown is ever stored, so a missing value
- * means "never chose". Those users fall back to the configured preset rather than
- * silently pinning pi-web's four built-ins over settings.json defaultTools (#700).
- */
-export function getPreferredToolPreset(
-  storage: StorageLike | null = getBrowserStorage(),
-): ToolPreset {
-  if (!storage) return CONFIGURED_TOOL_PRESET;
+function readMap(storage: StorageLike | null, key: string): Record<string, unknown> {
   try {
-    const value = storage.getItem(STORAGE_KEY);
-    return isToolPreset(value) ? value : CONFIGURED_TOOL_PRESET;
+    const map: unknown = JSON.parse(storage?.getItem(key) ?? "null");
+    if (map && typeof map === "object" && !Array.isArray(map)) return { ...map };
   } catch {
-    return CONFIGURED_TOOL_PRESET;
+    // Storage can be blocked or contain a malformed record.
   }
+  return {};
 }
 
-export function setPreferredToolPreset(
-  preset: ToolPreset,
-  storage: StorageLike | null = getBrowserStorage(),
-): void {
-  if (!storage) return;
+function remember(storage: StorageLike | null, key: string, projectKey: string, value: unknown): void {
+  if (!storage || !projectKey) return;
   try {
-    storage.setItem(STORAGE_KEY, preset);
+    storage.setItem(key, JSON.stringify({ ...readMap(storage, key), [projectKey]: value }));
   } catch {
-    // Browser storage is best-effort.
+    // Preferences are best-effort.
   }
 }
 
-const CUSTOM_TOOLS_STORAGE_KEY = "pi-web:custom-tools";
-
-export function getPreferredCustomTools(): string[] | null {
-  try {
-    const stored: unknown = JSON.parse(getBrowserStorage()?.getItem(CUSTOM_TOOLS_STORAGE_KEY) ?? "null");
-    if (!Array.isArray(stored) || stored.length === 0 || stored.some((tool) => !SETTINGS_BUILTIN_TOOLS.includes(tool))) return null;
-    return [...new Set(stored as string[])];
-  } catch {
-    return null;
-  }
+export function getPreferredToolPreset(projectKey: string, storage: StorageLike | null = getBrowserStorage()): ToolPreset {
+  const value = readMap(storage, PRESETS)[projectKey];
+  return isToolPreset(value) ? value : CONFIGURED_TOOL_PRESET;
 }
 
-export function setPreferredCustomTools(tools: readonly string[] | null): void {
-  try {
-    getBrowserStorage()?.setItem(CUSTOM_TOOLS_STORAGE_KEY, JSON.stringify(tools));
-  } catch (error) {
-    console.warn("[pi-web] 无法保存自定义工具选择", error);
-  }
+export function setPreferredToolPreset(projectKey: string, preset: ToolPreset, storage: StorageLike | null = getBrowserStorage()): void {
+  remember(storage, PRESETS, projectKey, preset);
+}
+
+export function getPreferredCustomTools(projectKey: string, storage: StorageLike | null = getBrowserStorage()): string[] | null {
+  const tools = readMap(storage, CUSTOM)[projectKey];
+  if (!Array.isArray(tools) || tools.length === 0 || tools.some((tool) => !SETTINGS_BUILTIN_TOOLS.includes(tool))) return null;
+  return [...new Set<string>(tools)];
+}
+
+export function setPreferredCustomTools(projectKey: string, tools: readonly string[] | null, storage: StorageLike | null = getBrowserStorage()): void {
+  remember(storage, CUSTOM, projectKey, tools);
 }

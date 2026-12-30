@@ -12,8 +12,9 @@ import type { SessionEntry as PiSessionEntry } from "@earendil-works/pi-coding-a
 import { normalizeToolCalls } from "./normalize";
 import { getThinkingPreview } from "./message-display";
 import { withoutMessageSignatures } from "./message-signatures";
+import { withoutRepeatedToolDetails } from "./tool-result-display";
 import { countTurnsBefore, turnAnchorShape } from "./session-turns";
-import { createPageWalker } from "./session-page-budget";
+import { historyBranchMap, historyTail, historyWindowAround } from "./session-page-budget";
 import { projectIdentityKey } from "./project-identity";
 import { sessionPathKey } from "./session-path";
 import { skillExpansionToCommand } from "./slash-display";
@@ -941,6 +942,8 @@ export interface BuildSessionContextOptions {
   deferToolResultImages?: boolean;
   tail?: number;
   excludeLeaf?: boolean;
+  /** 搜索定位时只投影目标附近的一页。 */
+  through?: string;
   /** Session id used to build lazy URLs for historical tool-result images. */
   sessionId?: string;
   /** 持久化索引沿完整祖先链解析出的有效设置，避免分页时读取无关消息正文。 */
@@ -991,69 +994,45 @@ export function buildSessionContext(
 ): SessionContext {
   const { tail, excludeLeaf } = options;
   // Restrict SDK conversion and the response payload to the requested page.
-  const sliced = tail && tail > 0 ? sliceActiveBranch(entries, leafId ?? null, tail, excludeLeaf) : entries;
+  const sliced = tail && tail > 0 ? sliceActiveBranch(entries, leafId ?? null, tail, excludeLeaf, options.through) : entries;
   const byId = new Map<string, SessionEntry>();
   for (const e of sliced) byId.set(e.id, e);
 
   const piEntries = sliced as unknown as PiSessionEntry[];
-  const contextEntries = options.fullHistory
-    ? readFullBranchEntries(sliced, excludeLeaf ? sliced.at(-1)?.id : leafId)
+  const fullHistory = options.fullHistory || Boolean(tail && tail > 0 && options.through && byId.has(options.through));
+  const contextEntries = fullHistory
+    ? (tail && tail > 0 ? piEntries : readFullBranchEntries(sliced, excludeLeaf ? sliced.at(-1)?.id : leafId))
     : piBuildContextEntries(
       piEntries,
       leafId,
       byId as unknown as Map<string, PiSessionEntry>,
     );
-  // SDK 上下文会过滤扩展 custom 条目；将当前压缩边界之后的可见 Shadow 事件
-  // 按原始分支位置补回，避免升级 SDK 后生命周期卡片从历史记录中消失。
-  const contextEntryIds = new Set(contextEntries.map((entry) => entry.id));
+  // SDK 决定哪些记录可见，顺序仍按原始分支，压缩卡片留在发生的位置。
+  // 已按祖先链切过的完整历史页直接投影，避免长距离定位时再次建表和排序。
+  const visible = contextEntries === piEntries ? null : new Set(contextEntries.map((entry) => entry.id));
   const latestCompactionIndex = sliced.findLastIndex((entry) => entry.type === "compaction");
-  const visibleCustomEntries = options.fullHistory ? [] : sliced.filter((entry, index) => (
-    index > latestCompactionIndex
-    && !contextEntryIds.has(entry.id)
-    && entry.type === "custom"
-    && entry.customType === "shadow-mind-event"
-  ));
-  const mergedContextEntries = [...contextEntries];
-  for (const customEntry of visibleCustomEntries) {
-    const rawIndex = sliced.findIndex((entry) => entry.id === customEntry.id);
-    const nextVisible = sliced.slice(rawIndex + 1).find((entry) => contextEntryIds.has(entry.id));
-    const insertAt = nextVisible
-      ? mergedContextEntries.findIndex((entry) => entry.id === nextVisible.id)
-      : mergedContextEntries.length;
-    mergedContextEntries.splice(insertAt < 0 ? mergedContextEntries.length : insertAt, 0, customEntry as unknown as PiSessionEntry);
-  }
-
-  // Convert the SDK-selected context entries and their IDs together. This keeps
-  // fork/navigation targets aligned.
   const shadowRunMetadata = collectShadowRunMetadata(sliced);
-  /*
-   * SDK 把最新压缩投影到消息列表最前，但时间线里它发生在保留消息之后。
-   * 按原始分支顺序重排后，压缩卡片回到它真实的位置：其后还没有新消息时就是末尾，
-   * 也就是用户点「压缩」的地方，不会被挪到上下文开头几屏之外。
-   */
-  const branchOrder = new Map(sliced.map((entry, index) => [entry.id, index] as const));
-  const projected = mergedContextEntries.flatMap((entry) => {
-    const localEntry = entry as unknown as SessionEntry;
-    const message = entryToUiMessage(localEntry, options, shadowRunMetadata);
-    // 排序是稳定的：分支里查不到的条目保持投影顺序，不会被重排打乱。
-    return message ? [{ message, entryId: localEntry.id }] : [];
-  });
-  projected.sort((left, right) => (
-    (branchOrder.get(left.entryId) ?? Number.MAX_SAFE_INTEGER)
-    - (branchOrder.get(right.entryId) ?? Number.MAX_SAFE_INTEGER)
-  ));
-  const messages: AgentMessage[] = projected.map((entry) => entry.message);
-  const entryIds: string[] = projected.map((entry) => entry.entryId);
+  const messages: AgentMessage[] = [];
+  const entryIds: string[] = [];
+  let oldestReturnedEntry: SessionEntry | undefined;
+  for (const [index, entry] of sliced.entries()) {
+    const shadowEvent = !fullHistory && index > latestCompactionIndex
+      && entry.type === "custom" && entry.customType === "shadow-mind-event";
+    if (visible && !visible.has(entry.id) && !shadowEvent) continue;
+    const message = entryToUiMessage(entry, options, shadowRunMetadata);
+    if (!message) continue;
+    oldestReturnedEntry ??= entry;
+    messages.push(message);
+    entryIds.push(entry.id);
+  }
 
   // Compaction-aware conversion may filter raw entries at the front of a page.
   // Advancing from such a filtered entry would skip it forever on the next page.
-  const returnedEntryIds = new Set(entryIds);
-  const oldestReturnedEntry = sliced.find((entry) => returnedEntryIds.has(entry.id));
   const oldestCursorEntry = oldestReturnedEntry ?? sliced[0];
   const hasMore = Boolean(tail && tail > 0 && oldestCursorEntry?.parentId);
   // 当前页之上的轮次数：minimap 从会话第一轮开始编号，加载更早页时编号不变（#791）。
   const turnsBefore = hasMore && oldestCursorEntry ? countTurnsBefore(
-    new Map(entries.map((entry) => [entry.id, entry])),
+    historyBranchMap(entries, leafId ?? entries.at(-1)?.id ?? null, excludeLeaf),
     sliced.slice(sliced.indexOf(oldestCursorEntry)),
     turnAnchorShape,
   ) : 0;
@@ -1061,7 +1040,7 @@ export function buildSessionContext(
   return {
     messages,
     entryIds,
-    ...(tail && tail > 0 && !excludeLeaf && !options.fullHistory ? { branchTailEntryIds: sliced.map((entry) => entry.id) } : {}),
+    ...(tail && tail > 0 && !excludeLeaf && !fullHistory ? { branchTailEntryIds: sliced.map((entry) => entry.id) } : {}),
     oldestEntryId: oldestCursorEntry?.id ?? null,
     hasMore,
     turnsBefore,
@@ -1073,11 +1052,23 @@ export function buildSessionContext(
  * 按可见消息数限制历史页；工具结果不挤占首屏，但原始记录设有上限。
  * 不突破上限自动补齐完整工具轮次，缺失的祖先由 before 分页获取。
  */
-function countsTowardTail(entry: SessionEntry): boolean {
+export function countsTowardTail(entry: SessionEntry): boolean {
   if (entry.type === "compaction") return true;
   if (entry.type !== "message") return false;
   const role = (entry as { message?: { role?: string } }).message?.role;
   return role === "user" || role === "assistant";
+}
+
+function reachesEntry(byId: ReadonlyMap<string, Pick<SessionEntry, "parentId">>, fromId: string | null, entryId: string): boolean {
+  let remaining = byId.size;
+  for (let id = fromId; id && remaining-- > 0; id = byId.get(id)?.parentId ?? null) {
+    if (id === entryId) return byId.has(id);
+  }
+  return false;
+}
+
+export function branchHolds(entries: readonly Pick<SessionEntry, "id" | "parentId">[], fromId: string | null, entryId: string): boolean {
+  return reachesEntry(new Map(entries.map((entry) => [entry.id, entry])), fromId, entryId);
 }
 
 /**
@@ -1092,30 +1083,21 @@ export function sliceActiveBranch(
   leafId: string | null,
   tail: number,
   excludeLeaf = false,
+  through?: string,
 ): SessionEntry[] {
   if (tail <= 0) return entries;
-  const byId = new Map<string, SessionEntry>();
-  for (const e of entries) byId.set(e.id, e);
-
-  let leaf = leafId ? byId.get(leafId) : entries[entries.length - 1];
+  const start = leafId ?? entries.at(-1)?.id ?? null;
+  const byId = historyBranchMap(entries, start, excludeLeaf);
+  let leaf = start ? byId.get(start) : undefined;
   // Pagination: `before` is the oldest entry already loaded, so the next page
   // must start at its parent to avoid duplicating `before` when prepended.
   if (excludeLeaf) leaf = leaf?.parentId ? byId.get(leaf.parentId) : undefined;
   if (!leaf) return [];
-  const chain: SessionEntry[] = [];
-  let current: SessionEntry | undefined = leaf;
-  const walker = createPageWalker(tail);
-  // 环检测：父链成环（文件被改坏）时，页里不能出现同一条记录两遍，也不能走不到头。
-  const visited = new Set<string>();
-  while (current && !visited.has(current.id)) {
-    visited.add(current.id);
-    chain.push(current);
-    if (walker.accept(countsTowardTail(current))) break;
-    current = current.parentId ? byId.get(current.parentId) : undefined;
+  if (through) {
+    const window = historyWindowAround(byId, leaf.id, through, tail, countsTowardTail);
+    if (window) return window.entries;
   }
-
-  chain.reverse();
-  return chain;
+  return historyTail(byId, leaf, tail, countsTowardTail);
 }
 function parseEntryTimestamp(timestamp: string): number | undefined {
   const parsed = Date.parse(timestamp);
@@ -1285,7 +1267,7 @@ function entryToUiMessage(
       // Transcript system messages carry the prompt and tool loadout (Pi >= 0.86).
       // They are provider input, not conversation, so they never render.
       if (entry.message.role === "system") return null;
-      const displayMessage = withoutMessageSignatures(entry.message);
+      const displayMessage = withoutRepeatedToolDetails(withoutMessageSignatures(entry.message));
       let message = options.deferToolResultImages
         ? deferHistoricalBase64Images(normalizeToolCalls(displayMessage), options.sessionId, entry.id)
         : normalizeToolCalls(displayMessage);

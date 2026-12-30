@@ -3,6 +3,7 @@
 
 // 原生 HTTP 入口先传当前构建的 Brotli 副本，其余请求由 Next 官方自定义服务器处理。
 process.env.NODE_ENV = "production";
+require("./next-server");
 const { createServer } = require("node:http");
 const { once } = require("node:events");
 const { join } = require("node:path");

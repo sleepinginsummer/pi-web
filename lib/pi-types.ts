@@ -51,6 +51,9 @@ export interface ToolInfo {
   sourceInfo?: unknown;
 }
 
+export type NavigateTreeOptions = NonNullable<Parameters<ExtensionCommandContext["navigateTree"]>[1]>;
+export type NewSessionOptions = NonNullable<Parameters<ExtensionCommandContext["newSession"]>[0]>;
+
 export interface NavigateTreeResult {
   editorText?: string;
   cancelled: boolean;
@@ -127,7 +130,8 @@ interface ExtensionRunnerLike {
   }>;
   createCommandContext?(): ExtensionCommandContext;
   emit?(event:
-    | { type: "session_shutdown"; reason: "quit" }
+    | { type: "session_shutdown"; reason: "quit" | "new"; targetSessionFile?: string }
+    | { type: "session_before_switch"; reason: "new" }
     | { type: "session_before_fork"; entryId: string; position: "before" | "at" }
   ): Promise<unknown>;
   hasHandlers?(eventType: string): boolean;
@@ -265,7 +269,9 @@ export interface AgentSessionLike {
   setModel(model: ModelLike): Promise<void>;
   /** pi 的 scoped models：`--models` / `enabledModels` 解析结果，带 `:level` 的项有 thinkingLevel。 */
   readonly scopedModels?: readonly { model: { readonly provider: string; readonly id: string }; readonly thinkingLevel?: string }[];
-  navigateTree(targetId: string, options?: { summarize?: boolean }): Promise<NavigateTreeResult>;
+  navigateTree(targetId: string, options?: NavigateTreeOptions): Promise<NavigateTreeResult>;
+  refreshContext?(): void;
+  createReplacedSessionContext?(): Parameters<NonNullable<NewSessionOptions["withSession"]>>[0];
   setThinkingLevel(level: string): void;
   compact(customInstructions?: string): Promise<unknown>;
   setSessionName(name: string): void;

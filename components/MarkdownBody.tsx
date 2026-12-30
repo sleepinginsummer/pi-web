@@ -1,6 +1,6 @@
 "use client";
 
-import { Children, cloneElement, createContext, isValidElement, memo, useCallback, useContext, useMemo, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
+import { Children, cloneElement, createContext, isValidElement, memo, useCallback, useContext, useEffect, useEffectEvent, useMemo, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
 import ReactMarkdown, { type Components, type ExtraProps, type Options as ReactMarkdownOptions } from "react-markdown";
 import { useI18n } from "@/hooks/useI18n";
 import { copyText } from "@/lib/clipboard";
@@ -8,18 +8,41 @@ import { resolveLocalFileHref, resolveLocalFileLink, shouldOpenLocalFileInApp, t
 import { encodeFilePathForApi } from "@/lib/file-paths";
 import { isAudioPath, isVideoPath } from "@/lib/file-types";
 import { markdownTextLayoutRemarkPlugins, isExternalMarkdownHref, jumpToMarkdownFragment, markdownAppUrlTransform, markdownDocumentRehypePlugins, markdownRehypePlugins, markdownRemarkPlugins, markdownUrlTransform, markdownUserRemarkPlugins, normalizeDisplayMath, remarkAnswerHeadingMarkers } from "@/lib/markdown";
-import { splitStreamingMarkdown } from "@/lib/streaming-markdown-blocks";
-import { useMarkdownMath } from "@/hooks/useMarkdownMath";
-import { useMarkdownHtml } from "@/hooks/useMarkdownHtml";
+import { createStreamingMarkdownSplitter, leadingLinkDefinitions } from "@/lib/streaming-markdown-blocks";
+import { useLazyMarkdownPlugins } from "@/hooks/useLazyMarkdownPlugins";
 import { isPlantUmlLang } from "@/lib/plantuml";
 import { ImagePreview } from "./ImagePreview";
-import { MermaidBlock, CodeBlock } from "./MermaidBlock";
+import { MermaidBlock, CodeBlock, PreviewFrame } from "./MermaidBlock";
+import { parseFenceBlock } from "@/lib/markdown-fence";
+import { parseUnifiedPatch, type SplitDiffFile } from "@/lib/patch";
+import { SplitFilesView } from "./MessageViewPatch";
 import { PlantUmlBlock } from "./PlantUmlBlock";
 import { SvgBlock } from "./SvgBlock";
 
+
+function PatchFence({ lang, code, files }: { lang: string; code: string; files: SplitDiffFile[] }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    copyText(code).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    }, () => {});
+  };
+  return (
+    <PreviewFrame lang={lang} actions={
+      <button type="button" onClick={copy} className="markdown-code-action">
+        {copied ? t("i18n.copied") : t("i18n.copy")}
+      </button>
+    }>
+      <SplitFilesView files={files} noToolHeader />
+    </PreviewFrame>
+  );
+}
+
 const MarkdownLinkContext = createContext(false);
 
-type MarkdownRenderConfig = Pick<ReactMarkdownOptions, "remarkPlugins" | "rehypePlugins" | "urlTransform" | "components"> & { mathReady: boolean; htmlReady: boolean };
+type MarkdownRenderConfig = Pick<ReactMarkdownOptions, "remarkPlugins" | "rehypePlugins" | "urlTransform" | "components"> & { definitions: string };
 
 /** 代码块渲染：已解析的围栏与流式中未闭合的围栏共用同一分支，避免样式与行为分叉。 */
 function renderCodeBlock(raw: string, lang: string, isStreaming?: boolean) {
@@ -27,6 +50,10 @@ function renderCodeBlock(raw: string, lang: string, isStreaming?: boolean) {
   if (lang === "mermaid") return <MermaidBlock code={code} isStreaming={isStreaming} defaultPreview />;
   if (lang === "svg") return <SvgBlock code={code} isStreaming={isStreaming} />;
   if (isPlantUmlLang(lang)) return <PlantUmlBlock code={code} lang={lang} isStreaming={isStreaming} />;
+  if (!isStreaming && (lang === "diff" || lang === "patch")) {
+    const files = parseUnifiedPatch(code);
+    if (files) return <PatchFence lang={lang} code={code} files={files} />;
+  }
   return <CodeBlock code={code} lang={lang} isStreaming={isStreaming} />;
 }
 
@@ -35,17 +62,46 @@ function renderCodeBlock(raw: string, lang: string, isStreaming?: boolean) {
  * 块内容不再变化时 memo 会直接跳过，于是每帧只需要重新解析仍在增长的尾部。
  */
 const StreamingMarkdownBlock = memo(function StreamingMarkdownBlock({ source, config }: { source: string; config: MarkdownRenderConfig }) {
+  const plugins = useLazyMarkdownPlugins(config.rehypePlugins);
+  // Only a standalone closed fence can switch to preview before message_end.
+  const fence = parseFenceBlock(source);
+  if (fence?.closed && (fence.lang === "diff" || fence.lang === "patch" || fence.lang === "mermaid" || fence.lang === "svg" || isPlantUmlLang(fence.lang))) {
+    return renderCodeBlock(fence.code + "\n", fence.lang, false);
+  }
   return (
     <ReactMarkdown
       remarkPlugins={config.remarkPlugins}
-      rehypePlugins={config.rehypePlugins}
+      rehypePlugins={plugins}
       urlTransform={config.urlTransform}
       components={config.components}
     >
-      {source}
+      {config.definitions + source}
     </ReactMarkdown>
   );
 });
+
+// 单段、长容器和共享引用定义的文档缺少独立切点。只合并 Markdown 解析，
+// 新文字立即作为 React 文本节点显示。定时器从首个增量算起，连续输入不会推迟它。
+function LongStreamingTail({ source, config }: { source: string; config: MarkdownRenderConfig }) {
+  const [parsed, setParsed] = useState(source);
+  const flush = useEffectEvent(() => setParsed(source));
+  const pending = source !== parsed;
+  useEffect(() => {
+    if (!pending) return;
+    const timer = setTimeout(() => flush(), 160);
+    return () => clearTimeout(timer);
+  }, [pending, parsed]);
+
+  if (pending && (!source.startsWith(parsed) || source.length - parsed.length >= 2048)) {
+    setParsed(source);
+  }
+  return (
+    <>
+      <StreamingMarkdownBlock source={parsed} config={config} />
+      {pending && <span className="markdown-stream-delta">{source.slice(parsed.length)}</span>}
+    </>
+  );
+}
 
 interface MarkdownBodyProps {
   children: string;
@@ -156,9 +212,11 @@ function renderListItems(children: ReactNode, ordered: boolean, start = 1) {
 
 // 整体 memo：父组件因无关状态重渲染时，相同正文不再重新解析。
 export const MarkdownBody = memo(function MarkdownBody({ children, className, isStreaming, cwd, sessionId, onOpenFile, onNavigateLink, keepLineBreaks, keepTextLayout, markAnswerHeadings, answerBlockIndex }: MarkdownBodyProps) {
-  const normalizedMarkdown = useMemo(() => normalizeDisplayMath(children), [children]);
-  const mathReady = useMarkdownMath(normalizedMarkdown);
-  const htmlReady = useMarkdownHtml(normalizedMarkdown);
+  const normalizedMarkdown = useMemo(() => {
+    // Only backslashes, paired dollars or mixed line endings can trigger a rewrite.
+    if (isStreaming && !/\\|\$\$|\r/.test(children)) return children;
+    return normalizeDisplayMath(children);
+  }, [children, isStreaming]);
   // 回调和配置都通过 ref 读取，让 components 只随 cwd / 流式状态 / 是否有打开文件
   // 能力变化，块级 memo 才能在上游回调换身份时依然命中。
   const onOpenFileRef = useRef(onOpenFile);
@@ -279,6 +337,7 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
     },
   }), [cwd, sessionId, hasOnNavigateLink, hasOnOpenFile, isStreaming, openFile]);
 
+  const definitions = isStreaming ? leadingLinkDefinitions(normalizedMarkdown) : "";
   const renderConfig = useMemo<MarkdownRenderConfig>(() => {
     const baseRemarkPlugins = keepTextLayout ? markdownTextLayoutRemarkPlugins : keepLineBreaks ? markdownUserRemarkPlugins : markdownRemarkPlugins;
     return {
@@ -287,27 +346,29 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
       rehypePlugins: hasOnNavigateLink ? markdownDocumentRehypePlugins : markdownRehypePlugins,
       // 没有文件打开回调时仍需保留 obsidian://、vscode:// 等桌面应用链接。
       urlTransform: hasOnOpenFile ? markdownUrlTransform : markdownAppUrlTransform,
+      definitions,
       components,
-      // 公式就绪后使冻结块的 memo 失效一次，随后配置继续保持稳定。
-      mathReady,
-      htmlReady,
     };
-  }, [components, hasOnNavigateLink, hasOnOpenFile, keepLineBreaks, keepTextLayout, markAnswerHeadings, mathReady, htmlReady]);
-  // 流式期间把累积文本切成可缓存前缀块，每帧只重新解析仍在增长的尾部。
-  const streamingSplit = useMemo(
-    () => (isStreaming ? splitStreamingMarkdown(normalizedMarkdown) : null),
-    [isStreaming, normalizedMarkdown],
-  );
+  }, [components, definitions, hasOnNavigateLink, hasOnOpenFile, keepLineBreaks, keepTextLayout, markAnswerHeadings]);
+  const documentPlugins = useLazyMarkdownPlugins(renderConfig.rehypePlugins);
+  const split = useMemo(() => isStreaming ? createStreamingMarkdownSplitter() : null, [isStreaming]);
+  const streamingSplit = useMemo(() => split?.(normalizedMarkdown.slice(definitions.length)), [split, normalizedMarkdown, definitions]);
+  const tail = streamingSplit?.tail ?? "";
+  const longTail = tail.length >= 4096 && !(/^(?:```|~~~)/.test(tail) && parseFenceBlock(tail));
+  const blocks = streamingSplit?.blocks;
+  const prefix = useMemo(() => blocks?.map((block, index) => (
+    <StreamingMarkdownBlock key={index} source={block} config={renderConfig} />
+  )), [blocks, renderConfig]);
 
   return (
     <div className={["markdown-body", className].filter(Boolean).join(" ")} data-answer-block={answerBlockIndex}>
       {streamingSplit ? (
         <>
-          {streamingSplit.blocks.map((block, index) => (
-            <StreamingMarkdownBlock key={index} source={block} config={renderConfig} />
-          ))}
-          {streamingSplit.tail ? (
-            <StreamingMarkdownBlock source={streamingSplit.tail} config={renderConfig} />
+          {prefix}
+          {longTail ? (
+            <LongStreamingTail source={tail} config={renderConfig} />
+          ) : tail ? (
+            <StreamingMarkdownBlock source={tail} config={renderConfig} />
           ) : null}
           {/* 未闭合的代码围栏按纯文本渲染，闭合后它会成为普通块重新解析。 */}
           {streamingSplit.openFence ? renderCodeBlock(
@@ -319,7 +380,7 @@ export const MarkdownBody = memo(function MarkdownBody({ children, className, is
       ) : (
         <ReactMarkdown
           remarkPlugins={renderConfig.remarkPlugins}
-          rehypePlugins={renderConfig.rehypePlugins}
+          rehypePlugins={documentPlugins}
           urlTransform={renderConfig.urlTransform}
           components={renderConfig.components}
         >

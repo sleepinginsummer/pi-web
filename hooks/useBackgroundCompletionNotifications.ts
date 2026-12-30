@@ -21,6 +21,7 @@ export function useBackgroundCompletionNotifications(
   body: string,
   getFolderName: (sessionId: string) => string | undefined,
   getSummary: (sessionId: string) => SessionCompletionSummary | undefined,
+  failureBody: string,
   suppressedSessionIds?: ReadonlySet<string>,
   subagentSessionIds?: ReadonlySet<string>,
 ): void {
@@ -34,7 +35,7 @@ export function useBackgroundCompletionNotifications(
       if (consumeManualStopNotificationSuppression(sessionId)) continue;
       // 服务端重启后没有摘要，退回固定文案。
       const summary = getSummary(sessionId);
-      void notifySession(summary?.title || title, summary?.preview || body, sessionId, { folderName: getFolderName(sessionId) });
+      void notifySession(summary?.title || title, summary?.failed ? failureBody : summary?.preview || body, sessionId, { folderName: getFolderName(sessionId) });
     }
-  }, [body, getFolderName, getSummary, notifySession, suppressedSessionIds, subagentSessionIds, title, transition]);
+  }, [body, failureBody, getFolderName, getSummary, notifySession, suppressedSessionIds, subagentSessionIds, title, transition]);
 }

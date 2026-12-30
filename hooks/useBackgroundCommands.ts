@@ -8,7 +8,7 @@ const IDLE_POLL_MS = 6000;
 const BUSY_POLL_MS = 2000;
 
 /** The project's background commands, polled while the tab is visible; faster while one runs. */
-export function useBackgroundCommands(cwd: string | null | undefined) {
+export function useBackgroundCommands(cwd: string | null | undefined, autoPoll = true) {
   // 操作失败单独记：轮询刷新只清读取错误，不该把「移除失败」这类提示一并抹掉。
   const [actionError, setActionError] = useState<string | null>(null);
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
@@ -19,6 +19,7 @@ export function useBackgroundCommands(cwd: string | null | undefined) {
     cwd ? `/api/background-commands?cwd=${encodeURIComponent(cwd)}` : null,
     (snapshot) => snapshot?.commands.some((command) => command.status === "running" || command.status === "stopping")
       ? BUSY_POLL_MS : snapshot ? 30_000 : IDLE_POLL_MS,
+    autoPoll,
   );
 
   useEffect(() => {

@@ -22,7 +22,7 @@ const PATH_REPORTING_TOOL_NAMES = new Set<string>([...CODING_TOOL_NAMES, ...SUBA
 // script saved, often straight from MCP results.
 const CODEMODE_STORE_ENTRY_TYPE = "codemode-store";
 
-const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function isValidSessionId(sessionId: string | null): sessionId is string {
   return !!sessionId && SESSION_ID_RE.test(sessionId);

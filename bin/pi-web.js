@@ -22,8 +22,6 @@ const { getNextNodeArgs } = require("./pi-web-node-args");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { ignoreClosedOutput, wireChildProcessLifecycle, exitAfterFlush } = require("./process-lifecycle");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const { rotatePreviewSecrets, getRotationWarning } = require("./rotate-preview-secrets");
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const { openWhenServing } = require("./browser-opener");
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { createRunRecordTracker, getOpenUrl, getRunDir } = require("./run-records");
@@ -79,38 +77,15 @@ function startServer({ port, hostname, openBrowser }) {
   const pkgDir = path.join(__dirname, "..");
   const nextDir = path.join(pkgDir, ".next");
 
-  // Resolve next's CLI entry directly to avoid relying on .bin symlinks (which
-  // may not exist when installed via npx).
-  let nextBin;
-  try {
-    nextBin = require.resolve("next/dist/bin/next", { paths: [pkgDir] });
-  } catch {
-    // Fallback: locate next package root and derive the bin path manually.
-    try {
-      const nextPkg = require.resolve("next/package.json", { paths: [pkgDir] });
-      nextBin = path.join(path.dirname(nextPkg), "dist", "bin", "next");
-    } catch {
-      nextBin = path.join(pkgDir, "node_modules", "next", "dist", "bin", "next");
-    }
-  }
-  // 新构建在原生 HTTP 入口传预压缩资源，避免 Next 过滤压缩响应头。
-  if (fs.existsSync(path.join(nextDir, "static-brotli.cjs"))) nextBin = path.join(pkgDir, "bin", "production-server.js");
+  const nextBin = path.join(__dirname, fs.existsSync(path.join(nextDir, "static-brotli.cjs"))
+    ? "production-server.js"
+    : "next-server.js");
 
   const loopbackHostnames = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
   const passwordEnabled = Boolean(process.env.PI_WEB_PASSWORD);
 
   if (!fs.existsSync(nextDir)) {
     console.error("Build artifacts not found. Please report this issue.");
-    return exitAfterFlush(1, () => runtimeLogging?.flush());
-  }
-
-  // Replace the published preview-mode secrets with fresh random values so the
-  // previewModeId baked into the npm tarball cannot be used to skip the proxy
-  // (via the x-prerender-revalidate header). Must happen before `next start`.
-  const rotation = rotatePreviewSecrets(nextDir);
-  if (!rotation.ok) {
-    // 轮换失败时不能带着公开构建包内的密钥启动，否则 Next 会跳过登录代理。
-    console.error(getRotationWarning(rotation.reason));
     return exitAfterFlush(1, () => runtimeLogging?.flush());
   }
 

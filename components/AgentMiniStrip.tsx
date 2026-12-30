@@ -5,7 +5,9 @@ import { useHorizontalStrip } from "@/hooks/useHorizontalStrip";
 import { useI18n } from "@/hooks/useI18n";
 import { sideChatTitle } from "@/lib/session-family";
 import type { SessionInfo } from "@/lib/types";
-import { AgentKindIcon, StatusIcon, subagentTitle } from "./AgentSessionPanel";
+import { AgentKindIcon, AgentProgress, StatusIcon, progressLabel, subagentTitle, useAgentPoll } from "./AgentSessionPanel";
+import type { SubagentPreview } from "@/lib/subagent-progress-preview";
+import styles from "./AgentMiniStrip.module.css";
 import { LockToggle } from "./LockToggle";
 
 interface Props {
@@ -57,6 +59,7 @@ export function AgentMiniStrip({ rootSession, members, selectedSessionId, runnin
     chips[next].focus();
   };
 
+  const { progress } = useAgentPoll(members, runningSessionIds);
   const statusText = t("agentSwitcher.status.running");
   const rootRunning = runningSessionIds.has(rootSession.id);
   return (
@@ -112,12 +115,14 @@ export function AgentMiniStrip({ rootSession, members, selectedSessionId, runnin
           const relation = session.relation?.kind === "subagent" ? session.relation : null;
           const label = side ? sideChatTitle(session, t("agentSwitcher.sideChat"), members) : subagentTitle(session);
           const running = runningSessionIds.has(session.id);
+          const preview = running && relation ? progress[session.id] : undefined;
           const kind = side ? t("agentSwitcher.sideChat") : relation?.profile ?? t("agentSwitcher.subagent");
           return (
             <Chip
               key={session.id}
               label={label}
-              title={[label, kind, running ? statusText : null].filter(Boolean).join(" · ")}
+              progress={preview}
+              title={[label, kind, running ? statusText : null, preview && progressLabel(preview, t("session.toolCalls"))].filter(Boolean).join(" · ")}
               current={session.id === selectedSessionId}
               tabStop={tabStopId === session.id}
               icon={running ? <StatusIcon status="running" /> : <AgentKindIcon kind={side ? "side" : "subagent"} size={12} />}
@@ -143,7 +148,8 @@ export function AgentMiniStrip({ rootSession, members, selectedSessionId, runnin
   );
 }
 
-function Chip({ label, title, current, tabStop, icon, running, onFocus, onClick }: {
+function Chip({ label, title, progress, current, tabStop, icon, running, onFocus, onClick }: {
+  progress?: SubagentPreview;
   label: string;
   title: string;
   current: boolean;
@@ -168,7 +174,7 @@ function Chip({ label, title, current, tabStop, icon, running, onFocus, onClick 
         alignItems: "center",
         gap: 5,
         flexShrink: 0,
-        maxWidth: 200,
+        maxWidth: progress ? "min(410px, 66vw)" : 200,
         height: 24,
         padding: "0 9px",
         border: `1px solid ${current ? "var(--accent)" : "var(--border)"}`,
@@ -182,7 +188,8 @@ function Chip({ label, title, current, tabStop, icon, running, onFocus, onClick 
       <span style={{ display: "grid", placeItems: "center", flexShrink: 0, color: running || current ? "var(--accent)" : "var(--text-dim)" }}>
         {icon}
       </span>
-      <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{label}</span>
+      <span className={progress ? styles.label : undefined} style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{label}</span>
+      {progress && <AgentProgress progress={progress} />}
     </button>
   );
 }

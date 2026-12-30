@@ -1,0 +1,84 @@
+.markdown-body > .markdown-stream-delta {
+  white-space: pre-wrap;
+}
+/* Keep the unparsed suffix on the same line as the paragraph it extends. */
+.markdown-body > p:has(+ .markdown-stream-delta) {
+  display: inline;
+}
+.markdown-code-header.is-folded {
+  border-bottom: 0;
+}
+/* In the transcript a long block's header stays at the top while its code scrolls,
+   so Copy and the fold are in reach. `clip`, unlike `hidden`, makes no scroll container
+   the header would stick in instead; `flow-root` keeps the text's margins inside, as
+   `hidden` did. `--stuck-top` is where: a sticky box stops at its scroller's padding
+   edge, so by default minus the transcript's `pt-4`; Process details and the boxes
+   that scroll by themselves set their own. */
+:is(.chat-transcript-inset, .chat-transcript) .markdown-body {
+  display: flow-root;
+  overflow: visible;
+  overflow-x: clip;
+}
+:is(.chat-transcript-inset, .chat-transcript) .markdown-code-block {
+  overflow: clip;
+}
+:is(.chat-transcript-inset, .chat-transcript) .markdown-code-header {
+  position: sticky;
+  top: var(--stuck-top, calc(var(--spacing) * -4));
+  z-index: 1;
+}
+/* An open card's header (a tool call's, a custom message's, a compaction's) does the
+   same at `--card-stuck-top`, over its body: above a fence's header or a diff's own
+   (1), below that of the Process details around it (3). A body that holds fences sets
+   their `--stuck-top` to stop under it. */
+:is(.chat-transcript-inset, .chat-transcript) .transcript-card-header.is-open {
+  position: sticky;
+  top: var(--card-stuck-top, calc(var(--spacing) * -4));
+  z-index: 2;
+}
+/* ChatWindow owns the sticky summary and the 24px offset inside its process
+   wrappers. Keep the expanded header on one line, including on phones. */
+.process-details-summary[aria-expanded="true"] {
+  flex-wrap: nowrap;
+  overflow: clip;
+}
+.process-details-summary[aria-expanded="true"] .process-tool-chips {
+  flex-wrap: nowrap;
+  flex-basis: auto;
+  padding-left: 0;
+  overflow: clip;
+}
+/* Standalone groups in the archive reader have no ChatWindow wrapper. */
+.process-details-summary[aria-expanded="true"]:not([data-process-details] *) {
+  position: sticky;
+  top: -16px;
+  z-index: 3;
+}
+.transcript-custom-card {
+  --custom-header-height: 32px;
+  --stuck-top: calc(var(--card-stuck-top, calc(var(--spacing) * -4)) + var(--custom-header-height));
+}
+.transcript-custom-card > .transcript-card-header > button {
+  height: var(--custom-header-height);
+}
+.markdown-code-fold {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: inherit;
+  cursor: pointer;
+}
+.markdown-code-fold:hover {
+  color: var(--text);
+}
+.markdown-code-fold svg {
+  flex-shrink: 0;
+  transition: transform 0.15s;
+}
+.markdown-code-fold[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}

@@ -28,7 +28,7 @@ export function shardCases(items, shard) {
   const index = Number(match?.[1]);
   const total = Number(match?.[2]);
   if (!Number.isSafeInteger(index) || !Number.isSafeInteger(total) || index < 1 || total < 1 || index > total || total > items.length) {
-    throw new Error("E2E_LAYOUT_SHARD 必须是有效的编号/总数，且分片数不能多于视口数");
+    throw new Error("分片必须是有效的编号/总数，且分片数不能多于用例数");
   }
   return items.filter((_, position) => position % total === index - 1);
 }

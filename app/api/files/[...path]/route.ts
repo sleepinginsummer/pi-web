@@ -40,6 +40,9 @@ import { filePathFromApiSegments, samePath } from "@/lib/paths";
 import { hasParentDirectorySegment } from "@/lib/path-security";
 import { readTextPreviewChunk } from "@/lib/text-preview";
 import { getFileWatchVersion } from "@/lib/file-watch-version";
+import { languageOfFile } from "@/lib/file-languages";
+import { compareFileNames } from "@/lib/search-tree";
+import { HTML_PREVIEW_PICK_SCRIPT, tagHtmlSourceLines } from "@/lib/html-preview-pick";
 import { injectSandboxedHtmlPolyfill } from "@/lib/html-sandbox-polyfill";
 import { getPreviewDocumentRedirect, isRawPreviewCredentialAllowed, rawPreviewFileSegments } from "@/lib/html-preview-auth";
 import { registerFileWatch } from "@/lib/file-watch-registry";
@@ -68,42 +71,6 @@ const MAX_RENAME_ATTEMPTS = 5;
 // Multipart boundaries and headers are not file bytes, but must be bounded too.
 // A folder adds a part per file for its path, so thousands of files need room.
 const MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_TOTAL_BYTES + 16 * 1024 * 1024;
-
-// The source view highlights every language here but text, pdf and word with
-// the Prism grammar of that name (refractor/all); a name it lacks renders
-// plain. "html" and "markdown" also turn on FileViewer's Preview, so templates
-// that are not pages take "markup". `.m` stays plain: Objective-C and MATLAB
-// both use it.
-const EXT_TO_LANGUAGE: Record<string, string> = {
-  ts: "typescript", tsx: "tsx", mts: "typescript", cts: "typescript",
-  js: "javascript", jsx: "jsx", mjs: "javascript", cjs: "javascript",
-  py: "python", rb: "ruby", php: "php", lua: "lua", pl: "perl", r: "r",
-  go: "go", rs: "rust", java: "java", kt: "kotlin", kts: "kotlin", swift: "swift",
-  scala: "scala", groovy: "groovy", gradle: "groovy", dart: "dart", zig: "zig",
-  c: "c", cpp: "cpp", h: "c", hpp: "cpp", cs: "csharp", mm: "objectivec",
-  ex: "elixir", exs: "elixir", hs: "haskell", ml: "ocaml", clj: "clojure", nix: "nix",
-  html: "html", htm: "html", vue: "markup", svelte: "markup", astro: "markup",
-  css: "css", scss: "scss", less: "less",
-  json: "json", jsonl: "json", yaml: "yaml", yml: "yaml",
-  toml: "toml", ini: "ini", cfg: "ini", properties: "properties",
-  xml: "xml", md: "markdown", mdx: "markdown", tex: "latex",
-  sh: "bash", bash: "bash", zsh: "bash", fish: "bash",
-  ps1: "powershell", psm1: "powershell", bat: "batch", cmd: "batch",
-  sql: "sql", graphql: "graphql", gql: "graphql", proto: "protobuf",
-  dockerfile: "dockerfile", tf: "hcl", hcl: "hcl", diff: "diff", patch: "diff",
-  env: "bash", gitignore: "bash", txt: "text",
-  pdf: "pdf", docx: "word",
-};
-
-function getLanguage(filePath: string): string {
-  const base = path.basename(filePath).toLowerCase();
-  // Special full-name matches
-  if (base === "dockerfile" || base.startsWith("dockerfile.")) return "dockerfile";
-  if (base === ".env" || base.startsWith(".env.")) return "bash";
-  if (base === "makefile" || base === "gnumakefile") return "makefile";
-  const ext = base.split(".").pop() ?? "";
-  return EXT_TO_LANGUAGE[ext] ?? "text";
-}
 
 function parseFileRequestType(value: string): FileRequestType | null {
   return FILE_REQUEST_TYPE_SET.has(value) ? (value as FileRequestType) : null;
@@ -182,12 +149,13 @@ const MANAGE_TYPES = new Set(["mkdir", "move", "delete"]);
 
 // mkdir: the path is the parent folder, body { name }. move: the path is the
 // entry, body { destination, name } (a rename keeps its folder). delete: the
-// path is the entry. The explorer refreshes itself afterwards.
+// path is the entry, body { isDir } what the user was asked about. The explorer
+// refreshes itself afterwards.
 async function manageEntry(request: NextRequest, segments: string[], type: string): Promise<NextResponse> {
   if (!hasJsonContentType(request)) {
     return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
   }
-  const body = await request.json().catch(() => null) as { name?: unknown; destination?: unknown } | null;
+  const body = await request.json().catch(() => null) as { name?: unknown; destination?: unknown; isDir?: unknown } | null;
   const target = filePathFromApiSegments(segments);
   const roots = await getAllowedFileRoots();
   try {
@@ -200,7 +168,7 @@ async function manageEntry(request: NextRequest, segments: string[], type: strin
       }
       return NextResponse.json({ path: await moveEntry(target, body.destination, body.name, roots) });
     }
-    await deleteEntry(target, roots);
+    await deleteEntry(target, roots, body?.isDir === false);
     return NextResponse.json({ ok: true });
   } catch (error) {
     if (error instanceof FileManageError) {
@@ -499,7 +467,8 @@ async function streamFile(filePath: string, stat: fs.Stats, contentType: string,
   // 注入需要把整份文档读进内存再拼接，几千万字节的页面会同步卡住事件循环并抬高堆峰值，
   // 所以超过 HTML_PREVIEW_MAX_BYTES 的文件退回流式原样返回（CSP 沙箱照旧，只是没有 polyfill）。
   if (!rangeHeader && contentType.startsWith("text/html") && stat.size <= HTML_PREVIEW_MAX_BYTES) {
-    const html = injectSandboxedHtmlPolyfill(await fs.promises.readFile(filePath, "utf8"));
+    const source = await fs.promises.readFile(filePath, "utf8");
+    const html = injectSandboxedHtmlPolyfill(tagHtmlSourceLines(source), HTML_PREVIEW_PICK_SCRIPT);
     return new Response(html, {
       status: 200,
       headers: { ...headers, "Content-Length": String(Buffer.byteLength(html)) },
@@ -723,7 +692,7 @@ export async function GET(
         return NextResponse.json({ error: "Invalid text preview offset" }, { status: 400 });
       }
       const chunk = readTextPreviewChunk(filePath, stat.size, offset);
-      const language = getLanguage(filePath);
+      const language = languageOfFile(filePath);
       // 编辑沿用资源管理器的写入检查：仅被会话引用的项目外文件、符号链接
       // 或 .git 内文件可以展示，但不能编辑。
       if (chunk.edit?.editable && !isEditableFile(filePath, allowedRoots)) {
@@ -753,7 +722,7 @@ export async function GET(
         version: getFileWatchVersion(stat),
         // The watch's `change` events carry the same pair (lib/file-version.ts).
         mtime: stat.mtime.toISOString(),
-        language: getLanguage(filePath),
+        language: languageOfFile(filePath),
         mime: imageMime || audioMime || videoMime || documentMime || "text/plain",
         previewKind: documentPreviewKind(filePath),
       });
@@ -944,9 +913,9 @@ export async function GET(
         return [hidden ? { ...entry, hidden } : entry];
       })
       .sort((a, b) => {
-        // Dirs first, then files, both alphabetically
+        // Dirs first, then files, both by name
         if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-        return a.name.localeCompare(b.name);
+        return compareFileNames(a.name, b.name);
       });
 
     return NextResponse.json({

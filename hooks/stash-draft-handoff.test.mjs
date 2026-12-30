@@ -24,8 +24,8 @@ function compile(source, context) {
 for (const edited of [false, true]) test(`前台暂存首发${edited ? "保留尚未写回的新输入" : "清除迁移源且不被 key 切换写回"}`, () => {
   const sourceKey = "new:/handoff-a";
   const targetKey = "handoff-session";
-  const original = { value: "发送前草稿", images: [{ data: "original", mimeType: "image/png" }], textAttachment: "原文本附件" };
-  const updated = { value: "等待期间新输入", images: [{ data: "new", mimeType: "image/png" }], textAttachment: "新文本附件" };
+  const original = { value: "发送前草稿", images: [{ data: "original", mimeType: "image/png" }], textAttachment: "原文本附件", references: [{ id: "original", title: "原引用" }] };
+  const updated = { value: "等待期间新输入", images: [{ data: "new", mimeType: "image/png" }], textAttachment: "新文本附件", references: [{ id: "updated", title: "新引用" }] };
   store.clearDraft(targetKey);
   store.setDraft(sourceKey, original);
   const transfer = store.captureDraftTransfer(sourceKey);
@@ -35,6 +35,7 @@ for (const edited of [false, true]) test(`前台暂存首发${edited ? "保留�
     ...store, isNew: true, newSessionCwd: "/handoff-a", sessionIdRef: { current: targetKey },
     newSessionPromotedRef: { current: false }, isNavigationActive: () => true, navigationKey: 1,
     draftKeyRef: { current: sourceKey }, textareaRef: { current: { value: shown.value } }, valueRef: { current: shown.value },
+    attachedReferencesRef: { current: shown.references },
     attachedImagesRef: { current: shown.images }, textAttachmentRef: { current: shown.textAttachment },
     imageToDraftImage: image => ({ data: image.data, mimeType: image.mimeType }),
     activeSessionIdRef: { current: null }, invalidateWorkspaceRestore: noOp, invalidateNotificationNavigation: noOp,
@@ -164,6 +165,7 @@ for (const renderText of [false, true]) test(`图片读完后${renderText ? "先
     ...store, compact: false, MAX_ATTACHED_IMAGES: 8, MAX_ATTACHED_IMAGE_BYTES: 1024,
     attachedImagesRef: { current: [] }, pendingImageCountRef: { current: 0 },
     imageReaderMountedRef: { current: true }, draftKeyRef: { current: sourceKey },
+    attachedReferencesRef: { current: [] },
     textareaRef: { current: { value: original.value } }, valueRef: { current: original.value }, textAttachmentRef: { current: original.textAttachment },
     t: key => key, console, setImageAttachmentError() {},
     // 故意只记录状态，不运行 render，也不执行函数式 updater。

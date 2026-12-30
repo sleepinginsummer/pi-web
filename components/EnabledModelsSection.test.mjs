@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createJiti } from "jiti";
 
-const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
+const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
+const { createElement: h } = await jiti.import("react");
+const { renderToStaticMarkup } = await jiti.import("react-dom/server");
+const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { EnabledModelsSection } = await jiti.import("./EnabledModelsSection.tsx");
 const {
   enabledModelsBulkActions,
   enabledModelsProviderToggle,
@@ -138,4 +142,14 @@ test("开关请求先读取 JSON 响应体，非 JSON 响应显示 HTTP 状态",
   assert.match(source, /import \{ readJsonBody, readJsonOrThrow \} from "@\/lib\/fetch-json"/);
   assert.match(source, /const data = await readJsonBody<EnabledModelsView & \{ error\?: string; reason\?: string \}>\(res\);/);
   assert.match(source, /setFailure\(\{ message: errorMessage\(error\) \}\);/);
+});
+
+test("a provider missing from the switches reads as signed out only once they are read", () => {
+  // Saving a key lists the provider as configured at once; its models arrive with the next read.
+  const section = (loading) => renderToStaticMarkup(h(I18nProvider, null, h(EnabledModelsSection, {
+    providerId: "openai",
+    controller: { view: view([entry("sonnet", true)]), loading, pending: null, failure: null },
+  })));
+  assert.match(section(true), />正在加载模型\.\.\.</);
+  assert.match(section(false), />登录该 provider 后即可选择模型。</);
 });

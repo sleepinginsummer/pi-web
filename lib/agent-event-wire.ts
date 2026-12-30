@@ -3,6 +3,7 @@ import type { AgentSessionLike } from "./pi-types";
 import type { ToolResultMessage } from "./types";
 import { withoutContentSignatures, withoutMessageSignatures } from "./message-signatures";
 import { isRecord } from "./is-record";
+import { withoutRepeatedDetails, withoutRepeatedToolDetails } from "./tool-result-display";
 
 export interface AgentEventLike {
   type: string;
@@ -65,6 +66,12 @@ export function isNestedToolExecutionEvent(event: AgentEventLike): boolean {
   ) && typeof event.parentToolCallId === "string" && event.parentToolCallId !== "";
 }
 
+function slimPartial(toolName: unknown, partial: unknown): unknown {
+  if (!isRecord(partial)) return partial;
+  const details = withoutRepeatedDetails(toolName, partial.content, partial.details);
+  return details === partial.details ? partial : { ...partial, details };
+}
+
 /** Keep the newest calls of a codemode snapshot (`details.calls`) and count the rest. */
 function truncateCodemodeSnapshot(partialResult: unknown): unknown {
   if (!isRecord(partialResult) || !isRecord(partialResult.details)) return partialResult;
@@ -117,12 +124,15 @@ export function toolResultFromExecutionEnd(event: AgentEventLike): ToolResultMes
 function toClientToolExecutionEvent(event: AgentEventLike): AgentEventLike | null {
   const nested = isNestedToolExecutionEvent(event);
   if (event.type === "tool_execution_start") {
-    if (!nested) return event;
+    // 问卷重放只拿得到 start，必须保留问题。其他工具参数已随助手消息送达。
+    if (!nested && event.toolName === "ask_user_question") return event;
     return {
       type: "tool_execution_start",
       toolCallId: event.toolCallId,
       toolName: event.toolName,
-      parentToolCallId: event.parentToolCallId,
+      ...(nested ? { parentToolCallId: event.parentToolCallId } : {}),
+      ...(typeof event.elapsedMs === "number" ? { elapsedMs: event.elapsedMs } : {}),
+      ...(typeof event.startedAt === "number" ? { startedAt: event.startedAt } : {}),
     };
   }
   if (event.type === "tool_execution_update") {
@@ -133,7 +143,7 @@ function toClientToolExecutionEvent(event: AgentEventLike): AgentEventLike | nul
       toolName: event.toolName,
       partialResult: event.toolName === "codemode"
         ? truncateCodemodeSnapshot(event.partialResult)
-        : event.partialResult,
+        : slimPartial(event.toolName, event.partialResult),
     };
   }
   return {
@@ -143,7 +153,7 @@ function toClientToolExecutionEvent(event: AgentEventLike): AgentEventLike | nul
     isError: event.isError,
     ...(!nested && isRecord(event.result) ? { result: {
       content: event.result.content,
-      details: event.result.details,
+      details: withoutRepeatedDetails(event.toolName, event.result.content, event.result.details),
       usage: event.result.usage,
     } } : {}),
     // pi's measured run time: a card shows it before the result message, which
@@ -193,10 +203,6 @@ export function toClientAgentEvent(
   // whole prompt plus every tool schema and are never rendered, so drop them
   // before they cost the browser bandwidth.
   if (isSystemMessageEvent(event)) return null;
-  if (event.type === "message_start" || event.type === "message_end") {
-    const message = withoutMessageSignatures(event.message);
-    if (message !== event.message) return { ...event, message };
-  }
   // The agent loop announces a finished message (a tool result, a delivered
   // user message) with `message_start` and `message_end` back to back. The
   // browser builds only an assistant reply from its start and reads nothing
@@ -204,6 +210,11 @@ export function toClientAgentEvent(
   // out twice.
   if (event.type === "message_start" && isRecord(event.message) && event.message.role !== "assistant") {
     return { type: "message_start", message: { role: event.message.role } };
+  }
+
+  if (event.type === "message_start" || event.type === "message_end") {
+    const message = withoutRepeatedToolDetails(withoutMessageSignatures(event.message));
+    return message === event.message ? event : { ...event, message };
   }
 
   if (event.type === "message_update") {

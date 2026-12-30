@@ -691,6 +691,17 @@ test("Windows 当前 worktree 收起父组后再次定位，按等价路径展�
   assert.equal(screen.getByTitle(groups[0].path).getAttribute("aria-expanded"), "true");
 });
 
+test("移除空置顶 UNC 目录时把完整组序键交给偏好归约器", () => {
+  const removed = [];
+  const path = "//host/share/repo";
+  const { container } = render(React.createElement(I18nProvider, null, React.createElement(PinnedSessionsSection, {
+    sessions: [], sessionOrder: [], projectOrder: [path], treeProps: createProps().treeProps,
+    onRemoveProject: (id) => removed.push(id), formatRemoveProjectLabel: (name) => `移除 ${name}`,
+  })));
+  fireEvent.click(container.querySelector("[data-pinned-group-remove]"));
+  assert.deepEqual(removed, [path]);
+});
+
 test("置顶列表重开后保留空目录，只有空目录能手动移除，也能继续新建会话", () => {
   const removed = [];
   const created = [];

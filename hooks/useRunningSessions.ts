@@ -5,6 +5,7 @@ import { noteRunningPoll } from "@/lib/page-debug";
 import { notifyAwaitingInput } from "@/lib/pending-ui-recovery";
 import { stabilizeStringSet } from "@/lib/stable-string-set";
 import type { SessionCompletionSummary } from "@/lib/session-completion-summaries";
+import { isSignedOutResponse, loginUrlFor } from "@/lib/web-auth-redirect";
 import type { SessionBackgroundActivity } from "@/lib/session-background-activity";
 
 export type BackgroundActivityMap = ReadonlyMap<string, SessionBackgroundActivity>;
@@ -62,6 +63,7 @@ export function useRunningSessions() {
 
   useEffect(() => {
     let stopped = false;
+    let leftToSignIn = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let controller: AbortController | null = null;
 
@@ -95,7 +97,16 @@ export function useRunningSessions() {
           signal: current.signal,
         });
         httpStatus = response.status;
-        if (!response.ok) return;
+        if (!response.ok) {
+          // 用户可能为保留未保存的编辑而取消离开。一次挂载只尝试跳转一次。
+          if (!leftToSignIn && await isSignedOutResponse(response)
+            && !stopped && controller === current && !current.signal.aborted) {
+            leftToSignIn = true;
+            window.location.replace(loginUrlFor(window.location));
+          }
+          return;
+        }
+        leftToSignIn = false;
         const data = await response.json() as {
           runningSessionIds?: string[];
           awaitingInputSessionIds?: string[];

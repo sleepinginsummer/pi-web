@@ -943,7 +943,7 @@ function ServerHead({ reply, ctx }: { reply: DebugSnapshotResponse | null; ctx: 
   const terminalsLabel = join([
     `${t("debug.global.terminals")}: ${t("debug.global.terminalsValue", {
       count: terminals.count,
-      listeners: terminals.listeners,
+      listeners: global.pages.reduce((total, page) => total + page.terminal, 0),
       detached: terminals.detached,
       exited: terminals.exited,
     })}`,

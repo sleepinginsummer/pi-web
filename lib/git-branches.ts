@@ -11,7 +11,7 @@ import {
 } from "./file-access";
 import { toNativePath } from "./paths";
 import { updateCachedSessionProject } from "./session-reader";
-import { invalidateProjectCache, invalidateWorktreeListCache, resolveProject } from "./worktree";
+import { invalidateProjectCache, invalidateWorktreeListCache, resolveFreshBranchProject, resolveProject } from "./worktree";
 
 const execFileAsync = promisify(execFile);
 
@@ -102,7 +102,7 @@ export interface GitMutationAuthOptions {
 }
 
 /**
- * 统一的 Git 分支修改权限核验（供 GET 的 canSwitch 与 POST 的实际切换共同调用）：
+ * POST 的 Git 分支修改权限核验：
  * 1. 先校验传入 cwd 获准访问；
  * 2. 解析当前 Git 工作树的真实顶层目录（`--show-toplevel`）；
  * 3. 使用独立的 Git 写操作白名单校验该顶层目录，确保只获准访问子目录（即使已浏览 worktree 列表）
@@ -124,7 +124,13 @@ export async function authorizeGitBranchMutation(
     return { ok: false, status: 403, error: "Access denied", worktreeTopLevel: null };
   }
 
-  const worktreeTopLevel = await resolveGitWorktreeTopLevel(cwd);
+  return authorizeCheckout(await resolveGitWorktreeTopLevel(cwd), getMutationRoots);
+}
+
+async function authorizeCheckout(
+  worktreeTopLevel: string | null,
+  getMutationRoots: () => Promise<Set<string>>,
+): Promise<AuthorizeGitMutationResult> {
   if (!worktreeTopLevel) {
     return { ok: false, status: 400, error: "Not a git repository", worktreeTopLevel: null };
   }
@@ -142,9 +148,20 @@ export async function authorizeGitBranchMutation(
   return { ok: true, worktreeTopLevel };
 }
 
+/** 只用于已通过初次目录检查的 GET，列举分支前复核目录权限。 */
+export async function readBranchContext(cwd: string) {
+  const { project, topLevel } = await resolveFreshBranchProject(cwd);
+  const root = topLevel ? realPathOrSelf(topLevel) : await resolveGitWorktreeTopLevel(cwd);
+  if (!root) return { project, worktreeTopLevel: null, canSwitch: false };
+  const browseRoots = await getAllowedFileRoots();
+  const canBrowse = isFilePathAllowed(cwd, browseRoots) && isExistingFilePathAllowed(cwd, browseRoots);
+  const canSwitch = canBrowse && (await authorizeCheckout(root, getAllowedGitMutationRoots)).ok;
+  return { project, worktreeTopLevel: root, canSwitch };
+}
+
 /**
  * 核验并执行本地 Git 分支切换：
- * 复用 `authorizeGitBranchMutation` 确保 GET `canSwitch` 与 POST 切换口径完全一致，
+ * 与 GET 共用真实工作树写权限检查，但独立解析并验证当前目录，
  * 并从已校验的真实工作树顶层目录执行 `git switch -- <branch>`。
  */
 export async function switchGitBranchSafely(

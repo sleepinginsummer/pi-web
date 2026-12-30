@@ -296,7 +296,7 @@ export function PinnedSessionsSection({
   collapsedGroups?: ReadonlySet<string>;
   onSetGroupCollapsed?: (identity: string, collapsed: boolean) => void;
   onMoveProject?: (source: string, target: string, visibleIds: string[]) => void;
-  onRemoveProject?: (identity: string) => void;
+  onRemoveProject?: (path: string) => void;
   formatRemoveProjectLabel?: (name: string) => string;
   treeProps: SessionTreeSharedProps;
   onNewSession?: (path: string) => void;
@@ -372,7 +372,7 @@ export function PinnedSessionsSection({
             key={group.identity}
             group={group}
             treeProps={treeProps}
-            onRemove={group.tree.length === 0 && onRemoveProject ? () => onRemoveProject(group.identity) : undefined}
+            onRemove={group.tree.length === 0 && onRemoveProject ? () => onRemoveProject(group.path) : undefined}
             removeLabel={formatRemoveProjectLabel?.(group.name)}
             onNewSession={onNewSession}
             formatNewSessionLabel={formatNewSessionLabel}

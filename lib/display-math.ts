@@ -1,3 +1,5 @@
+import { codeFencePattern, leavesListItem, listItemFencePattern } from "./markdown-fence";
+
 /**
  * 展示数学（`\[...\]`、`$$…$$`）的预处理：把正文里的行内/块级公式整理成 remark-math
  * 能稳定解析的形状，并改写转义反引号。
@@ -21,6 +23,7 @@ function replaceNotPrecededBy(
   notAfter: string,
   pattern: RegExp,
   replace: (match: RegExpExecArray) => string,
+  isBlocked?: (start: number, end: number) => boolean,
 ): string {
   let result = "";
   let copied = 0;
@@ -29,6 +32,7 @@ function replaceNotPrecededBy(
     pattern.lastIndex = index;
     const match = pattern.exec(value);
     if (!match) continue;
+    if (isBlocked?.(index, pattern.lastIndex)) continue;
     result += value.slice(copied, index) + replace(match);
     copied = pattern.lastIndex;
     index = copied - 1;
@@ -54,11 +58,12 @@ function rewriteEscapedInlineCodeBackticks(line: string): string {
 // opening run is kept (no lookbehind, see AGENTS.md).
 const inlineCodeSpanPattern = /(^|[^`])(`+)(?!`)[^\n]*?[^`\n]\2(?!`)/g;
 
+
 export function normalizeDisplayMath(markdown: string): string {
   const lineBreak = markdown.includes("\r\n") ? "\r\n" : "\n";
   const lines = markdown.split(/\r?\n/);
   const normalized: string[] = [];
-  let fence: { marker: string; size: number } | null = null;
+  let fence: { marker: string; size: number; indent: number } | null = null;
   let inlineCodeMarkerSize = 0;
   let rawCodeTag: string | null = null;
   const unmatchedDisplayMathUntil = new Map<string, number>();
@@ -72,12 +77,15 @@ export function normalizeDisplayMath(markdown: string): string {
       continue;
     }
 
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence && leavesListItem(line, fence.indent)) fence = null;
+    const listItemFence: RegExpMatchArray | null = fence ? null : line.match(listItemFencePattern);
+    const fenceLine: string = line.slice(listItemFence?.[1].length ?? fence?.indent ?? 0);
+    const fenceMatch = fenceLine.match(codeFencePattern);
     if (fenceMatch) {
       const marker = fenceMatch[1][0];
       const size = fenceMatch[1].length;
-      if (!fence) fence = { marker, size };
-      else if (marker === fence.marker && size >= fence.size && /^[ \t]*$/.test(line.slice(fenceMatch[0].length))) fence = null;
+      if (!fence) fence = { marker, size, indent: listItemFence?.[1].length ?? 0 };
+      else if (marker === fence.marker && size >= fence.size && /^[ \t]*$/.test(fenceLine.slice(fenceMatch[0].length))) fence = null;
       inlineCodeMarkerSize = 0;
       normalized.push(line);
       continue;
@@ -374,25 +382,49 @@ function updateInlineCodeMarker(line: string, initialMarkerSize: number): number
 // `\(` … `\)` whose closing backslash is not itself escaped.
 const inlineLatexMathPattern = /\\\(([^`\r\n$]*?[^`\r\n$\\])\\\)/y;
 
-function normalizeInlineLatexMath(line: string): string {
-  if (
-    /^\s{0,3}\[[^\]]+\]:/.test(line) ||
-    /]\s*\(/.test(line) ||
-    /<(?:!--|\/?[A-Za-z][^>]*>)/.test(line) ||
-    /\b(?:https?|file|mailto):/i.test(line)
-  ) {
-    return line;
+function inlineMathProtectedRanges(line: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  for (const match of line.matchAll(/<!--[\s\S]*?-->|<\/?[A-Za-z][^>]*>/g)) {
+    const start = match.index ?? 0;
+    ranges.push([start, start + match[0].length]);
   }
+  for (const match of line.matchAll(/\b(?:https?|file|mailto):[^\s<>]+/gi)) {
+    const start = match.index ?? 0;
+    ranges.push([start, start + match[0].length]);
+  }
+  // 只保护成对括号内的链接目标，跳过转义字符，保留同行正文中的公式。
+  const open: Array<{ at: number; afterBracket: boolean }> = [];
+  for (let index = 0; index < line.length; index++) {
+    const char = line[index];
+    if (char === "\\") index++;
+    else if (char === "(") open.push({ at: index, afterBracket: line[index - 1] === "]" && line[index - 2] !== "\\" });
+    else if (char === ")") {
+      const start = open.pop();
+      if (start?.afterBracket) ranges.push([start.at, index + 1]);
+    }
+  }
+  return ranges;
+}
+
+function normalizeInlineLatexMath(line: string): string {
+  if (/^\s{0,3}\[[^\]]+\]:/.test(line)) return line;
 
   if (/\b[A-Za-z]:\\/.test(line)) {
-    // 映射里的冒号（如 \(F:\Sigma\to S^3\)）不是 Windows 盘符。只在成对公式之外检查，
-    // 检查时保留分隔符，确保 `C:\(draft\)` 仍然按路径处理（#2009）。
+    // 映射公式内部的冒号不属于 Windows 盘符。
     const outsideMath = replaceNotPrecededBy(line, "\\(", "\\", inlineLatexMathPattern, () => "\\( \\)");
     if (/\b[A-Za-z]:\\/.test(outsideMath)) return line;
   }
 
-  return replaceNotPrecededBy(line, "\\(", "\\", inlineLatexMathPattern, ([match, math]) =>
-    math.trim() ? `$${math}$` : match,
+  const protectedRanges = inlineMathProtectedRanges(line);
+  const isProtected = (start: number, end: number): boolean =>
+    protectedRanges.some(([rangeStart, rangeEnd]) => start < rangeEnd && end > rangeStart);
+  return replaceNotPrecededBy(
+    line,
+    "\\(",
+    "\\",
+    inlineLatexMathPattern,
+    ([match, math]) => (math.trim() ? `$${math}$` : match),
+    isProtected,
   );
 }
 

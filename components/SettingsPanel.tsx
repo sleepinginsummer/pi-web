@@ -28,6 +28,8 @@ import {
   type SettingsSection,
 } from "@/lib/settings-navigation";
 import { focusModalPanel, listenForPanelEscape } from "@/lib/stacked-dialog";
+import { useBackToClose } from "@/hooks/useBackToClose";
+import { dropPageEntries } from "@/lib/back-entries";
 import {
   isThinkingExpandedByDefault,
   setThinkingExpandedByDefault,
@@ -40,6 +42,8 @@ import { PluginsConfig } from "./PluginsConfig";
 import { SecretVaultConfig } from "./SecretVaultConfig";
 import { McpConfig } from "./McpConfig";
 import { ConfigButton, ConfigDetailNavigationContext, ConfigSwitch, type ConfigDetailNavigation } from "./SettingsUi";
+import { useNotificationPreferences, setNotificationPreference } from "@/hooks/useNotificationPreferences";
+import type { CompletionNotificationController } from "@/hooks/useCompletionNotification";
 import { FontSettings } from "./FontSettings";
 import { HttpProxyForm } from "./HttpProxyForm";
 import { readJsonOrThrow } from "@/lib/fetch-json";
@@ -55,6 +59,7 @@ interface Props {
   onClose: () => void;
   onModelsChanged: () => void;
   onSessionReloaded: () => void;
+  notificationController: CompletionNotificationController;
   quoteSelectionEnabled: boolean;
   onQuoteSelectionChange: (enabled: boolean) => void;
   /** The page's trust status for `cwd`; Settings › MCP reloads when it changes, as after trusting. */
@@ -76,8 +81,9 @@ const QUEUE_MODES = [
   ["all", "settings.queueModeAll"],
 ] as const;
 
-function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, onQuoteSelectionChange }: Pick<Props, "sessionId" | "onSessionReloaded" | "quoteSelectionEnabled" | "onQuoteSelectionChange">) {
+function GeneralSettings({ notificationController, sessionId, onSessionReloaded, quoteSelectionEnabled, onQuoteSelectionChange }: Pick<Props, "notificationController" | "sessionId" | "onSessionReloaded" | "quoteSelectionEnabled" | "onQuoteSelectionChange">) {
   const { locale, setLocale, supportedLocales, t } = useI18n();
+  const notificationPreferences = useNotificationPreferences();
   const { preference, setThemePreference } = useTheme();
   const { width: chatContentWidth, setWidth: setChatContentWidth, fontSize, setFontSize } = useChatAppearance();
   const enterSendMode = useEnterSendMode();
@@ -642,6 +648,33 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled, 
 
 
       <section className="settings-general-section">
+        <h3 className="settings-general-heading">{t("settings.notifications")}</h3>
+        <div className="settings-shell-option">
+          <span>{t("settings.browserNotifications")}</span>
+          <ConfigSwitch
+            label={t("settings.browserNotifications")}
+            checked={notificationController.notificationEnabled}
+            disabled={notificationController.notificationPermission === "unsupported"}
+            onChange={() => void notificationController.onNotificationToggle()}
+          />
+        </div>
+        {(["turnComplete", "needsInput"] as const).map((kind) => {
+          const label = t(kind === "turnComplete" ? "settings.notifyTurnComplete" : "settings.notifyNeedsInput");
+          return (
+            <div className="settings-shell-option" key={kind}>
+              <span>{label}</span>
+              <ConfigSwitch
+                label={label}
+                checked={notificationPreferences[kind]}
+                disabled={!notificationController.notificationEnabled}
+                onChange={(checked) => setNotificationPreference(kind, checked)}
+              />
+            </div>
+          );
+        })}
+      </section>
+
+      <section className="settings-general-section">
         <HttpProxyForm label={t("settings.httpProxy")} />
       </section>
 
@@ -826,7 +859,7 @@ function usePhoneSettingsLevel(isPhone: boolean, openAtHome: boolean) {
   const dropHistory = useCallback(() => {
     const pushed = pushedRef.current;
     pushedRef.current = 0;
-    if (pushed > 0) window.history.go(-pushed);
+    if (pushed > 0) dropPageEntries(pushed);
   }, []);
 
   return { level, levelRef, enter, goUp, dropHistory };
@@ -840,6 +873,7 @@ export function SettingsPanel({
   openAtHome = false,
   onClose: closeSettings,
   onSessionReloaded,
+  notificationController,
   quoteSelectionEnabled,
   onQuoteSelectionChange,
   projectTrust,
@@ -910,6 +944,10 @@ export function SettingsPanel({
   // which opens above Settings, takes Escape in the capture phase and stops it,
   // so one Escape closes that dialog and leaves Settings open.
   useEffect(() => listenForPanelEscape(document, onClose), [onClose]);
+  useBackToClose(isPhone, () => {
+    if (phone.level === "home") onClose();
+    else goUpPhoneLevel();
+  });
 
   // Focus moves into Settings as it opens and back to what had it once it closes. Left
   // on the chat composer (a bare /mcp opens Settings from there), Escape would reach the
@@ -1046,7 +1084,7 @@ export function SettingsPanel({
             </nav>
           )}
           <ConfigDetailNavigationContext.Provider value={detailNavigation}>
-          {sectionHost("general", <GeneralSettings sessionId={sessionId} onSessionReloaded={onSessionReloaded} quoteSelectionEnabled={quoteSelectionEnabled} onQuoteSelectionChange={onQuoteSelectionChange} />)}
+          {sectionHost("general", <GeneralSettings notificationController={notificationController} sessionId={sessionId} onSessionReloaded={onSessionReloaded} quoteSelectionEnabled={quoteSelectionEnabled} onQuoteSelectionChange={onQuoteSelectionChange} />)}
           {sectionHost("models", <ModelsConfig embedded cwd={cwd} onClose={onClose} onDirtyChange={reportModelsDirty} onModelsChanged={onModelsChanged} />)}
           {/* 已访问页保持挂载，信任状态变化后在原页重新加载。 */}
           {cwd && sectionHost("skills", <SkillsConfig embedded key={cwd} cwd={cwd} trust={projectTrust} onClose={onClose} />)}

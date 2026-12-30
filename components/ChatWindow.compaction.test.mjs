@@ -34,7 +34,7 @@ const useAnchorEffects = new Function("scope", `
     pendingScrollRestore, setPendingScrollRestore, restoreAnchorReadyFor, setRestoreAnchorReadyFor,
     restoreLoadPositionRef, prevScrollDistanceRef, historyCursor, searchTarget, loadingEarlierMessages,
     entryIds, setRenderWindow, renderWindowKey, MAX_MOUNTED_HISTORY_GROUPS, hasEarlierMessages,
-    scrollToLatest, loadEarlierMessages, messages, transcriptRowsRef, scrollToElement, visibleCount,
+    scrollToLatest, loadEarlierMessages: loadUntilEntryId, messages, transcriptRowsRef, scrollToElement, visibleCount,
     findChatScrollRestoreTarget,
   } = scope;
   ${compiled}

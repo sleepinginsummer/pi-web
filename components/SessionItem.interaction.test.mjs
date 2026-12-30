@@ -16,6 +16,7 @@ Object.defineProperties(globalThis, {
 const { act, cleanup, fireEvent, render, screen } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { SessionItem } = await jiti.import("./SessionItem.tsx");
+const { SidebarSelection } = await jiti.import("./SidebarSelection.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 
 afterEach(cleanup);
@@ -30,6 +31,58 @@ const session = {
   messageCount: 12,
   firstMessage: "Stable hover title",
 };
+
+for (const enabled of [false, true]) {
+  test(`${enabled ? "手机" : "桌面"}选择模式下整行与复选框各切换一次，子代理独立展开`, (t) => {
+    const calls = [];
+    const open = t.mock.method(window, "open", () => {});
+    const selection = { selected: new Set(), inherited: new Set(), locked: false, toggle: id => calls.push(id) };
+    const element = value => React.createElement(I18nProvider, null,
+      React.createElement(SidebarSelection.Provider, { value }, React.createElement(SessionItem, {
+        session, status: { isSelected: false, isPinned: true, isRunning: true },
+        mobile: { enabled, swipeOpen: enabled, onSwipeOpenChange: () => calls.push("swipe") },
+        actions: { onClick: () => calls.push("open") },
+        tree: { subagentCount: 2, onToggleCollapse: () => calls.push("collapse") },
+      })));
+    const { rerender, container } = render(element(selection));
+    const row = container.querySelector("[data-session-row]");
+    const checkbox = screen.getByRole("checkbox", { name: session.name });
+    assert.equal(row.firstElementChild, checkbox);
+    assert.equal(checkbox.checked, false);
+    assert.equal(row.parentElement.draggable, false);
+    assert.equal(fireEvent.dragStart(row), false);
+    for (const [type, clientX] of [["pointerdown", 260], ["pointermove", 30], ["pointerup", 30]]) {
+      fireEvent(row, new window.MouseEvent(type, { bubbles: true, clientX }));
+    }
+    assert.equal(row.style.transform, "none");
+    fireEvent.click(container.querySelector(".session-running-indicator"));
+    assert.deepEqual(calls.splice(0), [session.id]);
+    fireEvent.mouseEnter(row);
+    fireEvent.contextMenu(row);
+    assert.equal(container.querySelector("[data-session-actions], [data-session-swipe-actions], [data-session-pin-marker]"), null);
+    assert.equal(screen.queryByRole("menu"), null);
+    fireEvent.click(screen.getByText(session.name), { ctrlKey: true });
+    fireEvent(row, new window.MouseEvent("auxclick", { bubbles: true, button: 1 }));
+    assert.equal(open.mock.callCount(), 0);
+    assert.deepEqual(calls, [session.id]);
+    rerender(element({ ...selection, selected: new Set([session.id]) }));
+    assert.equal(checkbox.checked, true);
+    fireEvent.click(checkbox);
+    assert.deepEqual(calls, [session.id, session.id]);
+    for (const [options, checked] of [[{ inherited: new Set([session.id]) }, true], [{ locked: true }, false], [{ locked: true, selected: new Set([session.id]) }, true]]) {
+      rerender(element({ ...selection, ...options }));
+      assert.equal(checkbox.checked, checked);
+      assert.equal(checkbox.disabled, true);
+      fireEvent.click(row);
+      checkbox.click();
+    }
+    fireEvent.click(row.querySelector("[data-session-subagent-toggle]"));
+    assert.deepEqual(calls, [session.id, session.id, "collapse"]);
+    rerender(element(null));
+    assert.equal(screen.queryByRole("checkbox"), null);
+    assert.ok(container.querySelector("[data-session-pin-marker]"));
+  });
+}
 
 test("桌面操作层与时间并排且悬浮前后几何稳定", () => {
   const collapseCalls = [];
@@ -330,7 +383,7 @@ test("桌面右键会话行保留删除入口；宿主认领时让给宿主", as
   assert.equal(notPrevented, false, "不再弹出浏览器自带的右键菜单");
   const menu = document.querySelector('[role="menu"]');
   assert.ok(menu, "右键打开会话菜单");
-  assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent.trim()), ["标记会话", "重命名", "删除"]);
+  assert.deepEqual([...menu.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent.trim()), ["标记会话", "重命名", "复制会话 ID", "删除"]);
   // 右键菜单打开时，⋯ 按钮也显示为展开。
   assert.equal(document.querySelector('[data-session-actions] button[aria-haspopup="menu"]').getAttribute("aria-expanded"), "true");
   fireEvent.click(screen.getByRole("menuitem", { name: "重命名" }));
@@ -367,6 +420,7 @@ test("桌面更多菜单不再列出删除，Shift 点击行内删除仍需确�
   assert.ok(screen.getByRole("button", { name: "确认归档" }));
 });
 test("确认后显示处理状态，删除失败保留会话，重试归档成功后才通知移除", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const requests = [];
   const deleted = [];
   const errors = [];
@@ -387,7 +441,8 @@ test("确认后显示处理状态，删除失败保留会话，重试归档成�
     fireEvent.click(screen.getByRole("button", { name }));
   };
   choose("删除");
-  assert.equal(requests.length, 0);
+  t.mock.timers.tick(150);
+  assert.equal(requests.length, 0, "进入删除确认后不应再执行悬停预取");
   const confirm = screen.getByRole("button", { name: "确认删除" });
   fireEvent.click(confirm);
   fireEvent.click(confirm);

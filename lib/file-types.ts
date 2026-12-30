@@ -61,6 +61,12 @@ export const WEB_ASSET_EXT_TO_MIME: Record<string, string> = {
   txt: "text/plain; charset=utf-8",
   csv: "text/csv; charset=utf-8",
   md: "text/plain; charset=utf-8",
+  webmanifest: "application/manifest+json",
+  tsv: "text/tab-separated-values; charset=utf-8",
+  vtt: "text/vtt",
+  glb: "model/gltf-binary",
+  gltf: "model/gltf+json",
+  eot: "application/vnd.ms-fontobject",
   wasm: "application/wasm",
   woff: "font/woff",
   woff2: "font/woff2",
@@ -106,12 +112,10 @@ export function getDocumentMime(filePath: string): string | null {
  */
 export function getInlineFileMime(filePath: string): string {
   const ext = getFileExt(filePath);
-  return WEB_ASSET_EXT_TO_MIME[ext]
-    ?? IMAGE_EXT_TO_MIME[ext]
-    ?? AUDIO_EXT_TO_MIME[ext]
-    ?? VIDEO_EXT_TO_MIME[ext]
-    ?? DOCUMENT_EXT_TO_MIME[ext as DocumentPreviewKind]
-    ?? "application/octet-stream";
+  for (const table of [WEB_ASSET_EXT_TO_MIME, IMAGE_EXT_TO_MIME, AUDIO_EXT_TO_MIME, VIDEO_EXT_TO_MIME, DOCUMENT_EXT_TO_MIME]) {
+    if (Object.hasOwn(table, ext)) return (table as Record<string, string>)[ext];
+  }
+  return "application/octet-stream";
 }
 
 export function documentPreviewKind(filePath: string): DocumentPreviewKind | null {

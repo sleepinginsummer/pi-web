@@ -33,6 +33,7 @@ export function extractHashQuery(textBeforeCursor: string): HashQueryMatch | nul
   // `# `, `## `, `### ` … is a Markdown heading: a space right after the
   // hashes is the title being typed, not a session search.
   if (/^#*\s/.test(query)) return null;
+  if (/^\d+(?![\w-])/.test(query)) return null;
   return {
     start: textBeforeCursor.length - (query.length + 1),
     query,

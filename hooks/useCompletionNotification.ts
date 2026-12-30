@@ -3,8 +3,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { openNotificationTarget } from "@/lib/notification-navigation";
 import type { SessionNotificationIntent, SessionNotificationOptions } from "@/lib/session-notifications";
+import { notificationAllowed } from "@/lib/notification-preferences";
+import { getNotificationPreferences, setNotificationPreference, useNotificationPreferences } from "./useNotificationPreferences";
 
-const STORAGE_KEY = "pi-notification-enabled";
 const PROMPT_DISMISSED_KEY = "pi-notification-prompt-dismissed";
 type CompletionNotificationPermission = NotificationPermission | "unsupported";
 // 当前 TypeScript DOM 声明未包含已被浏览器实现的 renotify 标准选项。
@@ -21,11 +22,7 @@ interface CompletionNotificationOptionsInput {
 
 export function useCompletionNotification({ onNotification }: CompletionNotificationOptionsInput = {}) {
   const [permission, setPermission] = useState<CompletionNotificationPermission>(getPermission);
-  const [enabled, setEnabled] = useState(() => (
-    typeof window !== "undefined"
-    && localStorage.getItem(STORAGE_KEY) === "true"
-    && getPermission() === "granted"
-  ));
+  const enabled = useNotificationPreferences().enabled && permission === "granted";
   const [showPrompt, setShowPrompt] = useState(() => (
     typeof window !== "undefined"
     && getPermission() === "default"
@@ -47,8 +44,7 @@ export function useCompletionNotification({ onNotification }: CompletionNotifica
 
     if (enabledRef.current) {
       enabledRef.current = false;
-      localStorage.setItem(STORAGE_KEY, "false");
-      setEnabled(false);
+      setNotificationPreference("enabled", false);
       setPermission(Notification.permission);
       return;
     }
@@ -59,8 +55,7 @@ export function useCompletionNotification({ onNotification }: CompletionNotifica
     setPermission(nextPermission);
     const nextEnabled = nextPermission === "granted";
     enabledRef.current = nextEnabled;
-    localStorage.setItem(STORAGE_KEY, String(nextEnabled));
-    setEnabled(nextEnabled);
+    setNotificationPreference("enabled", nextEnabled);
   }, []);
 
   const dismissPrompt = useCallback(() => {
@@ -91,6 +86,9 @@ export function useCompletionNotification({ onNotification }: CompletionNotifica
       console.error("站内通知分发失败", { sessionId, error });
     }
 
+    // 分类开关只影响浏览器通知，站内通知和团队主动汇报维持原有行为。
+    const preferences = getNotificationPreferences();
+    if (!policy.report && !notificationAllowed(preferences, policy.tone === "attention" ? "needsInput" : "turnComplete")) return;
     if (!enabledRef.current || Notification.permission !== "granted") return;
     const notificationOptions: CompletionNotificationOptions = {
       body,

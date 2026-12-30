@@ -10,10 +10,7 @@ import styles from "./login.module.css";
 export function LoginForm() {
   const { t } = useI18n();
   const searchParams = useSearchParams();
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [remember, setRemember] = useState(true);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -21,6 +18,12 @@ export function LoginForm() {
     event.preventDefault();
     if (submitting) return;
 
+    // Read the live fields before disabling them. Typing before hydration and
+    // password-manager fills can both happen without a React change event.
+    const fields = new FormData(event.currentTarget);
+    const username = fields.get("username");
+    const password = fields.get("password");
+    const remember = fields.has("remember");
     setError("");
     setSubmitting(true);
     try {
@@ -67,8 +70,6 @@ export function LoginForm() {
               autoFocus
               required
               maxLength={64}
-              value={username}
-              onChange={(event) => setUsername(event.target.value)}
               disabled={submitting}
             />
           </div>
@@ -83,9 +84,7 @@ export function LoginForm() {
                 autoComplete="current-password"
                 required
                 maxLength={256}
-                value={password}
                 onChange={(event) => {
-                  setPassword(event.target.value);
                   if (!event.target.value) setShowPassword(false);
                 }}
                 disabled={submitting}
@@ -111,8 +110,8 @@ export function LoginForm() {
             <label className={styles.remember}>
               <input
                 type="checkbox"
-                checked={remember}
-                onChange={(event) => setRemember(event.target.checked)}
+                name="remember"
+                defaultChecked
                 disabled={submitting}
               />
               <span>保持登录 30 天</span>

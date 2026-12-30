@@ -28,7 +28,7 @@ async function postJson(url: string, body: unknown): Promise<void> {
  * started by the agent's tools on the server, so there is no event to wait
  * for; polling speeds up while any server is starting or stopping.
  */
-export function useDevServers(cwd: string | null | undefined) {
+export function useDevServers(cwd: string | null | undefined, autoPoll = true) {
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
   // 操作可能在切项目之后才完成：错误提示只能落在发起它的那个项目上。
   const cwdRef = useRef(cwd);
@@ -39,6 +39,7 @@ export function useDevServers(cwd: string | null | undefined) {
     (snapshot) => pending.size > 0 || snapshot?.servers.some((server) => server.status === "starting" || server.status === "stopping")
       ? BUSY_POLL_MS
       : snapshot && !snapshot.errors.length && !snapshot.servers.some(isDevServerActive) ? 30_000 : IDLE_POLL_MS,
+    autoPoll,
   );
 
   const run = useCallback(async (key: string, action: () => Promise<void>) => {

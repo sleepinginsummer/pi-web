@@ -3,8 +3,12 @@ import type { SessionThroughput } from "./pi-types";
 import type { AgentMessage, SessionTreeNode } from "./types";
 import { isSessionExternalWritePayload, SessionExternalWriteError } from "./session-external-write";
 import { withRequestDeadline } from "./request-deadline";
+import { discardInitialContext, fetchInitialSessionResource } from "./session-boot-client";
+
+export class SessionTargetOffBranchError extends Error {}
 
 export interface SessionContextSnapshot {
+  newerEntryId?: string;
   messages: AgentMessage[];
   entryIds: string[];
   branchTailEntryIds?: string[];
@@ -88,7 +92,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
  * 不属于内容错误：稍后重取通常就能成功，失败时由调用方按可恢复状态处理。
  */
 async function fetchWithExternalWriteRetry(url: string, init: RequestInit): Promise<Response> {
-  const response = await fetch(url, init);
+  const response = await fetchInitialSessionResource(url, init);
   if (response.status !== 409) return response;
   const payload = await response.clone().json().catch(() => null);
   if (!isSessionExternalWritePayload(payload)) return response;
@@ -169,6 +173,7 @@ export function prefetchSessionContext(sid: string): void {
 
 function invalidateContextState(sid: string): void {
   bumpContextGeneration(sid);
+  discardInitialContext(sid);
   activePrefetchControllers.get(sid)?.abort();
   sessionContextCache.delete(sid);
   sessionContextInflight.delete(sid);
@@ -213,15 +218,16 @@ export function peekSessionContextCache(sid: string): LoadedContextResult | null
 export async function fetchSessionContext(
   sid: string,
   signal: AbortSignal,
-  options: { leafId?: string | null; before?: string; deferThinking?: boolean; deferMedia?: boolean; skipCache?: boolean; tail?: number; reuseFreshMs?: number } = {},
+  options: { leafId?: string | null; before?: string; through?: string; deferThinking?: boolean; deferMedia?: boolean; skipCache?: boolean; tail?: number; reuseFreshMs?: number } = {},
 ): Promise<SessionContextResult> {
   const params = new URLSearchParams();
   if (options.leafId) params.set("leafId", options.leafId);
   if (options.deferThinking !== false) params.set("deferThinking", "1");
   if (options.deferMedia !== false) params.set("deferMedia", "1");
   if (options.before) params.set("before", options.before);
+  if (options.through) params.set("through", options.through);
   if (options.tail) params.set("tail", String(options.tail));
-  const cacheable = !options.leafId && !options.before && (options.tail === undefined || options.tail === 50);
+  const cacheable = !options.through && !options.leafId && !options.before && (options.tail === undefined || options.tail === 50);
   const knownCached = cacheable ? sessionContextCache.get(sid) : undefined;
   const cached = !options.skipCache ? knownCached : undefined;
   if (cached) {
@@ -272,7 +278,9 @@ export async function fetchSessionContext(
       const failure = await response.json().catch(() => null) as { error?: unknown } | null;
       throw new Error(typeof failure?.error === "string" ? failure.error : `HTTP ${response.status}`);
     }
-    const payload = await response.json() as { context: Omit<SessionContextSnapshot, "version">; leafId: string | null; totalActiveMs?: number; stats?: SessionContextSnapshot["stats"]; shadowMindEnabled?: boolean; throughput?: SessionThroughput; version?: string };
+    const payload = await response.json() as { newerEntryId?: string; context: Omit<SessionContextSnapshot, "version"> | null; leafId: string | null; totalActiveMs?: number; stats?: SessionContextSnapshot["stats"]; shadowMindEnabled?: boolean; throughput?: SessionThroughput; version?: string };
+    if (payload.context === null && options.through) throw new SessionTargetOffBranchError(options.through);
+    if (!payload.context) throw new Error("服务端会话上下文缺失");
     const version = payload.version ?? response.headers.get("X-Session-Version");
     if (!version) throw new Error("服务端会话上下文缺少版本");
     const entryIds = payload.context.entryIds ?? [];
@@ -285,6 +293,7 @@ export async function fetchSessionContext(
       kind: "loaded",
       snapshot: {
         ...payload.context,
+        ...(payload.newerEntryId ? { newerEntryId: payload.newerEntryId } : {}),
         entryIds,
         turnsBefore: typeof payload.context.turnsBefore === "number" ? payload.context.turnsBefore : 0,
         totalActiveMs: payload.totalActiveMs,

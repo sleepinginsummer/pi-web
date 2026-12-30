@@ -50,6 +50,13 @@ test("监听重连保留未变文件的预览版本，隐藏期间修改、实�
     await connected();
     const initialBust = snapshot.bust;
     const initialResets = resets;
+    const disconnected = streams.at(-1);
+    await act(async () => { window.dispatchEvent(new window.Event("online")); });
+    assert.equal(disconnected.closed, true);
+    assert.notEqual(streams.at(-1), disconnected);
+    await connected();
+    assert.equal(snapshot.bust, initialBust);
+    assert.equal(resets, initialResets);
     await render(false);
     assert.equal(streams.at(-1).closed, true);
     await render(true);

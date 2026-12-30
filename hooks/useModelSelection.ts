@@ -1,8 +1,8 @@
 "use client";
 
 import { missingCwdFromBody } from "@/lib/missing-cwd";
-import { useCallback, useMemo, useReducer, useRef } from "react";
-import { parseModelsData } from "@/lib/model-data-schema";
+import { useCallback, useMemo, useReducer, useRef, useState } from "react";
+import { requestModelList, transientModelFailure, type ModelListPreview } from "@/lib/model-list-client";
 import { registerModelDisplayNames } from "@/lib/model-brand-icon-store";
 import type { SelectedModel } from "@/lib/model-types";
 import type { ModelSelectionState } from "@/lib/model-selection-types";
@@ -35,7 +35,7 @@ export async function fetchModelsData(cwd: string, signal?: AbortSignal): Promis
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") throw error;
     }
-    throw Object.assign(new Error(detail || `Failed to load models (HTTP ${response.status})`), { missingCwd });
+    throw Object.assign(new Error(detail || `Failed to load models (HTTP ${response.status})`), { missingCwd, status: response.status });
   }
   const data: unknown = await response.json();
   signal?.throwIfAborted();
@@ -69,11 +69,12 @@ export type ThinkingSwitchOutcome =
   | { status: "superseded" };
 
 export type ModelSelectionAction =
+  | { type: "resetCatalog"; changedCwd: boolean; runtimeModel: SelectedModel | null }
   | { type: "modelsLoaded"; payload: ModelsLoadedPayload; applyNewSessionDefaults: boolean; applyPinnedThinking: boolean }
   | { type: "applyPreferredThinking"; level: ThinkingLevel }
   | { type: "selectNewSessionModel"; model: SelectedModel; thinkingLevel?: ThinkingLevel }
   | { type: "setNewSessionDefaultModel"; model: SelectedModel | null }
-  | { type: "modelsLoadFailed"; error: string | null; missingCwd: string | null }
+  | { type: "modelsLoadFailed"; error: string | null; missingCwd: string | null; runtimeModel?: SelectedModel | null }
   | { type: "mergeCatalog"; names: Record<string, string>; thinkingLevels: ModelSelectionState["thinkingLevels"]; thinkingLevelMaps: ModelSelectionState["thinkingLevelMaps"] }
   | { type: "setThinkingLevel"; level: ThinkingLevelOption };
 
@@ -96,6 +97,11 @@ export const initialModelSelectionState: ModelSelectionState = {
 
 export function modelSelectionReducer(state: ModelSelectionState, action: ModelSelectionAction): ModelSelectionState {
   switch (action.type) {
+    case "resetCatalog":
+      return action.changedCwd ? initialModelSelectionState : {
+        ...initialModelSelectionState, newSessionModel: state.newSessionModel, thinkingLevel: state.thinkingLevel,
+        newSessionDefaultModel: action.runtimeModel,
+      };
     case "modelsLoaded":
       return {
         ...state,
@@ -133,6 +139,9 @@ export function modelSelectionReducer(state: ModelSelectionState, action: ModelS
         ...state,
         names: {},
         list: [],
+        isScoped: false,
+        newSessionDefaultModel: action.runtimeModel ?? null,
+        newSessionDefaultThinkingLevel: null,
         error: action.error,
         missingCwd: action.missingCwd,
         scopeWarnings: [],
@@ -148,6 +157,9 @@ export function modelSelectionReducer(state: ModelSelectionState, action: ModelS
 
 export interface LoadModelsOptions {
   cwd: string;
+  refreshKey?: number;
+  force?: boolean;
+  onCatalogReplaced?: () => void;
   initializeNewSession: boolean;
   applyPinnedThinking: boolean;
   signal?: AbortSignal;
@@ -155,6 +167,10 @@ export interface LoadModelsOptions {
 }
 export function useModelSelection() {
   const [state, dispatch] = useReducer(modelSelectionReducer, initialModelSelectionState);
+  const [modelPreview, setModelPreview] = useState<ModelListPreview | null>(null);
+  // 创建完成后以运行时为准，迟到的模型列表不能改回旧默认值。
+  const runtimeModelRef = useRef<SelectedModel | null>(null);
+  const catalogRef = useRef<{ cwd: string; refreshKey: number } | null>(null);
   const loadGateRef = useRef(new LatestRequestGate());
   const thinkingLevelPinsRef = useRef(state.thinkingLevelPins);
   thinkingLevelPinsRef.current = state.thinkingLevelPins;
@@ -176,24 +192,35 @@ export function useModelSelection() {
   // 目录刷新不算——它只关心自己的默认推荐，不能把在途的切模结果作废。
   const thinkingChoiceRevisionRef = useRef(0);
 
-  const load = useCallback(async ({ cwd, initializeNewSession, applyPinnedThinking, signal, onPreferredThinking }: LoadModelsOptions) => {
+  const load = useCallback(async ({ cwd, refreshKey = 0, force = false, onCatalogReplaced, initializeNewSession, applyPinnedThinking, signal, onPreferredThinking }: LoadModelsOptions) => {
+    if (signal?.aborted) return undefined;
+    const previous = catalogRef.current;
+    const changedCwd = !!previous && previous.cwd !== cwd;
+    if (changedCwd || (previous && previous.refreshKey !== refreshKey) || force) {
+      if (changedCwd) {
+        runtimeModelRef.current = null;
+        loadGateRef.current.invalidate("thinking-switch");
+      }
+      dispatch({ type: "resetCatalog", changedCwd, runtimeModel: runtimeModelRef.current });
+      onCatalogReplaced?.();
+    }
+    catalogRef.current = { cwd, refreshKey };
     const modelsGeneration = loadGateRef.current.begin("models");
     const defaultGeneration = loadGateRef.current.begin("thinking-default");
     try {
-      const parsed = parseModelsData(await fetchModelsData(cwd, signal));
+      const request = requestModelList(cwd, refreshKey, force, signal, fetchModelsData);
+      setModelPreview(request.preview);
+      const { parsed, displayModel, preview: { list, defaultModel } } = await request.promise;
+      signal?.throwIfAborted();
       const data = parsed.data;
-      const list = data.modelList ?? [];
-      const match = data.defaultModel
-        ? list.find((model) => model.id === data.defaultModel?.modelId && model.provider === data.defaultModel?.provider)
-        : undefined;
-      const displayModel = match ?? list[0];
-      const defaultModel = displayModel ? { provider: displayModel.provider, modelId: displayModel.id } : null;
 
       if (!loadGateRef.current.isLatest("models", modelsGeneration)) return undefined;
+      setModelPreview(null);
+      onCatalogReplaced?.();
       registerModelDisplayNames(data.models);
       dispatch({
         type: "modelsLoaded",
-        applyNewSessionDefaults: initializeNewSession,
+        applyNewSessionDefaults: initializeNewSession && !runtimeModelRef.current,
         applyPinnedThinking: false,
         payload: {
           state: {
@@ -213,7 +240,8 @@ export function useModelSelection() {
         },
       });
 
-      if (!displayModel || !initializeNewSession || !applyPinnedThinking) return undefined;
+      if (!displayModel || !initializeNewSession || !applyPinnedThinking || runtimeModelRef.current) return undefined;
+      if (!loadGateRef.current.isLatest("thinking-default", defaultGeneration)) return undefined;
       // 默认模型的推荐按它自己的 id 查历史得来，草稿选了别的模型时不能套过去：
       // 那会把默认模型的档位（可能还是目标模型不支持的）写到它的首发请求上。此时让服务端按
       // settings.json 的按模型档位 / 默认值决定，界面继续显示草稿已提交的那一档。
@@ -235,7 +263,7 @@ export function useModelSelection() {
       });
       // `undefined` = 这次加载不适用/已被取代；`null` = 适用，但当前没有推荐值（调用方要据此
       // 作废旧推荐，否则默认模型换了之后旧模型的推荐还留在草稿里）。
-      if (!loadGateRef.current.isLatest("thinking-default", defaultGeneration)) return undefined;
+      if (signal?.aborted || !loadGateRef.current.isLatest("thinking-default", defaultGeneration)) return undefined;
       // 取推荐期间草稿可能已经切到别的模型：这份默认推荐不再适用，交给切模自己的结果。
       if (!draftModelMatches()) return undefined;
       onPreferredThinking?.({ provider: displayModel.provider, modelId: displayModel.id }, preferred);
@@ -246,12 +274,14 @@ export function useModelSelection() {
       dispatch({ type: "applyPreferredThinking", level: preferred });
       return preferred;
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return undefined;
+      if (signal?.aborted || (error instanceof DOMException && error.name === "AbortError")) return undefined;
       if (!loadGateRef.current.isLatest("models", modelsGeneration)) return undefined;
+      if (!transientModelFailure(error)) setModelPreview(null);
+      onCatalogReplaced?.();
       const message = error instanceof Error ? error.message : String(error);
       // A moved or deleted project folder is not a model problem (#1422).
       const missingCwd = (error as { missingCwd?: string | null }).missingCwd ?? null;
-      dispatch({ type: "modelsLoadFailed", error: missingCwd ? null : message, missingCwd });
+      dispatch({ type: "modelsLoadFailed", error: missingCwd ? null : message, missingCwd, runtimeModel: runtimeModelRef.current });
       throw error;
     } finally {
       loadGateRef.current.finish("models");
@@ -325,11 +355,15 @@ export function useModelSelection() {
     },
     load,
     selectNewSessionModel,
-    setNewSessionDefaultModel: (model: SelectedModel | null) => dispatch({ type: "setNewSessionDefaultModel", model }),
+    setNewSessionDefaultModel: (model: SelectedModel | null) => {
+      runtimeModelRef.current = model;
+      loadGateRef.current.invalidate("thinking-default");
+      dispatch({ type: "setNewSessionDefaultModel", model });
+    },
     setThinkingLevel,
   }), [load, selectNewSessionModel, setThinkingLevel]);
 
-  return { modelState: state, modelActions: actions };
+  return { modelState: state, modelPreview, modelActions: actions };
 }
 
 export type ModelSelectionActions = ReturnType<typeof useModelSelection>["modelActions"];

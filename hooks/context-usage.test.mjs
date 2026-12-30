@@ -84,6 +84,34 @@ test("a busy reconciliation refreshes context usage without settling the run", a
   assert.equal(state.context.agentRunningRef.current, true);
 });
 
+test("普通快照与独立用量请求按发起顺序采纳，独立用量不阻止速度更新", async () => {
+  for (const snapshotFirst of [true, false]) {
+    const { context, reply, writes } = setup();
+    const rates = [];
+    context.setSessionThroughput = rate => rates.push(rate);
+    const read = snapshotFirst && context.beginRuntimeRead();
+    const refresh = context.refreshContextUsage("a");
+    const apply = () => context.applyRuntimeSnapshot(read || context.beginRuntimeRead(), { contextUsage: usage(100), throughput: 7 });
+    if (!snapshotFirst) apply();
+    reply(0, usage(200));
+    await refresh;
+    if (snapshotFirst) apply();
+    assert.deepEqual(writes, [usage(snapshotFirst ? 200 : 100)]);
+    assert.deepEqual(rates, [7]);
+  }
+});
+
+test("压缩事件使在途的独立用量请求和对账快照失效", async () => {
+  for (const method of ["refreshContextUsage", "reconcileAgentState"]) {
+    const { context, reply, writes } = setup();
+    const pending = context[method]("a");
+    context.compactionEpochRef.current++;
+    reply(0, usage(900));
+    await pending;
+    assert.deepEqual(writes, []);
+  }
+});
+
 test("a newer assistant usage read wins over a delayed poll", async () => {
   const state = setup();
   const poll = state.context.reconcileAgentState("a");

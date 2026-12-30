@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
+import { createJiti } from "jiti";
+
+const { ToolOutputDecoder } = await createJiti(import.meta.url).import("../lib/tool-output-delta.ts");
 
 const source = await readFile(new URL("./useAgentSession.ts", import.meta.url), "utf8");
 
@@ -38,7 +41,7 @@ test("并发初始化复用 SSE，断线和显式关闭后重新建立连接", a
     "reportConnectionOutcome",
     "EVENT_STREAM_CONNECT_TIMEOUT_MS", "fetchRuntimeState", "applyRuntimeState", "beginRuntimeRead", "applyRuntimeSnapshot",
     "sessionIdRef", "streamRepairRef", "handleAgentEventRef", "agentRunningRef", "addNotice", "translateRef",
-    "lostEventStreamSessionRef",
+    "lostEventStreamSessionRef", "ToolOutputDecoder", "endedSessionRef",
     `${compiled}\nreturn connectEvents;`,
   )(
     (callback) => callback, FakeEventSource, (url) => new FakeEventSource(url),
@@ -51,9 +54,9 @@ test("并发初始化复用 SSE，断线和显式关闭后重新建立连接", a
     () => ({ seq: 1, queueGeneration: 0, compactionEpoch: 0, thinkingRevision: 0 }),
     () => {},
     { current: "session-1" }, { current: false }, { current: null }, { current: false },
-    { current: null },
     // 启动失败的提示与文案只影响界面，这里只保证它们可被调用。
     () => {}, { current: (key) => key },
+    { current: null }, ToolOutputDecoder, { current: null },
   );
   try {
     const first = connect("session-1");

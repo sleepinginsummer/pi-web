@@ -4,7 +4,7 @@ import { resolve } from "path";
 import { getAgentDir, type SettingsManager } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ModelEntry, ModelsData, SelectedModel, ThinkingLevelMap } from "@/lib/model-types";
-import { loadModelsWithCache, withModelRuntimeError, withSafeModelLoadFailure } from "@/lib/models-cache";
+import { loadModelsWithCache, modelsCacheKey, withModelRuntimeError, withSafeModelLoadFailure } from "@/lib/models-cache";
 import { createModelsCacheFileGuard } from "@/lib/models-cache-files";
 import type { ThinkingLevel } from "@/lib/thinking-levels";
 import {
@@ -156,7 +156,7 @@ export async function GET(req: Request) {
 
   try {
     await invalidateModelsAfterFileEdit(getAgentDir(), cwd);
-    const cacheKey = scopeAll ? `${cwd}#all` : cwd;
+    const cacheKey = modelsCacheKey(cwd, scopeAll);
     return Response.json(await loadModelsWithCache(cacheKey, () => loadModelsConsistently(cwd, scopeAll)));
   } catch {
     return Response.json(withSafeModelLoadFailure(EMPTY_MODELS));

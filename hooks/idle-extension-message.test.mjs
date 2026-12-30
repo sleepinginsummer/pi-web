@@ -25,7 +25,7 @@ const user = (text) => ({ role: "user", content: text, timestamp: 1 });
 const assistant = (text) => ({ role: "assistant", content: [{ type: "text", text }], timestamp: 1 });
 const custom = (text, display = true) => ({ role: "custom", customType: "watcher", content: text, display, timestamp: 2 });
 
-async function setup({ hold = [], entries, fullWindow = 2 } = {}) {
+async function setup({ hold = [], entries, fullWindow = 2, deferConnect = false } = {}) {
   mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const sources = [];
   // The branch as the live wrapper holds it; a full read answers its newest two
@@ -74,6 +74,13 @@ async function setup({ hold = [], entries, fullWindow = 2 } = {}) {
   globalThis.fetch = async (requestUrl, init = {}) => {
     const url = new URL(requestUrl, "http://pi.test");
     if (url.pathname.startsWith("/api/models")) return json({ models: {}, modelList: [] });
+    if (url.pathname === "/api/sessions/A/context" && url.searchParams.has("through")) {
+      const index = server.entries.findIndex(([id]) => id === url.searchParams.get("through"));
+      return answer("page", () => ({ version: `r:${server.entries.map(([id]) => id).join(",")}:${leaf()}`, leafId: leaf(),
+        context: index < 0 ? null : context(server.entries.slice(index, index + 1), index > 0),
+        newerEntryId: server.entries[index + 1]?.[0],
+      }));
+    }
     if (url.pathname === "/api/sessions/A/context" && !url.searchParams.has("before") && url.searchParams.get("tail") !== "1") {
       return answer("full", () => {
         const start = Math.max(0, server.entries.length - fullWindow);
@@ -113,7 +120,7 @@ async function setup({ hold = [], entries, fullWindow = 2 } = {}) {
     for (const source of sources) if (source.readyState === 0) source.emit({ type: "connected", sessionId: "A", isStreaming: false });
     await flush();
   };
-  await connect();
+  if (!deferConnect) await connect();
   const emit = async (event) => {
     sources.filter((source) => source.readyState === 1).at(-1)?.emit(event);
     await flush();
@@ -138,6 +145,65 @@ async function setup({ hold = [], entries, fullWindow = 2 } = {}) {
   };
   return { hook, server, flush, connect, emit, post, release, texts, teardown };
 }
+
+test("targeted history keeps the live tail separate and only an off-branch response requests navigation", async () => {
+  const env = await setup();
+  try {
+    assert.equal(await env.hook.result.loadUntilEntryId("e2"), true);
+    await env.flush();
+    assert.equal(env.server.reads.page, 1);
+    assert.deepEqual(env.hook.result.historyWindow.entryIds, ["e2"]);
+    assert.equal(env.hook.result.historyWindow.newerEntryId, "e3");
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4"]);
+    await env.hook.result.loadEarlierMessages();
+    await env.flush();
+    assert.deepEqual(env.hook.result.historyWindow.entryIds, ["e1", "e2"]);
+    assert.equal(env.hook.result.hasEarlierMessages, false);
+    let offBranch = 0;
+    assert.equal(await env.hook.result.loadUntilEntryId("other", () => offBranch++), false);
+    assert.equal(offBranch, 1);
+    env.hook.result.returnToLatest();
+    await env.flush();
+    assert.equal(env.hook.result.historyWindow, null);
+    assert.deepEqual(env.texts(), ["three", "four"]);
+    assert.equal(env.hook.result.hasEarlierMessages, true);
+  } finally { env.teardown(); }
+});
+
+test("同一叶子的握手补读先返回时，仍能定位到新版本里的目标消息", async () => {
+  const env = await setup({ deferConnect: true, hold: ["page"] });
+  try {
+    env.server.hold.add("full");
+    const jump = env.hook.result.loadUntilEntryId("e2");
+    await env.flush();
+    env.server.entries[1] = ["e2", assistant("updated")];
+    env.server.entries.unshift(["e0", user("zero")]);
+    await env.connect();
+    await env.release("full");
+    env.server.hold.delete("page");
+    await env.release("page");
+    assert.equal(await jump, true);
+    await env.flush();
+    assert.deepEqual(env.hook.result.historyWindow.entryIds, ["e2"]);
+    assert.equal(env.server.reads.page, 2);
+    assert.deepEqual(env.hook.result.historyWindow.messages, [assistant("updated")]);
+    assert.deepEqual(env.hook.result.entryIds, ["e3", "e4"]);
+  } finally { env.teardown(); }
+});
+
+test("returning to the tail cancels a delayed jump without switching branches", async () => {
+  const env = await setup({ hold: ["page"] });
+  try {
+    const jump = env.hook.result.loadUntilEntryId("other", () => assert.fail("cancelled jump switched branch"));
+    await env.flush();
+    env.hook.result.returnToLatest();
+    await env.release("page");
+    assert.equal(await jump, false);
+    await env.flush();
+    assert.equal(env.hook.result.historyWindow, null);
+    assert.equal(env.hook.result.loadingEarlierMessages, false);
+  } finally { env.teardown(); }
+});
 
 test("an idle message appends after the window and keeps the pages loaded above", async () => {
   const env = await setup();

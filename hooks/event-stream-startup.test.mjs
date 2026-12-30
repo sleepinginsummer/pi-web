@@ -5,6 +5,7 @@ import { Script, createContext } from "node:vm";
 import ts from "typescript";
 import { createJiti } from "jiti";
 
+const { ToolOutputDecoder } = await createJiti(import.meta.url).import("../lib/tool-output-delta.ts");
 const { materializeNewSession } = await createJiti(import.meta.url).import("../lib/new-session-materialization-client.ts");
 const { noticeReducer } = await createJiti(import.meta.url).import("../lib/notice-state.ts");
 const { captureDraftTransfer, setDraft, getDraft, clearDraft } = await createJiti(import.meta.url).import("../lib/draft-store.ts");
@@ -36,6 +37,7 @@ function setup(t) {
   let noticeState = { visible: [], pending: [] };
   let noticeSequence = 0;
   const sandbox = {
+    ToolOutputDecoder, endedSessionRef: { current: null },
     STREAM_CLOSED: 2, STREAM_OPEN: 1,
     EVENT_STREAM_CONNECT_TIMEOUT_MS: Number(source.match(/const EVENT_STREAM_CONNECT_TIMEOUT_MS = ([\d_]+);/)[1].replaceAll("_", "")),
     reportConnectionOutcome() {},
@@ -78,6 +80,37 @@ function setup(t) {
   t.after(() => sandbox.closeEvents());
   return { ...sandbox, context, sources, notices, received, noticeState: () => noticeState };
 }
+
+test("session_replaced only switches once from the active session and transfers its draft", async t => {
+  const env = setup(t);
+  const calls = [];
+  const ctx = env.context;
+  Object.assign(ctx, {
+    cancelEventStreamGrace() {}, deleteSessionViewSnapshot() {},
+    opts: { chatInputRef: { current: { prepareDraftKeyChange: id => calls.push(["save", id]) } } },
+    rekeyDraft: (...ids) => calls.push(["move", ...ids]),
+    onSessionForked: id => calls.push(["open", id]), onSessionEnded: () => assert.fail("late shutdown"),
+  });
+  const handle = compile("handleAgentEvent", ctx);
+  const replace = { type: "session_replaced", sessionId: "a", newSessionId: "b" };
+  const ready = env.ensureEventsConnected("a");
+  const stream = env.sources[0];
+  assert.match(stream.url, /outputDeltas=1&deferImages=1/);
+  stream.emit({ type: "connected" });
+  await ready;
+  ctx.handleAgentEventRef.current = handle;
+  for (const newSessionId of ["", " ", "a", null]) stream.emit({ ...replace, newSessionId });
+  stream.emit({ ...replace, sessionId: "other" });
+  ctx.isNavigationActive = () => false;
+  stream.emit(replace);
+  assert.deepEqual(calls, []);
+  ctx.isNavigationActive = () => true;
+  stream.emit(replace);
+  handle(replace);
+  handle({ type: "session_ended", sessionId: "a" });
+  assert.deepEqual(calls, [["save", "a"], ["move", "a", "b"], ["open", "b"]]);
+  assert.equal(stream.readyState, 2);
+});
 
 test("卸载关闭 SSE 会立即结束建连等待", async t => {
   const env = setup(t);

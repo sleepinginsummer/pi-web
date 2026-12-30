@@ -63,14 +63,14 @@ export function saveSidebarMessages(messages: readonly SidebarMessage[]): void {
 /**
  * 一次后台完成会同时落下「已完成」事件和一条未读标记，两者都会被镜像成列表记录：
  * 同一次完成因此显示成两条内容相同的消息，导轨红点也把它算两次。完成记录信息更具体，
- * 所以同一会话只要有完成记录，就不再保留它的「有新活动」镜像。
- * 未读标记只由后台完成产生（跨标签页同步的是同一份标记），别的事件不会被误删。
+ * 只去掉同会话、同一完成时间的镜像。另一轮可能只从跨页标记得知。
  */
 function withoutCompletionMirrors(messages: readonly SidebarMessage[]): readonly SidebarMessage[] {
+  const completionKey = (message: SidebarMessage) => `${message.createdAt}:${message.sessionId}`;
   const completed = new Set<string>();
-  for (const message of messages) if (message.kind === "done") completed.add(message.sessionId);
+  for (const message of messages) if (message.kind === "done") completed.add(completionKey(message));
   if (completed.size === 0) return messages;
-  return messages.filter((message) => message.kind !== "unread" || !completed.has(message.sessionId));
+  return messages.filter((message) => message.kind !== "unread" || !completed.has(completionKey(message)));
 }
 
 /**
@@ -83,7 +83,11 @@ export function mergeSidebarMessages(
 ): SidebarMessage[] {
   if (incoming.length === 0) return current as SidebarMessage[];
   const known = new Set(current.map((message) => message.id));
-  const fresh = incoming.filter((message) => !known.has(message.id));
+  const fresh = incoming.filter((message) => {
+    if (known.has(message.id)) return false;
+    known.add(message.id);
+    return true;
+  });
   if (fresh.length === 0) return current as SidebarMessage[];
   return trimSidebarMessages([...fresh, ...current]);
 }

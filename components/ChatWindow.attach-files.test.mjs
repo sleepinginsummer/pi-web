@@ -30,9 +30,14 @@ const report = new File(["x"], "report.pdf", { type: "application/pdf" });
 const log = new File(["x"], "server.log", { type: "" });
 
 /** Picks files with the composer's attach button, through ChatWindow's real drop path. */
-async function attach(files, { cwd = "/project", response, target = "/Users/them/Downloads", targetError } = {}) {
+async function attach(files, { cwd = "/project", response, target = "/Users/them/Downloads", targetError, switchChat = false } = {}) {
   const calls = { images: [], uploads: [], mentions: [], notices: [], refreshed: 0 };
   const scope = {
+    mountedRef: { current: true },
+    uploadDraftKey: "original",
+    uploadDraftKeyRef: { current: "original" },
+    restoreDraftSubmission(key, text) { calls.restored = [key, text]; },
+    notifyRecalledDraft(key, draft) { calls.notified = [key, draft.value]; },
     session: cwd === null ? null : { cwd },
     newSessionCwd: cwd,
     chatInputRef: {
@@ -53,6 +58,7 @@ async function attach(files, { cwd = "/project", response, target = "/Users/them
     },
     uploadFiles: async (directory, uploads, strategy) => {
       calls.uploads.push([directory, uploads.map((item) => item.file?.name ?? item.name), strategy]);
+      if (switchChat) scope.uploadDraftKeyRef.current = "next";
       return response;
     },
   };
@@ -97,6 +103,15 @@ test("the attach button sends picked files to the downloads folder, never replac
   assert.deepEqual(imagesOnly.images, [photo]);
   assert.deepEqual(imagesOnly.uploads, []);
   assert.deepEqual(imagesOnly.notices, []);
+});
+
+test("an upload finishing after a chat switch returns its mention to the original draft", async () => {
+  const calls = await attach([report], { switchChat: true,
+    response: { status: 200, data: { paths: ["/downloads/report.pdf"] } },
+  });
+  assert.deepEqual(calls.mentions, []);
+  assert.deepEqual(calls.restored, ["original", buildMention("/downloads/report.pdf", false)]);
+  assert.deepEqual(calls.notified, calls.restored);
 });
 
 test("picked files no longer need a session working directory (#1101)", async () => {

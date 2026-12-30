@@ -35,6 +35,7 @@ export function useSidebarMessages({
   sessions,
   subagentSessionIds,
   unreadSessionIds,
+  unreadMarks,
   getUnreadMarkTime,
   getServerNow,
   awaitingInputSessionIds,
@@ -50,6 +51,7 @@ export function useSidebarMessages({
   sessions: readonly SessionInfo[];
   subagentSessionIds: ReadonlySet<string>;
   unreadSessionIds: ReadonlySet<string>;
+  unreadMarks: ReadonlyMap<string, number>;
   getUnreadMarkTime: (sessionId: string) => number;
   /** 服务端时钟的估计：消息时间要和已读回执（readAt）同域。 */
   getServerNow: () => number;
@@ -176,8 +178,8 @@ export function useSidebarMessages({
     const fresh: SidebarMessage[] = [];
     for (const sessionId of unreadSessionIds) {
       if (teamMemberIdsRef.current.has(sessionId) && !leaderIdsRef.current.has(sessionId)) continue;
-      // 有完成时间就用它；没有时用「第一次看到这条未读」的时间，未读消失后再出现会换新 id。
-      let stamp = getUnreadMarkTime(sessionId);
+      // 重载或跨页同步时，标记自带的时间仍能和历史完成记录配对。
+      let stamp = unreadMarks.get(sessionId) ?? 0;
       if (stamp <= 0) {
         if (!since.has(sessionId)) since.set(sessionId, now);
         stamp = since.get(sessionId)!;
@@ -196,7 +198,7 @@ export function useSidebarMessages({
       if (!unreadSessionIds.has(sessionId)) since.delete(sessionId);
     }
     addMessages(fresh);
-  }, [addMessages, describe, getServerNow, getUnreadMarkTime, teamsReady, unreadSessionIds]);
+  }, [addMessages, describe, getServerNow, teamsReady, unreadMarks, unreadSessionIds]);
 
   // 完成：一次性 transition 本身就是事件；团队的普通成员跑完不进消息（只有 Leader 的完成计入）。
   const handledTransitionRef = useRef(0);

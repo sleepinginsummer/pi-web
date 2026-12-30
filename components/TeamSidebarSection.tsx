@@ -18,6 +18,7 @@ import type { SessionInfo } from "@/lib/types";
 import { LazyDirectoryPicker } from "./lazy";
 import { lookupModelDisplayName, ModelBrandIcon, useResolvedModelBrandIcon } from "./ModelBrandIcon";
 import { AwaitingInputSessionIndicator, RunningSessionIndicator, UnreadSessionIndicator } from "./SessionItem";
+import { useSidebarSelection } from './SidebarSelection';
 import { TeamDirectoryLabel } from "./TeamDirectoryLabel";
 
 interface ModelOption {
@@ -313,6 +314,48 @@ function TeamMemberRow({
   );
 }
 
+type SelectionRow = { id: string; name: string; depth: number; leader?: boolean };
+
+function teamSelectionRows(teams: TeamSummary[], sessions: readonly SessionInfo[]) {
+  const children = new Map<string, SessionInfo[]>();
+  for (const session of sessions) {
+    const parent = session.relation;
+    if (parent?.kind !== "subagent") continue;
+    const list = children.get(parent.parentSessionId) ?? [];
+    list.push(session);
+    children.set(parent.parentSessionId, list);
+  }
+
+  // 成员始终占自己的行，即使异常的子代理关系又指回成员。
+  const members = new Set(teams.flatMap(team => team.members.map(member => member.sessionId)));
+  const seen = new Set<string>();
+  const rowsByTeam = new Map<string, SelectionRow[]>();
+  for (const team of teams) {
+    const rows: SelectionRow[] = [];
+    rowsByTeam.set(team.id, rows);
+    const stack: SelectionRow[] = sortedTeamMembers(team).reverse().map(member => ({
+      id: member.sessionId, name: member.name, depth: 0, leader: member.role === "leader",
+    }));
+    while (stack.length) {
+      const row = stack.pop()!;
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      rows.push(row);
+      const list = children.get(row.id) ?? [];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const { id, name, relation, firstMessage } = list[i];
+        if (members.has(id) || relation?.kind !== "subagent") continue;
+        stack.push({ id, name: name || relation.description || relation.profile || firstMessage || id, depth: row.depth + 1 });
+      }
+    }
+  }
+  return rowsByTeam;
+}
+
+function sortedTeamMembers(team: TeamSummary) {
+  return [...team.members].sort((a, b) => (a.role === "leader" ? -1 : b.role === "leader" ? 1 : a.createdAt - b.createdAt));
+}
+
 export function TeamSidebarSection({
   teams,
   collapsedTeamIds: controlledCollapsedTeamIds,
@@ -329,6 +372,9 @@ export function TeamSidebarSection({
   onSessionsDeleted,
 }: Props) {
   const { t } = useI18n();
+  const selection = useSidebarSelection();
+  const selecting = selection !== null;
+  const selectionRows = useMemo(() => selecting ? teamSelectionRows(teams, sessions ?? []) : null, [selecting, teams, sessions]);
   const sessionModelById = useMemo(() => {
     const map = new Map<string, SessionInfo["model"]>();
     if (!sessions) return map;
@@ -484,7 +530,7 @@ export function TeamSidebarSection({
         <span style={{ fontSize: 11, fontWeight: 500, color: "var(--text-dim)", userSelect: "none" }}>
           {t("teams.sectionTitle")}
         </span>
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+        {!selection && <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
           <button
             type="button"
             title={t("teams.presetsTitle")}
@@ -525,7 +571,7 @@ export function TeamSidebarSection({
           >
             +
           </button>
-        </div>
+        </div>}
       </div>
 
       {teams.length === 0 ? (
@@ -536,7 +582,6 @@ export function TeamSidebarSection({
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           {teams.map((team) => {
             const collapsed = collapsedTeamIds.has(team.id);
-            const sortedMembers = [...team.members].sort((a, b) => (a.role === "leader" ? -1 : b.role === "leader" ? 1 : a.createdAt - b.createdAt));
             const teamCwd = team.members.find((member) => member.role === "leader")?.cwd ?? "";
             return (
               <div key={team.id} data-team-id={team.id}>
@@ -587,7 +632,7 @@ export function TeamSidebarSection({
                   </button>
                   <TeamDirectoryLabel cwd={teamCwd} />
                   <span style={{ fontSize: 10, color: "var(--text-dim)", flexShrink: 0 }}>{team.members.length}</span>
-                  <div style={{ display: "flex", alignItems: "center", gap: 2, marginLeft: "auto", flexShrink: 0 }}>
+                  {!selection && <div style={{ display: "flex", alignItems: "center", gap: 2, marginLeft: "auto", flexShrink: 0 }}>
                     <button type="button" aria-label={`${team.name} ${t("teams.edit")}`} title={t("teams.edit")} onClick={() => setEditTeam(team)} style={{ border: "none", background: "transparent", color: "var(--text-muted)", cursor: "pointer", padding: "2px 4px", fontSize: 11, whiteSpace: "nowrap" }}>
                       {t("teams.edit")}
                     </button>
@@ -600,12 +645,31 @@ export function TeamSidebarSection({
                     <button type="button" aria-label={t("teams.delete")} title={t("teams.delete")} onClick={() => { setDeleteError(null); setDisbandFailures(null); setDeleteTarget(team); }} style={{ border: "none", background: "transparent", color: "var(--text-dim)", cursor: "pointer", padding: "2px 4px", fontSize: 11, whiteSpace: "nowrap" }}>
                       {t("teams.delete")}
                     </button>
-                  </div>
+                  </div>}
                 </div>
 
                 {!collapsed && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 1, paddingLeft: 14 }}>
-                    {sortedMembers.map((member) => (
+                    {selection ? selectionRows?.get(team.id)?.map(({ id, name, depth, leader }) => {
+                      const inherited = selection.inherited.has(id);
+                      const disabled = selection.locked || inherited;
+                      return (
+                        <label
+                          key={id}
+                          data-session-id={id}
+                          style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 6px", paddingLeft: 8 + Math.min(depth, 6) * 14, cursor: disabled ? "default" : "pointer", fontSize: 12 }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={inherited || selection.selected.has(id)}
+                            disabled={disabled}
+                            onChange={() => selection.toggle(id)}
+                          />
+                          {leader && <span aria-hidden="true" style={{ color: "#eab308" }}>★</span>}
+                          <span title={name} style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{name}</span>
+                        </label>
+                      );
+                    }) : sortedTeamMembers(team).map((member) => (
                       <TeamMemberRow
                         key={member.id}
                         member={member}

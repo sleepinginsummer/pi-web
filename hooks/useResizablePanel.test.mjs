@@ -13,7 +13,8 @@ test("vertical panels use vertical pointer movement, cursor, keys, and separator
 });
 
 test("resized values continue to persist and reset through the shared panel contract", () => {
-  assert.match(source, /writeStoredWidth\(storageKey, nextWidth\)/);
+  assert.match(source, /writeStoredWidth\("sessionStorage", storageKey, preferredRef\.current\)/);
+  assert.match(source, /if \(source === "user"\) writeStoredWidth\("localStorage", storageKey, preferredRef\.current\)/);
   assert.match(source, /onDoubleClick: resetWidth/);
   assert.match(source, /event\.key === "Enter"/);
   assert.match(source, /window\.addEventListener\("resize", onResize\)/);

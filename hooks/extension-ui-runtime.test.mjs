@@ -40,6 +40,7 @@ function setup({ deferUiUpdates = false } = {}) {
     setExtensionStatuses: value => update("status", value),
     setExtensionWidgets: value => update("widget", value),
     filterVisibleExtensionWidgets: value => value ?? [],
+    promptRunIdRef: { current: 1 }, contextUsageRequestIdRef: { current: 0 },
     runtimeReadSeqRef: { current: 0 }, lastAppliedRuntimeSeqRef: { current: 0 },
     modelConfirmedThroughRef: { current: 0 }, modelSwitchPendingRef: { current: false }, setRuntimeModel() {},
     lastAppliedQueueSeqRef: { current: 0 }, lastAppliedThinkingSeqRef: { current: 0 },

@@ -1,6 +1,8 @@
 "use client";
 
 import { lazy, memo, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
+import { useBackToClose } from "@/hooks/useBackToClose";
+import { useFoldInPlace } from "@/hooks/useFoldInPlace";
 import { useTheme } from "@/hooks/useTheme";
 import { useI18n } from "@/hooks/useI18n";
 import { copyText } from "@/lib/clipboard";
@@ -39,18 +41,54 @@ type RenderState =
   | { key: string; status: "error" }
   | { key: string; status: "ready"; svg: string };
 
+// The fork's renderer already serializes Mermaid initialization, parsing and rendering.
+// Keep the SVG across the streaming-to-final remount, sharing in-flight work as well.
+export function cachedMermaidRenderer(render: typeof renderMermaidDiagram) {
+  const cache = new Map<string, string>();
+  const pending = new Map<string, Promise<string>>();
+  const keyOf = (code: string, dark: boolean) => `${dark ? "dark" : "light"}\n${code}`;
+  function get(code: string, dark: boolean) {
+    const key = keyOf(code, dark);
+    const hit = cache.get(key);
+    if (hit !== undefined) {
+      cache.delete(key);
+      cache.set(key, hit);
+      return Promise.resolve(hit);
+    }
+    const running = pending.get(key);
+    if (running) return running;
+    const request = render(code, dark).then((svg) => {
+      cache.set(key, svg);
+      const oldest = cache.keys().next().value;
+      if (cache.size > 64 && oldest !== undefined) cache.delete(oldest);
+      return svg;
+    }).finally(() => pending.delete(key));
+    pending.set(key, request);
+    return request;
+  }
+  return { get, keyOf, peek: (key: string) => cache.get(key) };
+}
+const diagrams = cachedMermaidRenderer(renderMermaidDiagram);
+
 export function MermaidBlock({ code, isStreaming, defaultPreview = false }: MermaidBlockProps) {
   const { isDark } = useTheme();
   const { t } = useI18n();
   const [showPreview, setShowPreview] = useState(defaultPreview);
-  const [renderState, setRenderState] = useState<RenderState | null>(null);
+  const currentKey = diagrams.keyOf(code, isDark);
+  const previewVisible = showPreview && !isStreaming;
+  const [renderState, setRenderState] = useState<RenderState | null>(() => {
+    const svg = previewVisible ? diagrams.peek(currentKey) : undefined;
+    return svg === undefined ? null : { key: currentKey, status: "ready", svg };
+  });
   const [zoomOpen, setZoomOpen] = useState(false);
   const previewRef = useRef<HTMLButtonElement>(null);
-  const currentKey = `${isDark ? "dark" : "light"}\n${code}`;
-  const previewVisible = showPreview && !isStreaming;
-
   useEffect(() => {
     if (!previewVisible) return;
+    const hit = diagrams.peek(currentKey);
+    if (hit !== undefined) {
+      setRenderState({ key: currentKey, status: "ready", svg: hit });
+      return;
+    }
 
     let cancelled = false;
     setRenderState({ key: currentKey, status: "loading" });
@@ -58,7 +96,7 @@ export function MermaidBlock({ code, isStreaming, defaultPreview = false }: Merm
     const render = async () => {
       // 加载、主题初始化与渲染都在 lib/mermaid-runtime.ts 的单例队列里串行执行：
       // mermaid 的配置和测量容器是全局的，多张图并发会互相覆盖。
-      const svg = await renderMermaidDiagram(code, isDark);
+      const svg = await diagrams.get(code, isDark);
       if (!cancelled) {
         setRenderState({ key: currentKey, status: "ready", svg });
       }
@@ -83,7 +121,7 @@ export function MermaidBlock({ code, isStreaming, defaultPreview = false }: Merm
   );
 
   if (!previewVisible) {
-    return <CodeBlock code={code} lang="mermaid" headerAction={previewButton} />;
+    return <CodeBlock code={code} lang="mermaid" headerAction={previewButton} isStreaming={isStreaming} />;
   }
 
   const body = renderState?.key === currentKey && renderState.status === "error" ? (
@@ -194,6 +232,7 @@ export function DiagramZoomDialog({ title, label, onClose, children }: {
   children: ReactNode;
 }) {
   const { t } = useI18n();
+  useBackToClose(true, onClose);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [zoom, setZoom] = useState(1);
 
@@ -346,6 +385,8 @@ function StreamingCodeChunks({ code }: { code: string }) {
 export function CodeBlock({ code, lang, headerAction, isStreaming }: CodeBlockProps) {
   const { isDark } = useTheme();
   const { t } = useI18n();
+  const [open, setOpen] = useState(true);
+  const { ref: headerRef, holdPlace } = useFoldInPlace<HTMLDivElement>(open);
   const [copied, setCopied] = useState(false);
 
   const copy = () => {
@@ -358,9 +399,25 @@ export function CodeBlock({ code, lang, headerAction, isStreaming }: CodeBlockPr
   };
 
   return (
-    <div className="markdown-code-block">
-      <div className="markdown-code-header">
-        <span className="markdown-code-lang">{lang || "text"}</span>
+    <div className="markdown-code-block" dir="ltr">
+      <div ref={headerRef} className={`markdown-code-header${open ? "" : " is-folded"}`}>
+        {isStreaming ? <span className="markdown-code-lang">{lang || "text"}</span> : (
+          <button
+            type="button"
+            className="markdown-code-lang markdown-code-fold"
+            aria-expanded={open}
+            title={t(open ? "i18n.collapse" : "i18n.expand")}
+            onClick={() => {
+              if (open) holdPlace();
+              setOpen(!open);
+            }}
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <polyline points="4 2.5 7.5 6 4 9.5" />
+            </svg>
+            {lang || "text"}
+          </button>
+        )}
         <div className="markdown-code-actions">
           {headerAction}
           <button
@@ -371,7 +428,7 @@ export function CodeBlock({ code, lang, headerAction, isStreaming }: CodeBlockPr
           </button>
         </div>
       </div>
-      {isStreaming ? (
+      {!open ? null : isStreaming ? (
         <pre className="markdown-code-plain" style={{ margin: 0, padding: "11px 13px", fontSize: "calc(12.5px + var(--chat-font-size-offset, 0px))", lineHeight: 1.62, borderRadius: 0, overflow: "auto", backgroundColor: "color-mix(in srgb, var(--bg) 92%, var(--bg-panel))" }}>
           <code style={{ fontFamily: "var(--font-mono)", background: "none" }}><StreamingCodeChunks code={code} /></code>
         </pre>

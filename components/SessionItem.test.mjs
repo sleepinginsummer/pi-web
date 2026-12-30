@@ -57,7 +57,7 @@ test("prefills rename with the displayed title and exposes the desktop context m
   assert.match(source, /const displayFirstMessage = parseSkillMessage\(session\.firstMessage\)\?\.displayText/);
   assert.match(mutationSource, /setRenameValue\(title\)/);
   assert.match(source, /dispatchSessionRowContextMenu\(/);
-  assert.match(source, /onContextMenu=\{isMobile \|\| mutations\.confirmDelete \|\| mutations\.renaming \|\| showPinColorPicker \? undefined : handleContextMenu\}/);
+  assert.match(source, /onContextMenu=\{selection \|\| isMobile \|\| mutations\.confirmDelete \|\| mutations\.renaming \|\| showPinColorPicker \? undefined : handleContextMenu\}/);
 });
 
 test("运行圆环用静态 SVG 配合外层 CSS 旋转，并尊重减少动态效果偏好", async () => {
@@ -106,5 +106,5 @@ test("桌面端带修饰键或中键点击会话行时在新标签页打开", ()
   assert.match(source, /if \(!isMobile && !session\.transient && !isPlainActivation\(event\)\) \{\s*event\.preventDefault\(\);\s*openInNewTab\(\);/);
   assert.match(source, /if \(event\.button !== 1 \|\| isMobile \|\| session\.transient/);
   assert.match(source, /window\.open\(new URL\(sessionDeepLink\(session\.id\), window\.location\.href\)\.toString\(\), "_blank", "noopener"\)/);
-  assert.match(source, /onAuxClick=\{handleRowAuxClick\}/);
+  assert.match(source, /onAuxClick=\{selection \? undefined : handleRowAuxClick\}/);
 });

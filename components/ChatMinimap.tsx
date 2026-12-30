@@ -2,17 +2,20 @@
 
 import { memo, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, type RefObject } from "react";
 import ReactMarkdown, { type Options as ReactMarkdownOptions } from "react-markdown";
-import { rehypeLazyKatex } from "@/lib/markdown-math";
-import { useMarkdownMath } from "@/hooks/useMarkdownMath";
+import { rehypeMath } from "@/lib/markdown-math";
+import { useBackToClose } from "@/hooks/useBackToClose";
+import { useLazyMarkdownPlugins } from "@/hooks/useLazyMarkdownPlugins";
 import {
   markdownRemarkPlugins,
   normalizeDisplayMath,
 } from "@/lib/markdown";
-import { hasTurnRef, isHiddenCustomMessage, splitFinalAssistantBlocks } from "@/lib/message-display";
+import { isHiddenCustomMessage, splitFinalAssistantBlocks } from "@/lib/message-display";
+import { countToolCalls, getUserPreview, useTurnNavigation } from "@/hooks/useTurnNavigation";
+export { countToolCalls };
 import { cachedHasOutlineHeadings, hasOutlineHeadings, joinAnswerBlocks } from "@/lib/outline-headings";
 import { loadMinimapPreviewLocked, saveMinimapPreviewLocked } from "@/lib/minimap-preview-lock";
 import type { SessionOutlineResponse, SessionOutlineTurn } from "@/lib/session-outline-types";
-import type { AgentMessage, AssistantMessage, CustomMessage, TextContent, UserMessage } from "@/lib/types";
+import type { AgentMessage, AssistantMessage, CustomMessage, UserMessage } from "@/lib/types";
 import { useI18n } from "@/hooks/useI18n";
 import styles from "./ChatMinimap.module.css";
 import { LockToggle } from "./LockToggle";
@@ -36,6 +39,7 @@ interface Props {
   onLoadUntilEntry?: (entryId: string) => Promise<boolean>;
   /** Turns of the branch the server has not sent yet: numbers continue from it (#791). */
   turnsBefore: number;
+  hasNewerHistory?: boolean;
   /** ChatWindow's getTurnAnchors() over `messages`: the minimap groups and reads refs as it renders. */
   turnAnchors: readonly boolean[];
   /**
@@ -91,25 +95,6 @@ interface NodeInfo {
  */
 export function isOutlineAnchorMessage(message: UserMessage | CustomMessage): boolean {
   return message.role === "user" && message.synthetic === undefined;
-}
-
-function getUserPreview(message: UserMessage | CustomMessage): string {
-  if (typeof message.content === "string") return message.content.trim();
-  return message.content
-    .filter((block): block is TextContent => block.type === "text")
-    .map((block) => block.text)
-    .join("\n")
-    .trim();
-}
-
-/** Tool calls in one assistant message. A reply can both answer and call
- *  tools, so this counts blocks rather than text-less messages. */
-export function countToolCalls(message: AgentMessage | Partial<AgentMessage>): number {
-  if (message.role !== "assistant" || !Array.isArray(message.content)) return 0;
-  return message.content.reduce(
-    (total, block) => total + (block.type === "toolCall" ? 1 : 0),
-    0,
-  );
 }
 
 /**
@@ -295,7 +280,7 @@ const previewRemarkPlugins = [
   remarkPreviewOutline,
 ];
 const previewRehypePlugins: ReactMarkdownOptions["rehypePlugins"] = [
-  [rehypeLazyKatex, { throwOnError: false, strict: false }],
+  rehypeMath,
 ];
 
 function getPreviewHeadingIndex(node: unknown): number | null {
@@ -313,9 +298,7 @@ export const AssistantOutline = memo(function AssistantOutline({
   blocks: readonly AssistantAnswerBlock[];
   onHeadingClick?: (blockIndex: number, headingIndex: number) => void;
 }) {
-  const mathSource = useMemo(() => blocks.map((block) => normalizeDisplayMath(block.text)).join("\n"), [blocks]);
-  const mathReady = useMarkdownMath(mathSource);
-  const mathPlugins = useMemo(() => mathReady ? [...previewRehypePlugins!] : previewRehypePlugins, [mathReady]);
+  const mathPlugins = useLazyMarkdownPlugins(previewRehypePlugins);
   // 逐块渲染：正文里每个文本块也是单独解析的，拼接后的顶层结构可能不同
   // （第二块以两格缩进开头时会被并进前一块的列表），编号必须按块算才对得上。
   const rendered = useMemo(() => blocks
@@ -455,10 +438,12 @@ export const ChatMinimap = memo(function ChatMinimap({
   onRevealHistory,
   onLoadUntilEntry,
   turnsBefore,
+  hasNewerHistory = false,
   turnAnchors,
   variant = "rail",
   onClose,
 }: Props) {
+  useBackToClose(variant === "sheet" && Boolean(onClose), () => onClose?.());
   const { t } = useI18n();
   const containerRef = useRef<HTMLDivElement>(null);
   const previewBoxRef = useRef<HTMLDivElement>(null);
@@ -505,16 +490,9 @@ export const ChatMinimap = memo(function ChatMinimap({
 
   const allNodesRef = useRef<NodeInfo[] | null>(null);
   const leadingReplyTopRef = useRef<number | null>(null);
-  const messagesRef = useRef(messages);
-  const entryIdsRef = useRef(entryIds);
-  const messageKeysRef = useRef(messageKeys);
+  const navigationRows = useTurnNavigation({ messages, entryIds, messageKeys, turnAnchors, messageRefs, getStreamingMessage });
   const turnsBeforeRef = useRef(turnsBefore);
-  const turnAnchorsRef = useRef(turnAnchors);
-  messagesRef.current = messages;
-  entryIdsRef.current = entryIds;
-  messageKeysRef.current = messageKeys;
   turnsBeforeRef.current = turnsBefore;
-  turnAnchorsRef.current = turnAnchors;
   // 「这段回答有没有标题」的结果按正文缓存：滚动重测会反复问同一批回答。
   const [headingScanCache] = useState(() => new Map<string, boolean>());
 
@@ -539,7 +517,7 @@ export const ChatMinimap = memo(function ChatMinimap({
 
   // 打开大纲且存在未加载历史时，按需向服务端拉取全分支轻量目录（不触发主对话翻页）。
   useEffect(() => {
-    if (!previewOpen || !sessionId || turnsBefore <= 0) {
+    if (!previewOpen || !sessionId || (turnsBefore <= 0 && !hasNewerHistory)) {
       // 历史翻完了（turnsBefore 归零）或预览已关闭：被取消的请求不会自己收尾，
       // 这里清掉加载态，否则面板会一直显示「正在读取完整大纲」。
       setOutlineLoading(false);
@@ -569,7 +547,7 @@ export const ChatMinimap = memo(function ChatMinimap({
         if (!controller.signal.aborted) setOutlineLoading(false);
       });
     return () => controller.abort();
-  }, [leafId, outlineRequestKey, previewOpen, remoteOutline?.key, sessionId, turnsBefore]);
+  }, [hasNewerHistory, leafId, outlineRequestKey, previewOpen, remoteOutline?.key, sessionId, turnsBefore]);
 
   // 原始尾页能确认 session_info 等元数据，已加载消息则能跨过空闲刷新带回的短尾页。
   const outlineForView = remoteOutline && remoteOutline.sessionId === sessionId && (
@@ -580,13 +558,13 @@ export const ChatMinimap = memo(function ChatMinimap({
     )
   ) ? remoteOutline : null;
   const unloadedOutlineTurns = useMemo(() => {
-    if (turnsBefore <= 0 || !outlineForView) return [];
+    if ((turnsBefore <= 0 && !hasNewerHistory) || !outlineForView) return [];
     const loadedIdSet = new Set(entryIds);
     // 按 entryId 判断是否已加载，**不要**再拿 turnNumber 和 turnsBefore 比：
     // 大纲只列用户提问后，编号会跳过被隐藏的轮次（1、2、5、9…），而 turnsBefore 是
     // 轮次**个数**。两者口径不同，`turnNumber <= turnsBefore` 会把后面的提问整段丢掉。
     return outlineForView.turns.filter((turn) => !loadedIdSet.has(turn.entryId));
-  }, [entryIds, outlineForView, turnsBefore]);
+  }, [entryIds, hasNewerHistory, outlineForView, turnsBefore]);
 
   /** 历史大纲是否已经拿到（拿到后才知道哪些历史轮次是提问）。 */
   const outlineResolved = Boolean(outlineForView);
@@ -649,32 +627,18 @@ export const ChatMinimap = memo(function ChatMinimap({
       const scrollEl = scrollContainer.current;
       if (!scrollEl) return;
 
-      const refs = messageRefs.current;
       const containerRect = scrollEl.getBoundingClientRect();
       const turns: TurnInfo[] = [];
       let leadingReplyTop: number | null = null;
-      let refIndex = 0;
       let currentTurn: TurnInfo | null = null;
 
-      const streamingMessage = getStreamingMessage();
-      const allMessages: (AgentMessage | Partial<AgentMessage>)[] = streamingMessage
-        ? [...messagesRef.current, streamingMessage]
-        : messagesRef.current;
-      for (const [messageIndex, message] of allMessages.entries()) {
-        const isAnchor = turnAnchorsRef.current[messageIndex] ?? false;
-        if (!isAnchor && message.role !== "assistant") continue;
-        // ChatWindow's refs, in the same order: a hidden anchor renders nothing and has none.
-        let element: HTMLDivElement | null = null;
-        if (hasTurnRef(message, isAnchor)) {
-          element = refs?.[refIndex] ?? null;
-          refIndex += 1;
-        }
+      for (const { message, isAnchor, element, entryId, messageKey, streaming } of navigationRows()) {
 
         if (isAnchor) {
           const elementRect = element?.getBoundingClientRect();
           currentTurn = {
-            entryId: entryIdsRef.current[messageIndex],
-            messageKey: messageKeysRef.current?.[messageIndex],
+            entryId,
+            messageKey,
             userMessage: message as UserMessage | CustomMessage,
             finalAssistant: null,
             scrollTop: elementRect
@@ -705,10 +669,9 @@ export const ChatMinimap = memo(function ChatMinimap({
           currentTurn.finalAssistant = {
             markdown: answer.markdown,
             blocks: answer.blocks,
-            entryId: entryIdsRef.current[messageIndex],
+            entryId,
             element,
-            // 最后一条并带流式正文时就是正在输出的回复。
-            ...(streamingMessage && messageIndex === allMessages.length - 1 ? { streaming: true } : {}),
+            ...(streaming ? { streaming: true } : {}),
           };
         }
       }
@@ -777,7 +740,7 @@ export const ChatMinimap = memo(function ChatMinimap({
         }
       }
     }, 100);
-  }, [finishNavigation, getStreamingMessage, lockActiveNode, messageRefs, scrollContainer, syncActiveNode]);
+  }, [finishNavigation, lockActiveNode, navigationRows, scrollContainer, syncActiveNode]);
 
   useEffect(() => {
     measureNodes();
@@ -1044,7 +1007,7 @@ export const ChatMinimap = memo(function ChatMinimap({
     }
     // 目录可以先于聊天测量返回。测量完成后，才能确定是否需要回退到最后一条历史提问。
     if (waitingForSheetMeasurement) return;
-    const historyReady = turnsBefore <= 0 || outlineResolved;
+    const historyReady = (turnsBefore <= 0 && !hasNewerHistory) || outlineResolved;
     const sheetPosition = sheetPositionRef.current;
     if (variant === "sheet" && sheetPosition?.list === list && (sheetPosition.historyReady || !historyReady)) return;
     // 回复刷新会重建数组。桌面只在实际显示的目标或历史条目变化时重新对齐。
@@ -1065,7 +1028,7 @@ export const ChatMinimap = memo(function ChatMinimap({
     const { top, bottom } = row.getBoundingClientRect();
     if (top < viewport.top) list.scrollTop += top - viewport.top;
     else if (bottom > viewport.bottom) list.scrollTop += bottom - viewport.bottom;
-  }, [latestUnloadedEntry, normalizedQuery, outlineHistoryKey, outlineResolved, previewOpen, previewTargetIndex, previewTargetKey, turnsBefore, variant, visible, waitingForSheetMeasurement]);
+  }, [hasNewerHistory, latestUnloadedEntry, normalizedQuery, outlineHistoryKey, outlineResolved, previewOpen, previewTargetIndex, previewTargetKey, turnsBefore, variant, visible, waitingForSheetMeasurement]);
   const filteredLoadedNodes = useMemo(() => {
     if (!normalizedQuery) return loadedUserNodes;
     return loadedUserNodes.filter((node) => {
@@ -1109,6 +1072,22 @@ export const ChatMinimap = memo(function ChatMinimap({
   // 还没拿到时只能按分页游标估算（含隐藏轮次，属于未知信息）。
   const totalTurnCount = (outlineResolved ? unloadedOutlineTurns.length : turnsBefore) + loadedUserNodes.length;
   const matchedTurnCount = filteredUnloadedTurns.length + filteredLoadedNodes.length;
+
+  // 定位页的前后都有未加载轮次。按原大纲顺序显示，避免把后半段挪到最前。
+  function renderTurnRows(renderRemote: (turn: SessionOutlineTurn) => React.ReactNode, renderLoaded: (node: NodeInfo) => React.ReactNode) {
+    if (hasNewerHistory) {
+      return [...filteredUnloadedTurns, ...filteredLoadedNodes]
+        .sort((a, b) => a.turnNumber - b.turnNumber)
+        .map((row) => "targetTurn" in row ? renderLoaded(row) : renderRemote(row));
+    }
+    return <>
+      {filteredUnloadedTurns.map(renderRemote)}
+      {filteredUnloadedTurns.length > 0 && filteredLoadedNodes.length > 0 && (
+        <div className={styles.divider} data-minimap-preview-earlier="">{t("chatMinimap.loadedDivider")}</div>
+      )}
+      {filteredLoadedNodes.map(renderLoaded)}
+    </>;
+  }
 
   if (totalTurnCount === 0) {
     // 抽屉是用户主动打开的，空着要说明一句，否则点完像没反应。
@@ -1242,7 +1221,7 @@ export const ChatMinimap = memo(function ChatMinimap({
             )}
 
             {/* 2-B：全量未加载历史轮次（单击大纲内预览摘要，双击或点按钮才按需加载并跳转） */}
-            {filteredUnloadedTurns.map((turn) => {
+            {renderTurnRows((turn) => {
               const isExpanded = toggledTurns.has(turn.turnNumber);
               const isLoadingThis = loadingEntryId === turn.entryId;
               const labelText = turn.hiddenAnchor
@@ -1299,16 +1278,7 @@ export const ChatMinimap = memo(function ChatMinimap({
                   )}
                 </div>
               );
-            })}
-
-            {filteredUnloadedTurns.length > 0 && filteredLoadedNodes.length > 0 && (
-              <div className={styles.divider} data-minimap-preview-earlier="">
-                {t("chatMinimap.loadedDivider")}
-              </div>
-            )}
-
-            {/* 1-A：已加载轮次，仅当前所在轮默认展开最终回答的 h1/h2，单击展开/折叠、双击跳转 */}
-            {filteredLoadedNodes.map((node) => {
+            }, (node) => {
               const isActive = activeOutlineIndex === node.index;
               const finalAssistant = node.targetTurn.finalAssistant;
               const hasHeadings = nodesWithHeadings.has(node.index);

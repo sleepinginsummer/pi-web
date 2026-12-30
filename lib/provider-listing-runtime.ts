@@ -1,5 +1,22 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { ProviderCredentialType, ProviderListingInput } from "@/lib/provider-listing";
+import { isRecord } from "./is-record";
+import { readModelsConfig } from "./models-config-store";
+
+/** The providers whose models.json entry sets an `apiKey`: a literal, a `!command` or a variable. */
+function providersWithModelsJsonKey(): Set<string> {
+  try {
+    const { providers } = readModelsConfig();
+    if (!isRecord(providers)) return new Set();
+    return new Set(Object.keys(providers).filter((id) => {
+      const entry = providers[id];
+      return isRecord(entry) && typeof entry.apiKey === "string" && entry.apiKey !== "";
+    }));
+  } catch {
+    // The panel reports an unreadable models.json itself.
+    return new Set();
+  }
+}
 
 /**
  * Adapter between `ModelRuntime` and the pure listing helpers in
@@ -8,7 +25,11 @@ import type { ProviderCredentialType, ProviderListingInput } from "@/lib/provide
 export async function collectProviderListingInputs(
   modelRuntime: ModelRuntime,
 ): Promise<ProviderListingInput[]> {
-  const models = modelRuntime.getModels();
+  const modelCounts = new Map<string, number>();
+  for (const { provider } of modelRuntime.getModels()) {
+    modelCounts.set(provider, (modelCounts.get(provider) ?? 0) + 1);
+  }
+  const modelsJsonKeys = providersWithModelsJsonKey();
 
   const credentialTypes = new Map<string, ProviderCredentialType>();
   try {
@@ -32,6 +53,7 @@ export async function collectProviderListingInputs(
     ...(credentialTypes.has(provider.id)
       ? { credentialType: credentialTypes.get(provider.id) }
       : {}),
-    modelCount: models.filter((model) => model.provider === provider.id).length,
+    ...(modelsJsonKeys.has(provider.id) ? { hasModelsJsonKey: true } : {}),
+    modelCount: modelCounts.get(provider.id) ?? 0,
   }));
 }

@@ -112,7 +112,7 @@ try {
       { type: "text", text: "E2E process note" },
       { type: "thinking", thinking: "E2E final reasoning\nFinal thinking details." },
       { type: "text", text:
-        "E2E final answer\n```js\nconsole.log('E2E code');\n```\n\n"
+        "E2E final answer\n\n```npm test``` runs it.\n\nThen \\(x+y\\)\n\n- ```js\n  console.log('E2E code');\n  // \\(raw\\)\n  ```\n\nThen \\(z+w\\)\n\n"
         + "| Kind | " + "Long headings should wrap without stretching the table. ".repeat(8) + " |\n| --- | --- |\n"
         + "| Text | " + "Long sentences should wrap while wide tables keep their natural column widths. ".repeat(8) + " |\n"
         + "| 中文 | " + "表格中的长句应该自然换行，多列表格仍然可以横向滚动。".repeat(12) + " |\n"
@@ -230,7 +230,11 @@ try {
   assert.equal(tail.context.messages.length, 50);
   const selectedBranch = await api(`/api/sessions/${BRANCH}/context?leafId=old`);
   assert.deepEqual(selectedBranch.context.entryIds, ["root", "old"]);
-  const rootPage = await api(`/api/sessions/${BRANCH}/context?before=old&tail=1`);
+  // 单次读取旁支不会切换活动叶子。继续向前翻页时仍要指定同一个分支。
+  const foreignPage = await api(`/api/sessions/${BRANCH}/context?before=old&tail=1`);
+  assert.equal(foreignPage.leafId, "new");
+  assert.deepEqual(foreignPage.context.entryIds, []);
+  const rootPage = await api(`/api/sessions/${BRANCH}/context?leafId=old&before=old&tail=1`);
   assert.deepEqual(rootPage.context.entryIds, ["root"]);
   assert.equal(rootPage.context.hasMore, false);
   const beforeRoot = await api(`/api/sessions/${BRANCH}/context?before=root`);
@@ -494,6 +498,8 @@ try {
     // 耗时时间条也有 Thinking 按钮；这里只统计正文卡片，不能把定位入口当成正文。
     const thinking = page.locator("[data-thinking-block]").getByRole("button", { name: /^Thinking/ });
     // 正文段落把这一轮的过程详情切成三组：工具调用前、工具输出与「过程说明」之间、答复前的最后一段思考。
+    // 正文可能先于英语语言包显示，等可访问名称就绪后仍须恰好有三组。
+    await processDetails.first().waitFor({ state: "attached" });
     const processGroupCount = await processDetails.count();
     assert.equal(processGroupCount, 3);
     assert.equal(await thinking.count(), 0, "All thinking stays inside process details");
@@ -645,7 +651,8 @@ try {
       const historyGate = new Promise((resolve) => { releaseHistory = resolve; });
       const contextRoute = `**/api/sessions/${LONG}/context?*`;
       await page.route(contextRoute, async (route) => {
-        if (new URL(route.request().url()).searchParams.has("before")) await historyGate;
+        const query = new URL(route.request().url()).searchParams;
+        if (query.has("through") || query.has("before")) await historyGate;
         await route.continue().catch(() => {});
       });
       // Context loading is real; avoid starting an agent just to persist the test branch.
@@ -654,7 +661,11 @@ try {
       try {
         // 此分支专测未缓存窗口的分页取消；先清掉刚才验证过的历史快照。
         await page.evaluate((id) => globalThis.__piSessionViewCache?.delete(id), LONG);
-        const pendingHistory = page.waitForRequest((request) => request.url().includes(`/api/sessions/${LONG}/context?`) && new URL(request.url()).searchParams.has("before"));
+        // 阅读锚点支持直接跳转，普通向上翻页仍走 before。两种请求都必须在切分支时失效。
+        const pendingHistory = page.waitForRequest((request) => {
+          const url = new URL(request.url());
+          return url.pathname === `/api/sessions/${LONG}/context` && (url.searchParams.has("through") || url.searchParams.has("before"));
+        });
         await clickSidebarRow(LONG);
         // 前面的阅读位置测试可能留下末尾锚点；显式滚到顶部，确保本用例确实发起被闸住的旧页请求。
         await page.locator('[data-entry-id="e4999"]:not([data-message-role])').waitFor({ state: "attached" });
@@ -674,14 +685,19 @@ try {
       await heading.waitFor({ state: "visible" });
     }
     await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
-    await page.locator(".markdown-code-block pre").waitFor();
+    await page.locator(".markdown-code-block pre").filter({ hasText: "console.log('E2E code');" }).waitFor();
+    // 行内代码和列表围栏均不得吞掉后续公式，围栏内的转义字符必须原样保留。
+    await page.locator('.katex annotation').filter({ hasText: /^z\+w$/ }).first().waitFor({ state: 'attached' });
+    assert.deepEqual(await page.locator('.katex annotation').allTextContents(), ['x+y', 'z+w']);
+    await page.locator('pre').filter({ hasText: '\\(raw\\)' }).first().waitFor({ state: 'attached' });
+    console.log(`PASS: ${viewport.width}px Markdown code spans, list fences and math`);
     await checkFilePanel(page, previewFile);
     if (viewport.width > 640) await checkFileEditing(page, editingFiles);
     await checkExtensionDialogs(page, artifacts, viewport.width);
     await checkExtensionDialogSizing(page, viewport.width);
     // 扩展场景会留下完成通知；设置场景从干净页面开始，避免移动端通知遮住侧栏按钮。
     await page.goto(`${base}/?session=${RICH}`, { waitUntil: "domcontentloaded" });
-    await page.locator(".markdown-code-block pre").waitFor();
+    await page.locator(".markdown-code-block pre").filter({ hasText: "console.log('E2E code');" }).waitFor();
     if (viewport.width > 600) {
       await checkChatAppearance(page);
       await page.setViewportSize(viewport);

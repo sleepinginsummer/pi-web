@@ -18,7 +18,7 @@ globalThis.window ??= new EventTarget();
 const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
 const settle = async () => { for (let index = 0; index < 10; index++) await new Promise((resolve) => setImmediate(resolve)); };
 
-function setup(props = {}) {
+function setup(props = {}, holdTools = false) {
   const sources = [];
   const commands = [];
   const pendingCommands = [];
@@ -41,7 +41,7 @@ function setup(props = {}) {
     if (url === "/api/agent/new") return json(sessionMaterializationReply("s1", command, { model: { provider: "p", modelId: "before" }, thinkingLevel: "low" }));
     if (url.startsWith("/api/agent/") && command) {
       commands.push(`${url.slice("/api/agent/".length)} ${command.type}`);
-      if (command.type === "get_commands" || command.type === "get_state") {
+      if (command.type === "get_commands" || command.type === "get_state" || (holdTools && command.type === "get_tools")) {
         const pending = Promise.withResolvers();
         pendingCommands.push({ type: command.type, resolve: (data) => pending.resolve(json({ success: true, data })) });
         return pending.promise;
@@ -90,6 +90,27 @@ test("a fresh composer holds the stream while get_commands waits on session_star
   assert.equal(hook.result.extensionDialog, null);
   assert.deepEqual(hook.result.modelState.model, { provider: "p", modelId: "after" });
   hook.unmount();
+});
+
+test("新会话输入斜杠不等工具列表，关闭后立即重开共享在途命令请求", async () => {
+  const { hook, sources, commands, answer } = setup({}, true);
+  try {
+    await settle();
+    hook.flush();
+    const first = hook.result.loadSlashCommands();
+    await settle();
+    sources[0].connect();
+    await settle();
+    assert.ok(commands.includes("s1 get_tools"));
+    assert.ok(commands.includes("s1 get_commands"));
+    const reopened = hook.result.loadSlashCommands();
+    await settle();
+    assert.equal(commands.filter(x => x === "s1 get_commands").length, 1);
+    answer("get_commands", { commands: [{ name: "warmcheck", source: "prompt" }] });
+    assert.deepEqual(await first, await reopened);
+    answer("get_tools", []);
+    await settle();
+  } finally { hook.unmount(); }
 });
 
 test("after a tool change rebuilds a fresh composer's session, get_commands holds the new session's stream", async () => {

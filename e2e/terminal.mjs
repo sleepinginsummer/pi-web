@@ -13,6 +13,8 @@ import { newContext } from "./browser-context.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const mode = process.env.E2E_SERVER_MODE || "dev";
+const only = process.env.E2E_ONLY?.split(",").map((name) => name.trim());
+assert.ok(!only || only.every((name) => name === "basic" || name === "touch-paste"), "E2E_ONLY expects basic, touch-paste, or both");
 assert.ok(mode === "dev" || mode === "start", "E2E_SERVER_MODE must be dev or start");
 assert.ok(mode !== "dev" || !existsSync(join(root, ".next/dev/lock")), "Run in a checkout without an active dev server");
 const artifacts = mkdtempSync(join(tmpdir(), "pi-web-terminal-e2e-"));
@@ -67,18 +69,25 @@ try {
   }
   const channel = process.env.E2E_BROWSER_CHANNEL?.trim();
   browser = await chromium.launch(channel ? { channel } : {});
-  // E2E_ONLY=touch-paste 只运行该部分。
-  const only = process.env.E2E_ONLY?.split(",");
   for (const viewport of only && !only.includes("basic") ? [] : [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     const context = await newContext(browser, { viewport, locale: "en-US" });
     const page = await context.newPage();
     page.setDefaultTimeout(30_000);
     const errors = [];
     const created = new Set();
+    let terminalStream;
     page.on("pageerror", (error) => errors.push(error.message));
     page.on("request", (request) => {
-      if (new URL(request.url()).pathname === "/api/terminal" && request.method() === "POST") created.add(request.postDataJSON().id);
+      const url = new URL(request.url());
+      if (url.pathname === "/api/terminal" && request.method() === "POST") created.add(request.postDataJSON().id);
+      if (url.pathname === "/api/terminal/events") terminalStream = url.searchParams;
     });
+    const expectSharedStream = async () => {
+      const ids = await page.evaluate(() => JSON.parse(sessionStorage.getItem("pi-web:terminal-tabs")).tabs.map((tab) => tab.id));
+      assert.equal(ids.length, 2);
+      assert.ok(terminalStream?.get("holder"), "the shared terminal stream identifies its page");
+      assert.deepEqual(terminalStream.getAll("t").map((value) => value.split(":")[0]).sort(), ids.sort());
+    };
     const ready = () => page.locator(".terminal-panel:visible .is-ready").waitFor();
     const text = () => page.locator(".terminal-panel:visible .xterm-rows").innerText();
     // xterm replaces its character spans asynchronously after a font change/refit.
@@ -129,11 +138,14 @@ try {
         await secondTab.waitFor();
         const second = await pid("SECOND");
         assert.notEqual(first, second);
+        await expectSharedStream();
+        terminalStream = undefined;
         await page.reload();
         await secondTab.waitFor();
         assert.equal(await pid("RESUME"), second);
         await page.getByRole("tab", { name: "Terminal: workspace-a", exact: true }).click();
         assert.equal(await pid("BACK"), first);
+        await expectSharedStream();
         assert.equal(created.size, 2);
         assert.deepEqual(errors, []);
         console.log(`PASS ${viewport.width}: two PowerShell sessions and reconnect`);
@@ -148,7 +160,7 @@ try {
       // A font change refits an existing xterm without restarting its shell or SSE.
       const fontConnections = [];
       const trackFontConnections = (request) => {
-        if (/\/api\/terminal(?:$|\/[^/]+\/events)/.test(new URL(request.url()).pathname)) fontConnections.push(request.url());
+        if (/\/api\/terminal(?:$|\/events)/.test(new URL(request.url()).pathname)) fontConnections.push(request.url());
       };
       page.on("request", trackFontConnections);
       await hidePanel();
@@ -216,6 +228,13 @@ try {
       await page.getByRole("button", { name: "Switch terminal to dark theme", exact: true }).click();
       await waitForTerminalBackground("rgb(17, 19, 24)");
       assert.equal(await page.evaluate(() => localStorage.getItem("pi-web:terminal-theme")), "dark");
+      await page.getByRole("button", { name: "Match terminal to app theme", exact: true }).click();
+      for (const colorScheme of ["dark", "light"]) {
+        await page.emulateMedia({ colorScheme });
+        await page.locator(`.terminal-panel:visible[data-terminal-theme="${colorScheme}"]`).waitFor();
+        await waitForTerminalBackground(colorScheme === "dark" ? "rgb(17, 19, 24)" : "rgb(251, 251, 252)");
+      }
+      assert.equal(await page.evaluate(() => localStorage.getItem("pi-web:terminal-theme")), "auto");
       await run("printf '\\nREFRESH:%s:%s\\n' \"$PR695_TOKEN\" \"$$\"");
       // The history drawn after the reload holds the question asked above. Its answer typed at
       // the prompt would have joined this command, which then never prints its line.
@@ -324,6 +343,8 @@ try {
       await run(`printf '\\nSECOND:%s:%s:%s\\n' "\${PR695_WORKSPACE:-none}" "$$" "$([ "$PWD" = ${JSON.stringify(workspace)} ] && echo same-folder || echo other-folder)"`);
       await waitOutput("SECOND:none:[0-9]+:same-folder");
       const secondPid = (await text()).match(/SECOND:none:(\d+)/)[1];
+      await expectSharedStream();
+      terminalStream = undefined;
       await page.reload();
       await ready();
       assert.equal(created.size, createdBeforeSecond + 1, "refresh must reconnect both, not create");
@@ -332,6 +353,7 @@ try {
       await page.getByRole("tab", { name: "Terminal: workspace-a", exact: true }).click();
       await run("printf '\\nFIRST_AGAIN:%s\\n' \"$PR695_WORKSPACE\"");
       await waitOutput("FIRST_AGAIN:retained");
+      await expectSharedStream();
       // Files 面板的终端按钮仍只显示该目录已有的终端，不再新建 shell。
       await hidePanel();
       await showSidebar();

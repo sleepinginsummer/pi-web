@@ -26,10 +26,13 @@ mkdirSync(sessionDir, { recursive: true });
 mkdirSync(project);
 writeFileSync(join(project, "preview.md"), "# 文件预览夹具\n\n<kbd>File Enter</kbd>\n\n$x^2$\n");
 // 使用真实未信任项目文件；只读列出禁用的测试服务器，不执行或批准任何项目配置。
-mkdirSync(join(project, ".pi"));
-writeFileSync(join(project, ".pi", "mcp.json"), JSON.stringify({ mcpServers: Object.fromEntries(
-  Array.from({ length: 50 }, (_, index) => ["trust-fixture-" + index, { command: "node", args: ["--version"], enabled: false }]),
-) }));
+const interactions = process.argv.includes("--interactions");
+if (!interactions) {
+  mkdirSync(join(project, ".pi"));
+  writeFileSync(join(project, ".pi", "mcp.json"), JSON.stringify({ mcpServers: Object.fromEntries(
+    Array.from({ length: 50 }, (_, index) => ["trust-fixture-" + index, { command: "node", args: ["--version"], enabled: false }]),
+  ) }));
+}
 console.log("Artifacts:", artifacts);
 const ids = ["00000000-0000-4000-8000-000000000101", "00000000-0000-4000-8000-000000000102"];
 const timestamp = "2026-12-08T00:00:00.000Z";
@@ -39,9 +42,30 @@ for (const [index, id] of ids.entries()) {
     { type: "session", version: 3, id, timestamp, cwd: project },
     { type: "session_info", id: "name", parentId: null, timestamp, name: index === 0 ? "普通会话" : "公式会话" },
     { type: "message", id: "user", parentId: "name", timestamp, message: { role: "user", content: "性能回归", timestamp: 1 } },
-    { type: "message", id: "answer", parentId: "user", timestamp, message: { role: "assistant", content: [{ type: "text", text: content }], timestamp: 2 } },
+    { type: "message", id: "answer", parentId: "user", timestamp, message: {
+      role: "assistant", content: [{ type: "text", text: content }], timestamp: 2,
+      ...(interactions ? {
+        provider: "layout-fixture", model: "layout-model", api: "openai-completions", stopReason: "stop",
+        usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      } : {}),
+    } },
   ];
   writeFileSync(join(sessionDir, `2026-12-08T00-00-00-000Z_${id}.jsonl`), entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+}
+// 日常操作单独采样，避免首屏资源检查与模型初始化互相干扰。
+let model;
+if (interactions) {
+  const { startLayoutModel } = await import("./responsive-layout.mjs");
+  model = await startLayoutModel(agentDir);
+  mkdirSync(join(agentDir, "prompts"));
+  writeFileSync(join(agentDir, "prompts", "warmcheck.md"), "本地测试命令");
+  for (let i = 0; i < 50; i++) {
+    const name = `warm-${i}`;
+    const dir = join(agentDir, "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: 本地技能 ${i}\n---\n测试`);
+  }
 }
 const probe = createServer();
 probe.listen(0, "127.0.0.1");
@@ -52,7 +76,7 @@ const base = `http://127.0.0.1:${port}`;
 const log = createWriteStream(join(artifacts, "server.log"));
 const server = spawn(process.execPath, [mode === "start" ? join(root, "bin/production-server.js") : join(root, "node_modules/next/dist/bin/next"), mode, "-H", "127.0.0.1", "-p", String(port)], {
   cwd: root,
-  env: { ...process.env, NODE_ENV: mode === "dev" ? "development" : "production", PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1" },
+  env: { ...process.env, ...(interactions ? { HOME: artifacts, USERPROFILE: artifacts } : {}), NODE_ENV: mode === "dev" ? "development" : "production", PI_CODING_AGENT_DIR: agentDir, PI_WEB_PASSWORD: "", NEXT_TELEMETRY_DISABLED: "1" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 server.stdout.pipe(log, { end: false });
@@ -150,6 +174,19 @@ async function checkUploadMemory() {
   }
 }
 
+async function checkFilePreview(page) {
+  await page.getByRole("link", { name: "性能文件", exact: true }).click();
+  const panel = page.locator("#file-panel");
+  await panel.getByRole("tab", { name: "preview.md", exact: true, selected: true }).waitFor();
+  const preview = panel.locator(".markdown-file-preview");
+  await preview.getByRole("heading", { level: 1, name: "文件预览夹具", exact: true }).waitFor();
+  await preview.locator("kbd").waitFor();
+  assert.equal(await preview.locator("kbd").textContent(), "File Enter");
+  await preview.locator(".katex").waitFor();
+  await panel.getByRole("button", { name: "提及", exact: true }).click();
+  assert.equal(await page.locator(".chat-input-textarea").inputValue(), "@preview.md ");
+}
+
 async function checkColdProjectTrust(page, trigger) {
   await trigger.click();
   const dialog = page.locator(".project-trust-dialog");
@@ -196,7 +233,13 @@ try {
   if (mode === "start") await checkBrotli();
   if (process.argv.includes("--upload-memory")) await checkUploadMemory();
   await fetch(base + `/api/sessions/${ids[0]}/state`);
-  if (process.argv.includes("--assets-only")) {
+  if (interactions) {
+    const { measureInteractions } = await import("./warm-interactions.mjs");
+    browser = await chromium.launch(process.env.E2E_BROWSER_CHANNEL ? { channel: process.env.E2E_BROWSER_CHANNEL } : {});
+    context = await newContext(browser, { viewport: { width: 1440, height: 900 }, locale: "zh-CN" });
+    page = await context.newPage();
+    await measureInteractions(page, base, ids);
+  } else if (process.argv.includes("--assets-only")) {
     const html = await (await fetch(base + "/")).text();
     const scripts = [...html.matchAll(/<script\b([^>]*)>/gi)].filter((match) => !/\bnomodule\b/i.test(match[1]))
       .map((match) => /\bsrc="([^"]+)"/.exec(match[1])?.[1]).filter(Boolean);
@@ -293,6 +336,22 @@ try {
   await page.keyboard.press("Enter");
   const showSidebar = page.getByRole("button", { name: "显示侧边栏", exact: true });
   if (await showSidebar.isVisible()) await showSidebar.click();
+  // 在中文生产包上检查多选入口、二次确认及取消，保留会话供后续切换验证。
+  const select = page.locator('.sidebar-panel-head > button:first-child[aria-label="多选"]');
+  const beforeSelection = page.url();
+  await select.click();
+  const checkbox = page.locator(`[data-session-row][data-session-id="${ids[1]}"] input[type="checkbox"]`);
+  await checkbox.check();
+  const batch = page.locator(".sidebar-batch");
+  await batch.getByRole("button", { name: "删除", exact: true }).click();
+  await batch.getByRole("alert").waitFor();
+  assert.equal(await checkbox.isDisabled(), true);
+  await batch.getByRole("button", { name: "取消", exact: true }).click();
+  assert.equal(await checkbox.isChecked(), true);
+  await select.click();
+  await checkbox.waitFor({ state: "detached" });
+  assert.equal(page.url(), beforeSelection, "勾选与取消不切换会话");
+  console.log("PASS: 中文侧栏顶部多选、勾选会话和取消删除");
   await page.getByText("公式会话", { exact: true }).click();
   await page.locator(".markdown-body .katex").first().waitFor();
   assert.ok(await page.locator(".markdown-body .katex").count() >= 3, "行内、数学围栏和转义公式均完成渲染");
@@ -303,11 +362,8 @@ try {
   await page.reload();
   await page.locator(".markdown-body kbd").waitFor();
   await page.locator(".xterm-screen").waitFor();
-  await page.getByRole("link", { name: "性能文件", exact: true }).click();
-  const panel = page.locator("#file-panel");
-  await panel.getByText("文件预览夹具", { exact: true }).waitFor();
-  await panel.getByRole("button", { name: "提及", exact: true }).click();
-  assert.equal(await page.locator(".chat-input-textarea").inputValue(), "@preview.md ");
+  // 首次加载预览可能挂起渲染，恢复后仍须选中文件，不能被旧终端重新抢占。
+  await checkFilePreview(page);
   const mobileContext = await newContext(browser, { viewport: { width: 390, height: 844 }, locale: "zh-CN" });
   try {
     const mobile = await mobileContext.newPage();
@@ -325,10 +381,7 @@ try {
       await sidebarBackdrop.click({ position: { x: 385, y: 400 } });
       await mobile.locator("#session-sidebar.sidebar-closed").waitFor({ state: "attached" });
     }
-    await mobile.getByRole("link", { name: "性能文件", exact: true }).click();
-    await mobile.locator("#file-panel").getByText("文件预览夹具", { exact: true }).waitFor();
-    await mobile.locator("#file-panel").getByRole("button", { name: "提及", exact: true }).click();
-    assert.equal(await mobile.locator(".chat-input-textarea").inputValue(), "@preview.md ");
+    await checkFilePreview(mobile);
     assert.ok(await mobile.locator(".chat-input-textarea").isVisible());
   } finally {
     await mobileContext.close();
@@ -342,6 +395,7 @@ try {
   await page?.screenshot({ path: join(artifacts, "failure.png") }).catch(() => {});
 } finally {
   await browser?.close().catch(() => {});
+  model?.close();
   if (server.exitCode === null && server.signalCode === null) {
     server.kill("SIGTERM");
     const forceKill = setTimeout(() => server.kill("SIGKILL"), 10_000);

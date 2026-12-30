@@ -9,7 +9,9 @@ const jiti = createJiti(import.meta.url, {
 const React = await jiti.import("react");
 const { renderToStaticMarkup } = await jiti.import("react-dom/server");
 const { TurnWrittenFiles } = await jiti.import("./TurnWrittenFiles.tsx");
-const { I18nProvider } = await jiti.import("@/hooks/useI18n");
+const { I18nContext } = await jiti.import("@/hooks/useI18n");
+const { createEnglishTestProvider } = await import("./__fixtures__/i18n-provider.mjs");
+const I18nProvider = createEnglishTestProvider(I18nContext);
 
 function render(props) {
   return renderToStaticMarkup(
@@ -17,7 +19,7 @@ function render(props) {
   );
 }
 
-test("renders a button per file showing the basename and full path", () => {
+test("renders an open button per file showing the basename and full path", () => {
   const html = render({
     files: [{ filePath: "/abs/out/report.html" }, { filePath: "/abs/out/data.json" }],
     onOpenFile() {},
@@ -27,6 +29,17 @@ test("renders a button per file showing the basename and full path", () => {
   assert.match(html, /data\.json/);
   assert.match(html, /title="\/abs\/out\/report\.html"/);
   assert.match(html, /title="\/abs\/out\/data\.json"/);
+});
+
+test("offers a copy-path button beside each file's open button", () => {
+  const html = render({
+    files: [{ filePath: "/abs/out/report.html" }, { filePath: "/abs/out/data.json" }],
+    onOpenFile() {},
+  });
+  assert.equal((html.match(/<button/g) ?? []).length, 4);
+  assert.match(html, /title="Copy (?:full|absolute) path"/);
+  assert.match(html, /aria-label="Copy path of report\.html"/);
+  assert.match(html, /aria-label="Copy path of data\.json"/);
 });
 
 test("renders nothing when no files were written", () => {

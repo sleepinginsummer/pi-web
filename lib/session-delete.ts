@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { stopBackgroundCommandsForSession } from "./background-commands";
@@ -35,7 +36,7 @@ export interface DeleteOrArchiveSessionResult {
 }
 
 export interface SessionArchiveOptions {
-  /** 所有运行时关闭后，在调用方的事务内发布归档；回调抛错时恢复已移动的文件。 */
+  /** 所有运行时关闭后，在调用方的事务内移走文件；回调抛错时恢复原路径。 */
   aroundArchive: (publishArchive: () => void) => Promise<void>;
 }
 
@@ -230,7 +231,6 @@ export async function deleteOrArchiveSession(
   mode: SessionDeleteMode = "archive",
   options?: SessionArchiveOptions,
 ): Promise<DeleteOrArchiveSessionResult> {
-  if (options && mode !== "archive") throw new Error("归档事务不能用于永久删除");
   const filePath = await resolveSessionPath(id);
   if (!filePath) {
     // 兜底：若文件已不存在但内存仍有残留 wrapper，也先停掉。
@@ -271,9 +271,9 @@ export async function deleteOrArchiveSession(
     await stopAndShutdownSession(deletedId, path);
   }
 
-  // 先收集实际移动的文件。团队状态提交失败时，按原路径恢复整个归档批次。
+  // 团队事务中的永久删除先同目录改名，提交成功后才 unlink，避免写入失败时无法恢复。
   let trashedName = "";
-  const archivedFiles: Array<{ path: string; name: string }> = [];
+  const movedFiles: Array<{ path: string; destination: string }> = [];
   const publishArchive = () => {
     // 包括尚未注册 wrapper 的启动任务，防止归档/删除后沿旧内存重建残缺文件。
     assertSessionStorageIdle(deletedSessionIds, mode);
@@ -282,10 +282,16 @@ export async function deleteOrArchiveSession(
     for (const [deletedId, deletedPath] of deletedPaths) {
       try {
         if (mode === "permanent") {
-          unlinkSync(deletedPath);
+          if (options) {
+            const destination = join(dirname(deletedPath), `.pi-delete-${randomUUID()}`);
+            renameSync(deletedPath, destination);
+            movedFiles.push({ path: deletedPath, destination });
+          } else {
+            unlinkSync(deletedPath);
+          }
         } else {
           const name = trashSessionFile(deletedPath);
-          archivedFiles.push({ path: deletedPath, name });
+          movedFiles.push({ path: deletedPath, destination: join(getTrashDir(), name) });
           if (deletedId === id) trashedName = name;
         }
       } catch (error) {
@@ -299,10 +305,10 @@ export async function deleteOrArchiveSession(
     else publishArchive();
   } catch (error) {
     const rollbackErrors: unknown[] = [];
-    for (const file of archivedFiles.reverse()) {
+    for (const file of movedFiles.reverse()) {
       try {
         if (existsSync(file.path)) throw new Error(`归档回滚目标已存在：${file.path}`);
-        renameSync(join(getTrashDir(), file.name), file.path);
+        renameSync(file.destination, file.path);
       } catch (rollbackError) {
         console.error("恢复归档会话失败", { filePath: file.path, error: rollbackError });
         rollbackErrors.push(rollbackError);
@@ -314,8 +320,18 @@ export async function deleteOrArchiveSession(
       if (!existsSync(deletedPath)) deleteSessionContentIndex(deletedPath);
     }
     invalidateSessionListCache();
-    if (rollbackErrors.length > 0) throw new AggregateError([error, ...rollbackErrors], "归档失败且部分会话未能恢复，请检查回收站");
+    if (rollbackErrors.length > 0) throw new AggregateError([error, ...rollbackErrors], "操作失败且部分会话未能恢复，请检查会话目录或回收站");
     throw error;
+  }
+  const unlinkErrors: unknown[] = [];
+  if (mode === "permanent") {
+    for (const file of movedFiles) {
+      try {
+        unlinkSync(file.destination);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") unlinkErrors.push(error);
+      }
+    }
   }
   for (const [deletedId, path] of deletedPaths) forgetDeletionQueue(deletedId, path);
   // 归档事务成功后才重挂普通分叉，失败重试不能提前改变它们的父会话。
@@ -394,6 +410,7 @@ export async function deleteOrArchiveSession(
       }
     }
   }
+  if (unlinkErrors.length) throw new AggregateError(unlinkErrors, "团队已更新，但部分会话临时文件删除失败");
   if (trashedName) queueTrashSessionTitle(trashedName);
   return {
     found: true,
