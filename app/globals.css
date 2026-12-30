@@ -7079,9 +7079,26 @@ html.dark .sidebar-msg-clear:is(:hover, :focus-visible, :active) {
   color: inherit;
   font: inherit;
   text-align: left;
-  text-overflow: ellipsis;
+  font-size: 11px;
+  line-height: 13px;
   white-space: nowrap;
   cursor: pointer;
+}
+
+/* 只让模型名横向滑动，思考档位和右侧操作保持原位。 */
+.composer-mobile-meta-name {
+  display: block;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.composer-mobile-meta-name::-webkit-scrollbar {
+  display: none;
+}
+
+.composer-mobile-meta-thinking {
+  display: block;
+  font-size: 10px;
 }
 
 @media (max-width: 640px) {

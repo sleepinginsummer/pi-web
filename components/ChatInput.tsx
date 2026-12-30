@@ -2732,6 +2732,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       ?? modelState.names?.[modelState.model.modelId]
       ?? modelState.model.modelId)
     : null;
+  const mobileModelLabel = modelState.model?.provider && selectedModelName
+    ? `${modelState.model.provider}/${selectedModelName}`
+    : selectedModelName;
   const mobileMenuElement = isMobile && !compact ? (
     <MobileComposerMenu
       isStreaming={isStreaming}
@@ -3547,7 +3550,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
           </div>
         </div>
 
-        {/* 移动端输入框下方一行小字：模型 · 思考强度（点开附件/模型），右侧上下文用量与「更多」。 */}
+        {/* 已有会话的底栏摘要独立于展开后的模型选择器，右侧保留用量和更多菜单。 */}
         {isMobile && !compact && (
           <div className="composer-mobile-meta">
             {mobileCollapsibleControls ? (
@@ -3559,8 +3562,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                 onClick={() => setMobileControlsOpen(true)}
                 title={t("chat.showComposerControls")}
               >
-                {selectedModelName ?? t("chat.showComposerControls")}
-                {selectedModelName && modelState.thinkingLevel && modelState.thinkingLevel !== "off" && <span> · {modelState.thinkingLevel}</span>}
+                <span key={mobileModelLabel} className="composer-mobile-meta-name">
+                  {mobileModelLabel ?? t("chat.showComposerControls")}
+                </span>
+                {selectedModelName && modelState.thinkingLevel && modelState.thinkingLevel !== "off" && (
+                  <span className="composer-mobile-meta-thinking">{modelState.thinkingLevel}</span>
+                )}
               </button>
             ) : <span style={{ flex: 1 }} />}
             {contextUsage && contextUsage.contextWindow > 0 && contextUsage.percent !== null && (
