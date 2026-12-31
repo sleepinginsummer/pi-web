@@ -5,17 +5,17 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties, type Mous
 import { useI18n } from "@/hooks/useI18n";
 import { formatRelativeTime, formatShortRelativeTime } from "@/lib/i18n/format";
 import { sessionRowMinHeight } from "@/lib/session-row-metrics";
+import { sessionDeepLink } from "@/lib/session-links";
 import { useSessionItemMutations, type SessionDeleteMode, type SessionDeleteStep } from "@/hooks/useSessionItemMutations";
 import { useSwipeActions } from "@/hooks/useSwipeActions";
 import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
 import { copyText } from "@/lib/clipboard";
-import { isPlainActivation, sessionDeepLink } from "@/lib/session-links";
 import { prefetchSessionView } from "@/lib/session-view-prefetch";
 import { DEFAULT_SESSION_PIN_COLOR, SESSION_PIN_COLOR_IDS, SESSION_PIN_COLORS, type SessionPinColor } from "@/lib/sidebar-preference-state";
 import { parseSkillMessage } from "@/lib/skill-block";
 import type { SessionInfo } from "@/lib/types";
 import { lookupModelDisplayName, ModelBrandIcon, useResolvedModelBrandIcon } from "./ModelBrandIcon";
-import { useSidebarSelection } from './SidebarSelection';
+import { useSelectionShortcut, useSidebarSelection } from './SidebarSelection';
 import { SidebarMenu, type SidebarMenuAnchor, type SidebarMenuItem } from "./SidebarMenu";
 
 // 滑开的操作按钮带文字（置顶 / 标记 / 改名 / 删除），比纯图标宽一些。
@@ -719,24 +719,19 @@ function SessionItemRow({ session, status, mobile, actions, tree = {}, project, 
     setMenuAnchor({ kind: "point", x: event.clientX, y: event.clientY });
   }, [onRenamed, session.cwd, session.id, session.name, session.path]);
 
-  // 带修饰键或中键的点击交给浏览器语义：在新标签页打开该会话（d9adb38），普通点击在当前页切换。
-  const openInNewTab = useCallback(() => {
-    window.open(new URL(sessionDeepLink(session.id), window.location.href).toString(), "_blank", "noopener");
-  }, [session.id]);
+  const selectWithShortcut = useSelectionShortcut();
   const handleRowClick = useCallback((event: MouseEvent<HTMLDivElement>) => {
     if (mutations.confirmDelete || mutations.renaming || showPinColorPicker || swipe.consumeClick()) return;
-    if (!isMobile && !session.transient && !isPlainActivation(event)) {
-      event.preventDefault();
-      openInNewTab();
-      return;
+    if (!isMobile && !session.transient) {
+      if (selectWithShortcut(event, session.id)) return;
+      if (event.altKey) {
+        event.preventDefault();
+        window.open(new URL(sessionDeepLink(session.id), window.location.href).toString(), "_blank", "noopener");
+        return;
+      }
     }
     onClick();
-  }, [isMobile, mutations.confirmDelete, mutations.renaming, onClick, openInNewTab, session.transient, showPinColorPicker, swipe]);
-  const handleRowAuxClick = useCallback((event: MouseEvent<HTMLDivElement>) => {
-    if (event.button !== 1 || isMobile || session.transient || mutations.confirmDelete || mutations.renaming) return;
-    event.preventDefault();
-    openInNewTab();
-  }, [isMobile, mutations.confirmDelete, mutations.renaming, openInNewTab, session.transient]);
+  }, [isMobile, mutations.confirmDelete, mutations.renaming, onClick, selectWithShortcut, session.id, session.transient, showPinColorPicker, swipe]);
 
   const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelPrefetchTimer = useCallback(() => {
@@ -823,7 +818,6 @@ function SessionItemRow({ session, status, mobile, actions, tree = {}, project, 
         {...(selection ? {} : swipe.pointerHandlers)}
         onPointerDown={selection ? undefined : handleRowPointerDown}
         onClick={selection ? undefined : handleRowClick}
-        onAuxClick={selection ? undefined : handleRowAuxClick}
         onContextMenu={selection || isMobile || mutations.confirmDelete || mutations.renaming || showPinColorPicker ? undefined : handleContextMenu}
         onMouseEnter={handleRowMouseEnter}
         onMouseLeave={handleRowMouseLeave}

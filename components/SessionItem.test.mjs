@@ -100,11 +100,3 @@ test("后台命令与定时任务与运行中分开显示，优先级固定", ()
   const scheduled = source.slice(source.indexOf("function ScheduledTaskSessionIndicator("), source.indexOf("function formatScheduledTime("));
   assert.doesNotMatch(scheduled, /<animate|repeatCount=/);
 });
-
-test("桌面端带修饰键或中键点击会话行时在新标签页打开", () => {
-  assert.match(source, /import \{ isPlainActivation, sessionDeepLink \} from "@\/lib\/session-links";/);
-  assert.match(source, /if \(!isMobile && !session\.transient && !isPlainActivation\(event\)\) \{\s*event\.preventDefault\(\);\s*openInNewTab\(\);/);
-  assert.match(source, /if \(event\.button !== 1 \|\| isMobile \|\| session\.transient/);
-  assert.match(source, /window\.open\(new URL\(sessionDeepLink\(session\.id\), window\.location\.href\)\.toString\(\), "_blank", "noopener"\)/);
-  assert.match(source, /onAuxClick=\{selection \? undefined : handleRowAuxClick\}/);
-});

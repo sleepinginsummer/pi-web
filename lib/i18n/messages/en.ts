@@ -389,7 +389,7 @@ export const enLocale: LocalePlugin = {
     "session.info": "Session info",
     "session.name": "Name",
     "session.file": "File",
-    "session.inMemory": "In-memory",
+    "session.fileUnavailable": "Not yet available",
     "session.id": "ID",
     "session.user": "User",
     "session.assistant": "Assistant",

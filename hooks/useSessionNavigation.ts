@@ -85,10 +85,16 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
       .then((response) => response.ok ? response.json() as Promise<{ sessions: SessionInfo[] }> : null)
       .then((data) => {
         const full = data?.sessions.find((session) => session.id === sessionId);
-        // 首条消息还在等初始化时文件里没有消息，保留已知的正文，通知和标题不会变成 "(no messages)"。
-        if (full) setSelectedSession((current) => current?.id === sessionId && !current.projectRoot
-          ? (full.messageCount === 0 ? { ...full, firstMessage: current.firstMessage } : full)
-          : current);
+        if (!full) return;
+        setSelectedSession((current) => {
+          if (current?.id !== sessionId) return current;
+          // 普通分叉会继承项目资料，但文件路径要等新会话的查询返回后才能补上。
+          if (current.projectRoot) {
+            return !current.path && full.path ? { ...current, path: full.path } : current;
+          }
+          // 首条消息还在等初始化时文件里没有消息，保留已知的正文，通知和标题不会变成 "(no messages)"。
+          return full.messageCount === 0 ? { ...full, firstMessage: current.firstMessage } : full;
+        });
       })
       .catch(() => {});
   }, []);
@@ -223,8 +229,10 @@ export function useSessionNavigation({ initialSessionId, isMobile, onMobileSelec
       requestSidebarLocate(newSessionId);
     } else {
       setSelectedSession((current) => ({
-        ...(current ?? { path: "", cwd: "", created: "", modified: "", messageCount: 0, firstMessage: "" }),
+        ...(current ?? { cwd: "", created: "", modified: "", messageCount: 0, firstMessage: "" }),
         id: newSessionId,
+        // 只拿到新 ID 时还不知道分叉文件的位置，不能把源路径当成新会话的路径。
+        path: "",
       }));
     }
     hydrateSelectedSession(newSessionId);

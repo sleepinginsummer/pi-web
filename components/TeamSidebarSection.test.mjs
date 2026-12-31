@@ -35,12 +35,21 @@ function mount(options = {}) {
     onSelectMemberSession: (...args) => opened.push(args),
   };
   const view = (state) => React.createElement(I18nProvider, null, React.createElement(SidebarSelection.Provider, {
-    value: state && { selected: new Set(), inherited: new Set(), locked: false, toggle: id => toggles.push(id), ...state },
+    value: typeof state === "function" ? state : state && { selected: new Set(), inherited: new Set(), locked: false, toggle: id => toggles.push(id), ...state },
   }, React.createElement(TeamSidebarSection, props)));
   const result = render(view(options));
   return { toggles, opened, update: state => result.rerender(view(state)) };
 }
 
+test("团队成员修饰键点击进入多选，普通点击仍打开", () => {
+  const ids = [];
+  const { opened } = mount(id => ids.push(id));
+  for (const key of ["ctrlKey", "shiftKey", "metaKey"]) fireEvent.click(screen.getByText("Dev"), { [key]: true });
+  assert.deepEqual(ids, ["dev", "dev", "dev"]);
+  assert.deepEqual(opened, []);
+  fireEvent.click(screen.getByText("Dev"));
+  assert.deepEqual(opened, [["dev", "/dev"]]);
+});
 test("多选按成员展开嵌套子代理，过滤侧聊和分叉，环与重复记录只显示一次", () => {
   const { toggles, opened, update } = mount({ selected: new Set(["one"]) });
   const boxes = screen.getAllByRole("checkbox");

@@ -890,6 +890,13 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
     void loadTeams();
     void loadSessions(false);
   });
+  const { toggleMode } = batch;
+  const toggleBatchMode = useCallback((id?: string) => {
+    setSessionSearchOpen(false);
+    setSessionSearchQuery("");
+    setSessionDeleteError(null);
+    toggleMode(id);
+  }, [toggleMode]);
   const railTitle = railView === "messages"
     ? t("sidebar.messages")
     : railView === "pinned"
@@ -1122,12 +1129,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
             <button type="button" className={`sidebar-header-icon-btn${batch.selection ? " is-active" : ""}`}
               disabled={batch.busy} aria-pressed={!!batch.selection}
               title={t("sidebar.batchSelect")} aria-label={t("sidebar.batchSelect")}
-              onClick={() => {
-                setSessionSearchOpen(false);
-                setSessionSearchQuery("");
-                setSessionDeleteError(null);
-                batch.toggleMode();
-              }}>
+              onClick={() => toggleBatchMode()}>
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="m2 6 2 2 4-5M11 6h11M2 16l2 2 4-5M11 16h11" />
               </svg>
@@ -1232,7 +1234,7 @@ export function SessionSidebar({ hiddenFinishedSessionIds, selectedSessionId, se
           <DismissButton onClick={() => setSessionDeleteError(null)} title={t("sidebar.dismiss")} />
         </div>
       )}
-      <SidebarSelection.Provider value={batch.selection}>
+      <SidebarSelection.Provider value={batch.selection ?? toggleBatchMode}>
       <SessionSearch
         open={sessionSearchOpen}
         query={sessionSearchQuery}

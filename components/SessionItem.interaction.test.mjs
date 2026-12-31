@@ -16,7 +16,7 @@ Object.defineProperties(globalThis, {
 const { act, cleanup, fireEvent, render, screen } = await import("@testing-library/react");
 const jiti = createJiti(import.meta.url, { jsx: { runtime: "automatic" }, tsconfigPaths: true });
 const { SessionItem } = await jiti.import("./SessionItem.tsx");
-const { SidebarSelection } = await jiti.import("./SidebarSelection.tsx");
+const { SidebarSelection, useSidebarBatch } = await jiti.import("./SidebarSelection.tsx");
 const { I18nProvider } = await jiti.import("@/hooks/useI18n");
 
 afterEach(cleanup);
@@ -32,6 +32,37 @@ const session = {
   firstMessage: "Stable hover title",
 };
 
+for (const key of ["ctrlKey", "shiftKey", "metaKey"]) {
+  test(`桌面 ${key} 点击直接勾选，继续点选不打开会话`, t => {
+    const open = t.mock.method(window, "open", () => {});
+    const rows = [session, { ...session, id: "other", name: "另一条" }];
+    const opened = [];
+    function List() {
+      const batch = useSidebarBatch("projects", rows, [], () => {});
+      return React.createElement(SidebarSelection.Provider, { value: batch.selection ?? batch.toggleMode },
+        rows.map(row => React.createElement(SessionItem, {
+          key: row.id, session: row, status: {}, mobile: { enabled: false },
+          actions: { onClick: () => opened.push(row.id) },
+        })));
+    }
+    render(React.createElement(I18nProvider, null, React.createElement(List)));
+    const click = (index, options) => fireEvent.click(screen.getByText(rows[index].name), options);
+    click(0, { altKey: true });
+    assert.equal(open.mock.callCount(), 1);
+    assert.equal(open.mock.calls[0].arguments[0], "http://localhost/?session=hover-session");
+    fireEvent(screen.getByText(session.name), new window.MouseEvent("auxclick", { bubbles: true, button: 1 }));
+    assert.equal(open.mock.callCount(), 1);
+    click(0, { [key]: true });
+    const checked = () => screen.getAllByRole("checkbox").map(box => box.checked);
+    assert.deepEqual(checked(), [true, false]);
+    click(1, { [key]: true });
+    assert.deepEqual(checked(), [true, true]);
+    click(0);
+    assert.deepEqual(checked(), [false, true]);
+    assert.deepEqual(opened, []);
+    assert.equal(open.mock.callCount(), 1);
+  });
+}
 for (const enabled of [false, true]) {
   test(`${enabled ? "手机" : "桌面"}选择模式下整行与复选框各切换一次，子代理独立展开`, (t) => {
     const calls = [];

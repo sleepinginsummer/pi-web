@@ -390,7 +390,7 @@ export const zhCNLocale: LocalePlugin = {
     "session.info": "会话信息",
     "session.name": "名称",
     "session.file": "文件",
-    "session.inMemory": "内存中",
+    "session.fileUnavailable": "暂未获取",
     "session.id": "ID",
     "session.user": "用户",
     "session.assistant": "助手",

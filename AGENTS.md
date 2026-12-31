@@ -541,7 +541,7 @@ Newer pi emits `compaction_start` / `compaction_end`; older versions emitted `au
 - 子代理查看采用上游 SubagentViewer：`AppShell` 的 `agentTabs` 与文件、终端标签并列，激活时与终端互斥地覆盖文件标签，关闭时按终端、子代理、文件的顺序选择下一个；切换项目时丢弃子代理标签。MessageView 的回调为 `onOpenSubagent(sessionId, label)`，不再跳转主会话。
 - 文件标签按项目暂存（上游 d69b33e）：`useFilePanel.switchWorkspace()` 在 `handleCwdChange` 的项目切换处调用，查看器状态按 `workspaceGeneration` 回写到所属项目；激活中的终端在切换后继续占用面板。
 - 侧栏的“等待输入”来自 `/api/agent/running` 的 `awaitingInputSessionIds`（运行中且有阻塞型扩展 UI 请求），`SessionItem` 用琥珀色呼吸圆点替换运行动画，其余仍按运行中处理。
-- 会话行在桌面端用 Ctrl/Cmd/Shift/Alt 点击或中键点击时，以 `lib/session-links.ts` 的 `?session=` 链接在新标签页打开；URL 链接的会话已不存在时，侧栏采用的项目保持空白新会话，不恢复其上次打开的会话（#1168）。
+- 桌面端按住 Ctrl、Cmd 或 Shift 点击项目、置顶或团队会话即可进入多选并逐项勾选。项目和置顶的已保存会话支持 Alt 点击在新标签页打开，鼠标中键不处理。URL 链接的会话已不存在时，侧栏采用的项目保持空白新会话，不恢复其上次打开的会话（#1168）。
 - 运行期间 ChatWindow 通过 `useAudio().holdAudio()` 保持提示音的 AudioContext 运行，空闲时自动挂起（#1157）。
 - `display: false` 的自定义消息与 pi TUI 一致完全不渲染（ChatWindow 跳过且不计入过程详情，MessageView 入口兜底），不再显示“隐藏的扩展消息”卡片。
 - CLI 的 `version/status/stop/open` 来自上游；`pi-web update` 在 fork 中禁用，只打印 fork Release 与 `scripts/macos-service.sh` 的更新方式，绝不执行 `npm install -g @agegr/pi-web`。

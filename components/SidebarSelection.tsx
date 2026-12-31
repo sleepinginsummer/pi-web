@@ -1,4 +1,4 @@
-import { createContext, useContext, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 import { useI18n } from "@/hooks/useI18n";
 import type { SessionInfo } from "@/lib/types";
 import type { TeamSummary } from "@/lib/team-types";
@@ -11,8 +11,22 @@ type Selection = {
   toggle: (id: string) => void;
   locked: boolean;
 };
-export const SidebarSelection = createContext<Selection | null>(null);
-export const useSidebarSelection = () => useContext(SidebarSelection);
+// 浏览时提供进入多选的入口，进入后只提供当前勾选状态。
+type StartSelection = (id: string) => void;
+export const SidebarSelection = createContext<Selection | StartSelection | null>(null);
+export function useSidebarSelection() {
+  const value = useContext(SidebarSelection);
+  return typeof value === "function" ? null : value;
+}
+export function useSelectionShortcut() {
+  const start = useContext(SidebarSelection);
+  return useCallback((event: React.MouseEvent, id: string) => {
+    if (typeof start !== "function" || !(event.ctrlKey || event.shiftKey || event.metaKey)) return false;
+    event.preventDefault();
+    start(id);
+    return true;
+  }, [start]);
+}
 
 // 只沿子代理关系级联。普通 Fork 仍是独立会话，父项取消后保留此前手动勾选的子项。
 export function selectionPlan(selected: ReadonlySet<string>, sessions: SessionInfo[]) {
@@ -64,14 +78,23 @@ export function useSidebarBatch(view: string, sessions: SessionInfo[], teams: Te
   const plan = useMemo(() => selected && selectionPlan(selected, sessions), [selected, sessions]);
   const members = useMemo(() => {
     const map = new Map<string, MemberTarget>();
-    if (selected) for (const team of teams) for (const m of team.members) {
+    for (const team of teams) for (const m of team.members) {
       map.set(m.sessionId, { teamId: team.id, memberId: m.id, name: m.name, leader: m.role === "leader" });
     }
     return map;
-  }, [teams, selected]);
+  }, [teams]);
+  const start = useCallback((id?: string) => {
+    if (busy) return;
+    const member = id && members.get(id);
+    setBatch({
+      view,
+      selected: new Set(id ? [id] : []),
+      bindings: new Map(id && member ? [[id, member]] : []),
+    });
+  }, [busy, members, view]);
   if (!batch || !selected || !plan || batch.view !== view) return {
     selection: null, controls: null,
-    toggleMode: () => { if (!busy) setBatch({ view, selected: new Set(), bindings: new Map() }); }, busy,
+    toggleMode: start, busy,
   };
   const toggle = (id: string) => {
     if (mode || busy || plan.inherited.has(id)) return;

@@ -40,11 +40,13 @@ export function buildSessionInfoModel(
   session?: SessionInfo | null,
 ): SessionInfoModel {
   const context = contextUsage ?? sessionStats.contextUsage;
+  // 运行中详情可能因版本变化被丢弃，缺少路径不能说明会话只存在内存中。
+  const filePath = sessionStats.sessionFile || (session && session.id === sessionStats.sessionId ? session.path : "");
   const throughputLabel = formatTokensPerSecond(sessionStats.throughput);
   return {
     sessionRows: [
       ...(sessionStats.sessionName ? [{ label: translate("session.name"), value: sessionStats.sessionName, copyField: null }] : []),
-      { label: translate("session.file"), value: sessionStats.sessionFile ?? translate("session.inMemory"), copyField: "file" },
+      { label: translate("session.file"), value: filePath || translate("session.fileUnavailable"), copyField: filePath ? "file" : null },
       { label: translate("session.id"), value: sessionStats.sessionId, copyField: "id" },
       ...(sessionStats.totalActiveMs && sessionStats.totalActiveMs > 0
         ? [{ label: translate("session.totalActive"), value: formatDuration(sessionStats.totalActiveMs), copyField: null }]

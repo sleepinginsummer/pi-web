@@ -17,6 +17,7 @@ function sliceBlock(startMarker, endMarker) {
 }
 
 function createHarness() {
+  const requests = new Map();
   const autoTopPinned = [];
   const mirrored = new Map();
   const tabOpenWrites = [];
@@ -36,7 +37,10 @@ function createHarness() {
     clearPendingNewSessionControl: (cwd) => { mirrored.delete(cwd); },
     invalidateWorkspaceRestore() {},
     invalidateNotificationNavigation() {},
-    setSelectedSession() {},
+    router: { replace() {} },
+    setSelectedSession(value) {
+      context.selected = typeof value === "function" ? value(context.selected) : value;
+    },
     setPendingNewSessions() {},
     setNotificationSessionLocateRequest(request) { context.locateRequest = request; },
     locateRequest: { sessionId: "previous", revision: 1 },
@@ -55,7 +59,10 @@ function createHarness() {
     releaseNewSessionMaterialization() {},
     requestSidebarLocate() {},
     onRefresh() {},
-    hydrateSelectedSession() {},
+    fetch(url) {
+      const id = new URL(url, "http://localhost").searchParams.get("id");
+      return new Promise(resolve => requests.set(id, resolve));
+    },
     replaceSessionUrl() {},
     selectedByReceipt: [],
     applySessionSelection(session) { context.selectedByReceipt.push(session.id); },
@@ -69,13 +76,14 @@ function createHarness() {
   });
 
   const body = [
-    sliceBlock("  const newSession = useCallback", "  const sessionForked = useCallback"),
+    sliceBlock("  const hydrateSelectedSession = useCallback", "  const requestSidebarLocate = useCallback"),
+    sliceBlock("  const newSession = useCallback", "  const sessionDeleted = useCallback"),
     sliceBlock("  const dispatchPending = useCallback", "  const restoreWorkspaceContext = useCallback"),
   ].join("\n");
 
   const api = vm.runInContext(
     stripTypeScriptTypes(`${body}
-      ({ newSession, sessionCreated, sessionCreatedInBackground, dispatchPending, beginInitialCwd, markInitialDraftTopPin, updateDraftCwd, leaveWorkspace });
+      ({ sessionForked, newSession, sessionCreated, sessionCreatedInBackground, dispatchPending, beginInitialCwd, markInitialDraftTopPin, updateDraftCwd, leaveWorkspace });
     `),
     context,
   );
@@ -84,6 +92,7 @@ function createHarness() {
   });
   return {
     ...api,
+    selected: () => context.selected,
     autoTopPinned,
     selectedByReceipt: context.selectedByReceipt,
     pendingLocate: () => context.locateRequest,
@@ -91,8 +100,44 @@ function createHarness() {
     // ChatWindow 在挂载那一帧捕获的稳定意图对象；之后新建的草稿不会改写它。
     captureIntent: () => context.draftTopPinIntentRef.current,
     session,
+    async respond(id, full) {
+      assert.ok(requests.has(id), `缺少会话请求 ${id}`);
+      requests.get(id)({ ok: true, json: async () => ({ sessions: [full] }) });
+      // 等待 fetch 和 JSON 解析的回调全部执行。
+      await new Promise(resolve => setImmediate(resolve));
+    },
   };
 }
+
+test("分叉只返回新 ID 时，等待详情期间不沿用源文件路径", () => {
+  const h = createHarness();
+  h.sessionForked("parent", h.session("parent"));
+  assert.equal(h.selected().path, "/parent.jsonl");
+  h.sessionForked("child");
+  assert.equal(h.selected().id, "child");
+  assert.equal(h.selected().path, "");
+});
+
+test("普通分叉继承项目时，异步查询只补新文件路径，已有路径和其他会话不受影响", async () => {
+  const h = createHarness();
+  const parent = { ...h.session("parent"), projectRoot: "/repo", name: "当前标题" };
+  h.sessionForked("parent", parent);
+  await h.respond("parent", { ...parent, path: "/stale.jsonl" });
+  assert.equal(h.selected(), parent);
+  h.sessionForked("child");
+  const pending = h.selected();
+  assert.equal(pending.path, "");
+  await h.respond("child", { ...h.session("child"), name: "过期标题" });
+  assert.deepEqual({ ...h.selected() }, { ...pending, path: "/child.jsonl" });
+
+  h.sessionForked("late");
+  h.sessionForked("next");
+  const next = h.selected();
+  await h.respond("late", h.session("late"));
+  assert.equal(h.selected(), next);
+  await h.respond("next", { ...h.session("next"), path: "" });
+  assert.equal(h.selected(), next);
+});
 
 test("从置顶分组发起新建后，前台创建完成自动置顶并只消费一次", () => {
   const harness = createHarness();

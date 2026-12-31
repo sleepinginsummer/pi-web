@@ -27,12 +27,30 @@ function statsBar(sessionStats, isMobile = false) {
   }));
 }
 
-function infoPopover(sessionStats) {
+function infoPopover(sessionStats, selectedSession = null) {
   return renderToStaticMarkup(React.createElement(SessionInfoPopover, {
-    contextUsage, copiedSessionField: null, isMobile: false, locale: "en", onCopy() {}, sessionStats, selectedSession: null, translate,
+    contextUsage, copiedSessionField: null, isMobile: false, locale: "en", onCopy() {}, sessionStats, selectedSession, translate,
   }));
 }
 
+test("文件路径优先用详情，缺失时只允许复制同一会话的侧栏路径", () => {
+  const selected = { id: "s1", cwd: "/repo", path: "/sidebar.jsonl" };
+  const live = infoPopover({ ...baseStats, sessionFile: "/live.jsonl" }, selected);
+  assert.match(live, /\/live\.jsonl/);
+  assert.doesNotMatch(live, /sidebar\.jsonl/);
+  for (const sessionFile of [undefined, ""]) {
+    const stats = { ...baseStats, sessionFile };
+    const fallback = infoPopover(stats, selected);
+    assert.match(fallback, /\/sidebar\.jsonl/);
+    assert.match(fallback, /session\.copyFile/);
+    for (const other of [null, { ...selected, id: "s2" }, { ...selected, path: "" }]) {
+      const unknown = infoPopover(stats, other);
+      assert.match(unknown, /session\.fileUnavailable/);
+      assert.doesNotMatch(unknown, /sidebar\.jsonl|session\.copyFile|session\.inMemory/);
+      assert.match(unknown, /session\.copyId/);
+    }
+  }
+});
 test("顶栏统计条与信息面板都显示压缩后的平均吐字速度", () => {
   const stats = { ...baseStats, throughput: { outputTokens: 246, generationMs: 20_000 } };
 

@@ -18,7 +18,7 @@ import type { SessionInfo } from "@/lib/types";
 import { LazyDirectoryPicker } from "./lazy";
 import { lookupModelDisplayName, ModelBrandIcon, useResolvedModelBrandIcon } from "./ModelBrandIcon";
 import { AwaitingInputSessionIndicator, RunningSessionIndicator, UnreadSessionIndicator } from "./SessionItem";
-import { useSidebarSelection } from './SidebarSelection';
+import { useSelectionShortcut, useSidebarSelection } from './SidebarSelection';
 import { TeamDirectoryLabel } from "./TeamDirectoryLabel";
 
 interface ModelOption {
@@ -157,7 +157,7 @@ function TeamMemberRow({
   unread: boolean;
   archiveLabel: string;
   editLabel: string;
-  onSelect: () => void;
+  onSelect: React.MouseEventHandler<HTMLButtonElement>;
   onArchive: () => void;
   onEdit: () => void;
 }) {
@@ -373,6 +373,7 @@ export function TeamSidebarSection({
 }: Props) {
   const { t } = useI18n();
   const selection = useSidebarSelection();
+  const selectWithShortcut = useSelectionShortcut();
   const selecting = selection !== null;
   const selectionRows = useMemo(() => selecting ? teamSelectionRows(teams, sessions ?? []) : null, [selecting, teams, sessions]);
   const sessionModelById = useMemo(() => {
@@ -680,7 +681,9 @@ export function TeamSidebarSection({
                         unread={unreadSessionIds.has(member.sessionId)}
                         archiveLabel={t("teams.archiveMember")}
                         editLabel={t("teams.editMember")}
-                        onSelect={() => onSelectMemberSession(member.sessionId, member.cwd)}
+                        onSelect={event => {
+                          if (!selectWithShortcut(event, member.sessionId)) onSelectMemberSession(member.sessionId, member.cwd);
+                        }}
                         onEdit={() => setEditMember({ team, member })}
                         onArchive={() => {
                           setArchiveError(null);
